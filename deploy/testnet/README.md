@@ -233,5 +233,14 @@ touches a key of the predecessor's account, whose master key may be retired long
 cancelled succession leaves the `predecessor.*` files in place for a retry — remove them by hand
 to start over with a different cluster.
 
+### Liquidity: the pool's cap
+
+Clusters from the twelfth on take [liquidity providers](../../docs/money.md#liquidity-providers-shares-of-the-pool):
+any peer may turn balance into shares of the pool and back. `patch-config.js` caps the pool at
+20 XAH of value on mainnet (`lpMaxPoolDrops`; `EVERLINK_LP_CAP=<drops>` sets another figure,
+`0` closes the pool) and keeps the 1 XAH minimum deposit. The deployer's own float becomes the
+cluster's own shares when the first provider buys in, so it is never sold to anyone.
+`run-mainnet-status.cmd` prints the pool's value, its liquidity and the shares outstanding.
+
 Testnet (`wss://hooks-testnet-v3.xrpl-labs.com`) is blocked at `no-evr`: the foundation's
 `giftBetaEvr` requests are answered by hand. Devnet is not live.

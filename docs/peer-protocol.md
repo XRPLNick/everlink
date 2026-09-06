@@ -121,6 +121,24 @@ Marks your balance for payout in the next planning step if it is at least `minPa
 and the account has the funds on-ledger. Requires a payout address (`err` otherwise). Answered
 with `{"t":"ack","of":"withdraw"}`; the payout itself is reported by `payout` outputs.
 
+### `lp` — buy into the pool, or sell out of it
+
+```json
+{"t":"lp","deposit":"1000000"}
+{"t":"lp","deposit":"all"}
+{"t":"lp","withdraw":"500000"}
+{"t":"lp","withdraw":"all"}
+```
+
+`deposit` moves that many drops of your balance into shares of the connector's pool (`all`:
+the whole balance); `withdraw` sells that many shares back into balance at what the pool is
+worth (`all`: every share that can be sold now). One of the two, not both; amounts are decimal
+strings of drops or shares. An optional `id` (1–64 of `A-Za-z0-9_-`) is echoed in the answer.
+Answered with one `lp` output (below) — or an `err` whose `ref` is the `id` (or `lp`) when the
+message was malformed. The rules —
+minimum, cap, pricing, the liquidity limit on sales, and what happens to shares in a wind-down
+or a hand-over — are in [money.md](money.md#liquidity-providers-shares-of-the-pool).
+
 ### `succeed` — name the heir (the steward only)
 
 ```json
@@ -146,8 +164,9 @@ returns `err: read-only request sent as input`.
 
 | request | answer |
 |---|---|
-| `{"t":"info"}` | `ilpAddress` (yours), `connectorAddress` (the prefix), `assetCode`, `assetScale`, `feeBps`, `feeFlat`, `maxPacketAmount`, `minExpiryWindowMs`, `masterAddress` (the account to open channels to), `redeemThresholdDrops`, `payoutThresholdDrops`, `minPayoutDrops`, `lastWillSec`, `rounds` (rounds the contract has run), `stats` (`prepares`, `fulfills`, `rejects`, `expiries`, `claims`), `winding` (`true` while the last will executes), `lastWill` (`{ sinceLcl, sinceTs, deadlineMs }` or `null`), `lease` (the latest lease fact: `deadlineMs` when the signer quorum's hosting ends, `quorum`, `signers`, `momentMs`, `expiries` per signer node, latest first; `null` until observed), `leaseNote` (why the fact is missing or partial, e.g. a signer node without lease data; `null` when all is well), `leases` (per node, the renewal bookkeeping: `pending` intent, `attempts`, `backoffUntilLcl`, `extendedLcl`, `lastHash`), `stewardKey` (the key that may name an heir, or `null`), `successionNoticeSec`, `successor` (`null`, or the heir: `address`, `nodes`, `build`, `phase` `announced` / `handing-over` / `done`, `deadline` (ms) when the hand-over starts, `announced`, `bequest` (the treasury's three payments and their status)), `predecessorAddress` (the cluster this one inherits from, or `null`), `inherited` (how many hand-over payments it has credited), `build` (the SHA-256 of the code this node runs) |
-| `{"t":"balance"}` | `balance` (drops available), `held` (drops in flight), `payoutAddress`, `pendingPayout` (the payout record in progress, or `null`), `lastWillTo` (`{ address, tag, source: "settle_to" \| "channel" }` — where the last will would pay you — or `null`), `inherited` (the hand-over payments from the predecessor credited to you: `tx`, `amt`) |
+| `{"t":"info"}` | `ilpAddress` (yours), `connectorAddress` (the prefix), `assetCode`, `assetScale`, `feeBps`, `feeFlat`, `maxPacketAmount`, `minExpiryWindowMs`, `masterAddress` (the account to open channels to), `redeemThresholdDrops`, `payoutThresholdDrops`, `minPayoutDrops`, `lastWillSec`, `rounds` (rounds the contract has run), `stats` (`prepares`, `fulfills`, `rejects`, `expiries`, `claims`), `winding` (`true` while the last will executes), `lastWill` (`{ sinceLcl, sinceTs, deadlineMs }` or `null`), `lease` (the latest lease fact: `deadlineMs` when the signer quorum's hosting ends, `quorum`, `signers`, `momentMs`, `expiries` per signer node, latest first; `null` until observed), `leaseNote` (why the fact is missing or partial, e.g. a signer node without lease data; `null` when all is well), `leases` (per node, the renewal bookkeeping: `pending` intent, `attempts`, `backoffUntilLcl`, `extendedLcl`, `lastHash`), `stewardKey` (the key that may name an heir, or `null`), `successionNoticeSec`, `successor` (`null`, or the heir: `address`, `nodes`, `build`, `phase` `announced` / `handing-over` / `done`, `deadline` (ms) when the hand-over starts, `announced`, `bequest` (the treasury's three payments and their status)), `predecessorAddress` (the cluster this one inherits from, or `null`), `inherited` (how many hand-over payments it has credited), `build` (the SHA-256 of the code this node runs), `pool` (`poolValue`, `liquidValue`, `totalShares`, `ownShares`, `minDeposit`, `cap`), `probeCredit` (`perPeer`, `total`, `used`), `maxHoldMs` |
+| `{"t":"balance"}` | `balance` (drops available), `held` (drops in flight), `payoutAddress`, `pendingPayout` (the payout record in progress, or `null`), `lastWillTo` (`{ address, tag, source: "settle_to" \| "channel" }` — where the last will would pay you — or `null`), `inherited` (the hand-over payments from the predecessor credited to you: `tx`, `amt`), `lpShares` (your shares of the pool) |
+| `{"t":"pool"}` | the [pool](money.md#liquidity-providers-shares-of-the-pool): `poolValue` (drops the pool is worth: ledger balance plus unredeemed claims, less what is owed and the ledger reserve), `liquidValue` (what could be paid out now beyond everything owed, keeping the operating reserve: the most a sale may turn into balance), `totalShares`, `ownShares` (the cluster's own, for the float it began with), `providerShares`, `yourShares`, `yourValue` (what they are worth now), `sellableShares` (how many of yours would sell now), `minDeposit`, `cap`, `startedLcl` (the round the pool began, or `null`), `open` (`false` once a wind-down or hand-over has begun: no deposits, no sales, a cash-out to come) |
 | `{"t":"channels"}` | the channels bound to you — `id`, `owner`, `publicKey`, `fundedAmount`, `ledgerBalance` (already redeemed on-ledger), `lastClaimAmount`, `expiration`, `settleDelay`, `redeemPending`, `closePending` |
 
 Amounts are decimal strings of drops throughout. `balance` can dip below zero by at most the
@@ -167,8 +186,11 @@ prepaid.
 | `{"t":"last_will","active":false,"deadline":…}` | The hosting was extended after all; normal operation has resumed. |
 | `{"t":"successor","phase":"announced"\|"handing-over"\|"done"\|"none","addr":…,"nodes":[…],"build":…,"deadline":…,"announced":…}` | The steward named an heir (`announced`: normal operation continues until `deadline`, ms since the epoch; withdraw before then if you do not want to follow), the hand-over has begun (`handing-over`: nothing more is accepted; your balance is on its way to the heir's account under your key, or to your address if you asked to withdraw), it is complete (`done`), or the name was taken back (`none`). Reconnect to one of `nodes` with the same key: the heir credits what it receives to it. Payouts made to the heir carry `"inherit":true` and `"to"`. Sent to every connected peer at each change; `info` shows the current state to anyone. |
 | `{"t":"inherited","amt":…,"tx":…,"from":…,"balance":…}` | This connector inherited a balance for your key from its predecessor `from` (the Payment `tx`); `balance` is your new balance here. |
+| `{"t":"lp","id":…,"ok":true,"deposited":…,"shares":…,"yourShares":…,"totalShares":…,"poolValue":…,"balance":…}` | Your deposit bought `shares` shares; `poolValue` is the pool's value after it. `id` is the one you sent, when you sent one. |
+| `{"t":"lp","ok":true,"withdrawn":…,"credited":…,"balance":…,"yourShares":…,"totalShares":…,"poolValue":…}` | You sold `withdrawn` shares for `credited` drops, now in your `balance`. With `"cashedOut":true`, the connector sold them for you: it is winding down or handing over and every peer was settled first; the proceeds go out with the rest (in a hand-over, to the heir under your key). |
+| `{"t":"lp","ok":false,"reason":…}` | Refused: `below the minimum deposit` (`minDeposit`), `insufficient balance`, `the pool has no value now` (`poolValue`), `the pool is full` (`cap`), `too small for a share`, `no shares`, `not that many shares` (`yourShares`), `the pool is not that liquid now` (`sellableShares`, `liquidValue`: sell that many, or later), `too small for a drop`, `connector is winding down: providers are cashed out last`, `connector has handed over to its successor`. |
 | `{"t":"ack","of":"settle_to"\|"withdraw"\|"succeed",…}` | Acknowledgement of a setting. |
-| `{"t":"err","reason":…,"ref":…}` | Something malformed or impossible: `not json`, `missing type`, `bad id`, `bad packet`, `bad channel`, `bad amount`, `bad signature`, `bad address`, `bad tag`, `unknown type`, `bad size`, `connector is full`, `undecodable ILP packet`, `no such pending packet`, `fulfillment does not match condition`, `set a payout address first (settle_to)`, `read-only request sent as input`, `bad nodes`, `bad build`, `bad notice`, `not the steward`, `no steward: …`, `no heir is named`, `too late: …`, `the last will is running: …`, `the heir cannot be this cluster`. |
+| `{"t":"err","reason":…,"ref":…}` | Something malformed or impossible (`ref`: the offending message's `id` when it had a well-formed one, else its type, or the packet id it concerns): `not json`, `missing type`, `bad id`, `bad packet`, `bad channel`, `bad amount`, `bad signature`, `bad address`, `bad tag`, `unknown type`, `bad size`, `connector is full`, `undecodable ILP packet`, `no such pending packet`, `fulfillment does not match condition`, `set a payout address first (settle_to)`, `read-only request sent as input`, `bad nodes`, `bad build`, `bad notice`, `not the steward`, `no steward: …`, `no heir is named`, `too late: …`, `the last will is running: …`, `the heir cannot be this cluster`, `deposit or withdraw` / `deposit or withdraw, not both`. |
 
 ## ILP rejection codes the connector emits
 
@@ -184,6 +206,7 @@ prepaid.
 | `T01` | `peer is not connected` / `peer disconnected` | The destination peer has no connection to the cluster (now, or it dropped while your packet was pending). |
 | `T03` | `too many packets in flight` | More than `maxPendingPerPeer` (500) of your Prepares are pending. |
 | `T04` | `insufficient prepaid balance; send a payment-channel claim` | Amount exceeds your balance plus the 0.01 XAH probe credit. |
+| `T04` | `insufficient prepaid balance and the probe credit is used up; send a payment-channel claim` | The cluster's lifetime probe-credit budget is spent (`info.probeCredit`); fund a balance. |
 
 Rejects generated by the *destination* (for example STREAM's `F99` on its rate probes, or `T99`
 when a server shuts down) are relayed as they are, `triggeredBy` filled in if empty. The
@@ -197,9 +220,12 @@ you disconnect.
 - Round time: 3 s on the deployed configuration; a Prepare and its reply take two rounds each
   way, so a payment costs four rounds end to end, plus the time until the round that carries it.
 - `minExpiryWindowMs` (8 s deployed): a Prepare must expire more than two windows after the
-  consensus timestamp, and is forwarded with one window less. STREAM's 30-second default is fine.
+  consensus timestamp, and is forwarded with one window less — or with `maxHoldMs` (60 s) if
+  that is sooner: a packet is never held longer than that. STREAM's 30-second default is fine.
 - `maxPacketAmount`: 1 000 XAH by default and as deployed.
 - `maxPendingPerPeer`: 500 packets in flight per peer.
-- Probe credit: 0.01 XAH per peer, so receivers with no balance can answer rate probes.
+- Probe credit: 0.01 XAH per peer, so receivers with no balance can send rate probes; 1 XAH in
+  all for the cluster's life (`probeCreditTotalDrops`), past which `T04 … the probe credit is
+  used up`. `info.probeCredit` shows `perPeer`, `total` and `used`.
 - Peers that owe nothing, hold nothing and have been silent for `idlePeerRounds` (20 000 rounds
   ≈ 17 hours at 3 s) are forgotten; a channel bound to a peer keeps its record alive.

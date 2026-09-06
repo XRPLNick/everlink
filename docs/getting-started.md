@@ -189,9 +189,9 @@ const { destinationAccount, sharedSecret } = server.generateAddressAndSecret();
 // hand destinationAccount + sharedSecret to the payer
 ```
 
-A receiver that has never funded anything can still answer STREAM's rate probes thanks to a
-0.01 XAH probe credit the connector extends to every peer; it cannot send more than that
-without a claim of its own.
+A receiver that has never funded anything can still send STREAM's rate probes thanks to a
+0.01 XAH probe credit the connector extends to every peer (1 XAH in all over the cluster's
+life); it cannot send more than that without a claim of its own.
 
 ## 6. Get paid out
 

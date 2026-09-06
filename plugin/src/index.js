@@ -12,6 +12,8 @@
 //                         back under the same id.
 // * settlement         -> sendClaim() streams signed payment-channel claims to fund our
 //                         balance; setPayoutAddress() tells the connector where to pay us.
+// * liquidity          -> depositLiquidity() turns balance into shares of the connector's
+//                         pool, withdrawLiquidity() turns them back; getPool() reads the pool.
 //
 // The HotPocket client is injected (`createClient`) so the same plugin runs against the
 // real hotpocket-js-client or the in-process simulator.
@@ -26,6 +28,7 @@ const DEFAULT_TIMEOUT_GRACE_MS = 2000;
 const SUBMIT_RETRIES = 20;
 const SUBMIT_RETRY_MS = 500;
 const REPLY_DRAIN_MS = 3000;
+const LP_ANSWER_MS = 30000;
 
 class HotPocketPlugin extends EventEmitter {
   constructor({ createClient, servers, keys, contractId = null, requiredConnectionCount = 1, log = () => {} } = {}) {
@@ -44,6 +47,7 @@ class HotPocketPlugin extends EventEmitter {
     this._clientOpen = false;
     this._inflightReplies = 0;
     this._acks = new Map();    // claim channel -> resolve
+    this._lpWaiters = new Map(); // liquidity request id -> { resolve, reject, timer }
     this.publicKey = keys && keys.publicKey ? hex(keys.publicKey) : null;
   }
 
@@ -72,6 +76,10 @@ class HotPocketPlugin extends EventEmitter {
     if (!this._connected) return;
     this._connected = false;
     for (const [id, p] of this._pending) { clearTimeout(p.timer); p.resolve(localReject('T00', 'plugin disconnected')); this._pending.delete(id); }
+    // A liquidity request the connector has not answered may still be applied: say so, rather
+    // than pass it off as a refusal.
+    for (const w of this._lpWaiters.values()) { clearTimeout(w.timer); w.reject(new Error('plugin disconnected before the connector answered: outcome unknown')); }
+    this._lpWaiters.clear();
     // STREAM disconnects the plugin from inside its own packet handling (the peer's mirrored
     // ConnectionClose is what triggers it). Let replies that are already being produced go out
     // before the socket closes, otherwise the peer's packet sits at the connector until it
@@ -116,6 +124,9 @@ class HotPocketPlugin extends EventEmitter {
 
   // Send a signed payment-channel claim (cumulative drops). Resolves with the claim_ack.
   async sendClaim({ channel, amount, privateKey, signature }) {
+    // What the connector would refuse at the door is refused here, so the ack always comes.
+    if (!/^[0-9A-Fa-f]{64}$/.test(String(channel))) throw new Error('channel must be 64 hex characters');
+    if (!/^[0-9]{1,20}$/.test(String(amount)) || BigInt(amount) > 0xffffffffffffffffn) throw new Error('amount must be a whole number of drops');
     const sig = signature || signClaim({ channel, amount: String(amount), privateKey });
     const ack = new Promise((resolve) => this._acks.set(`${channel}:${amount}`, resolve));
     await this._submit({ t: 'claim', ch: channel, amt: String(amount), sig });
@@ -127,6 +138,34 @@ class HotPocketPlugin extends EventEmitter {
   async withdraw() { return this._submit({ t: 'withdraw' }); }
   async getInfo() { return this._read({ t: 'info' }); }
   async getBalance() { return this._read({ t: 'balance' }); }
+
+  // ---- liquidity -------------------------------------------------------------------------
+  //
+  // Balance into shares of the connector's pool, and back (docs/money.md, "Liquidity
+  // providers"). Each resolves with the connector's answer: {ok:true, ...figures} or
+  // {ok:false, reason}. 'all' deposits the whole balance / sells every share that can be sold now.
+  async depositLiquidity(drops = 'all') { return this._lp({ t: 'lp', deposit: String(drops) }); }
+  async withdrawLiquidity(shares = 'all') { return this._lp({ t: 'lp', withdraw: String(shares) }); }
+  async getPool() { return this._read({ t: 'pool' }); }
+  async _lp(msg) {
+    // The connector answers a liquidity input with one {t:'lp'} output echoing its id — or an
+    // {t:'err'} whose ref is that id when the input was refused at the door.
+    const id = `lp${(this._lpSeq = (this._lpSeq || 0) + 1)}`;
+    const waiter = {};
+    const answer = new Promise((resolve, reject) => {
+      waiter.resolve = resolve; waiter.reject = reject;
+      waiter.timer = setTimeout(() => { this._lpWaiters.delete(id); reject(new Error('no answer from the connector')); }, LP_ANSWER_MS);
+    });
+    this._lpWaiters.set(id, waiter);
+    try { await this._submit({ ...msg, id }); } catch (e) { clearTimeout(waiter.timer); this._lpWaiters.delete(id); throw e; }
+    return answer;
+  }
+  _settleLp(id, answer) {
+    const waiter = id && this._lpWaiters.get(id);
+    if (!waiter) return false;
+    clearTimeout(waiter.timer); this._lpWaiters.delete(id); waiter.resolve(answer);
+    return true;
+  }
 
   // ---- internals -------------------------------------------------------------------------
 
@@ -194,11 +233,22 @@ class HotPocketPlugin extends EventEmitter {
         return;
       }
       case 'payout': this.emit('payout', msg); return;
+      case 'lp': {
+        // A cash-out is the connector's doing (wind-down or hand-over), not an answer to us.
+        if (msg.cashedOut) this._log('connector cashed our shares out', msg); else this._settleLp(msg.id, msg);
+        this.emit('lp', msg);
+        return;
+      }
       case 'last_will': this.emit('last_will', msg); this._log(msg.active ? 'connector is winding down' : 'connector back to normal operation', msg); return;
       case 'successor': this.emit('successor', msg); this._log(msg.phase === 'none' ? 'connector: no successor named any more' : `connector successor ${msg.addr} (${msg.phase})`, msg); return;
       case 'inherited': this.emit('inherited', msg); this._log('balance inherited from the predecessor connector', msg); return;
       case 'ack': this.emit('ack', msg); return;
-      case 'err': this.emit('connector_error', msg); this._log('connector error', msg); return;
+      case 'err':
+        // A liquidity input refused at the door answers the call that made it, as a refusal;
+        // so does a claim, when only one is waiting (claims carry no id).
+        if (this._settleLp(msg.ref, { t: 'lp', id: msg.ref, ok: false, reason: msg.reason })) return;
+        if (msg.ref === 'claim' && this._acks.size === 1) { const [key, r] = [...this._acks.entries()][0]; this._acks.delete(key); r({ t: 'claim_ack', ok: false, reason: msg.reason }); }
+        this.emit('connector_error', msg); this._log('connector error', msg); return;
       default: this.emit('message', msg);
     }
   }

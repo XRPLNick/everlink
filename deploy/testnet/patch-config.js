@@ -32,6 +32,11 @@ const predecessor = (process.env.EVERLINK_PREDECESSOR || '').trim();
 cfg.connector.predecessorAddress = predecessor && /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(predecessor) ? predecessor : null;
 if (predecessor && !cfg.connector.predecessorAddress) throw new Error(`EVERLINK_PREDECESSOR is not an address: ${predecessor}`);
 if (process.env.EVERLINK_NOTICE_SEC) cfg.connector.successionNoticeSec = Number(process.env.EVERLINK_NOTICE_SEC);
+// Liquidity (docs/money.md): the most the pool may be worth, in drops — EVERLINK_LP_CAP; 0 closes it.
+if (process.env.EVERLINK_LP_CAP !== undefined && process.env.EVERLINK_LP_CAP !== '') {
+  if (!/^\d+$/.test(process.env.EVERLINK_LP_CAP)) throw new Error(`EVERLINK_LP_CAP is not a number of drops: ${process.env.EVERLINK_LP_CAP}`);
+  cfg.connector.lpMaxPoolDrops = process.env.EVERLINK_LP_CAP;
+}
 cfg.xahau.rippleServer = tenant.server;
 cfg.xahau.network = NETWORK;
 cfg.nomad.preferredHosts = hosts;
@@ -45,6 +50,8 @@ if (NETWORK === 'mainnet') {
   cfg.connector.evrReserve = '0.01';
   cfg.connector.evrTopUpXahDrops = '1000000';
   cfg.connector.evrTopUpMinEvr = '1';
+  // A small pool while this is new: 20 XAH of pool value at most, unless EVERLINK_LP_CAP says otherwise.
+  if (process.env.EVERLINK_LP_CAP === undefined || process.env.EVERLINK_LP_CAP === '') cfg.connector.lpMaxPoolDrops = '20000000';
 }
 fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n');
 console.log(`wrote ${cfgPath}`);

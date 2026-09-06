@@ -357,3 +357,121 @@ test('3-node cluster hands over to its heir: balances follow the peers, the trea
   assert.equal(mock.balance(A_MASTER), 3_000_000n, 'nothing more leaves A');
   assert.deepEqual(errors, []);
 });
+
+test('3-node cluster: a liquidity provider buys into the pool, earns the fees, sells at the new value and is paid out; the last will cashes the other one out last', async (t) => {
+  const { SimClient, edKeys } = require('../sim/hotpocket-sim');
+  const { HotPocketPlugin } = require('../plugin/src');
+  const IlpPacket = require('ilp-packet');
+  const sim = createSimConnector({
+    nodeCount: 3, roundTimeMs: 30, factsEvery: 1,
+    config: { feeBps: 100, minExpiryWindowMs: 500, redeemThresholdDrops: '4000000', payoutThresholdDrops: '1500000', reserveDrops: '20000000', lastWillReserveDrops: '3000000', evrReserve: '0', lastWillGraceRounds: 5, leaseExtendMoments: 4, baseFeeDrops: '12', lpMinDepositDrops: '1000000', lpMaxPoolDrops: '60000000' },
+  });
+  const { cluster, mock, master } = sim;
+  t.after(() => cluster.stop());
+  const errors = [];
+  cluster.on('error', (e) => errors.push(e));
+  const FEE = 12n * 5n; // what a multisigned transaction costs: 3 signers + 2
+  const ALICE_HOME = 'rAnnPayoutAddress1111111111111111'; // (no 'l': not a base58 letter)
+
+  // Alice, through the plugin: a 10 XAH channel, 6 XAH claimed (redeemed: above the threshold).
+  // Carol, a raw client: a 5 XAH channel, 3 XAH claimed (stays unredeemed). Bob just receives.
+  const aliceKeys = H.channelKeys(); const carolKeys = H.channelKeys();
+  mock.fund(aliceKeys.address, 100_000_000n); mock.fund(carolKeys.address, 100_000_000n);
+  const aliceChannel = mock.createChannel({ account: aliceKeys.address, destination: master, amount: 10_000_000n, publicKey: aliceKeys.publicKey });
+  const carolChannel = mock.createChannel({ account: carolKeys.address, destination: master, amount: 5_000_000n, publicKey: carolKeys.publicKey });
+  const alice = new HotPocketPlugin({ keys: edKeys(), servers: ['sim://cluster'], createClient: async ({ keys }) => new SimClient(cluster, keys) });
+  const bob = sim.peerClient(); const carol = sim.peerClient();
+  await alice.connect(); await bob.connect(); await carol.connect();
+  const bOut = collect(bob); const cOut = collect(carol);
+  const lpEvents = []; alice.on('lp', (m) => lpEvents.push(m));
+  const payouts = []; alice.on('payout', (m) => payouts.push(m));
+  cluster.start();
+  await sleepRounds(cluster, 1);
+  assert.equal((await alice.sendClaim({ channel: aliceChannel, amount: 6_000_000, privateKey: aliceKeys.privateKey })).ok, true);
+  await submit(carol, H.claimInput(carolChannel, 3_000_000, carolKeys.privateKey));
+  await submit(bob, { t: 'settle_to', addr: 'rBobPayoutAddress1111111111111111' });
+  await waitFor(cluster, () => mock.channels.get(aliceChannel).balance === 6_000_000n, 12);
+  await sleepRounds(cluster, 2);
+
+  // The pool before anyone buys in: 50 XAH of float + 6 XAH redeemed - the redemption's fee
+  // + 3 XAH still in Carol's claim - 9 XAH owed - 3 XAH of ledger reserve = 47 XAH less a fee.
+  let pool = await alice.getPool();
+  assert.equal(pool.poolValue, String(47_000_000n - FEE), JSON.stringify(pool));
+  assert.equal(pool.totalShares, '0');
+  assert.equal(pool.open, true);
+  assert.equal(pool.liquidValue, String(56_000_000n - FEE - 20_000_000n - 9_000_000n), 'what could be paid out now, keeping the 20 XAH operating reserve');
+  const V0 = BigInt(pool.poolValue);
+  // Alice deposits 4 XAH of her 6: the pool begins — one share per drop of the cluster's own
+  // float, and 4 M shares for her. Carol's 2 XAH buy in at the same price.
+  const dep = await alice.depositLiquidity(4_000_000);
+  assert.equal(dep.ok, true, JSON.stringify(dep));
+  assert.deepEqual([dep.deposited, dep.shares, dep.yourShares, dep.totalShares, dep.poolValue, dep.balance], ['4000000', '4000000', '4000000', String(V0 + 4_000_000n), String(V0 + 4_000_000n), '2000000']);
+  assert.equal(lpEvents.length, 1);
+  assert.deepEqual(await alice.depositLiquidity('abc'), { t: 'lp', id: 'lp2', ok: false, reason: 'bad amount' }, 'refused at the door: answered, not left hanging');
+  await submit(carol, { t: 'lp', deposit: '2000000' });
+  await sleepRounds(cluster, 2);
+  const carolDep = find(cOut, (m) => m.t === 'lp');
+  assert.equal(carolDep.shares, '2000000', JSON.stringify(carolDep));
+  const S1 = V0 + 6_000_000n;
+  assert.equal(carolDep.totalShares, String(S1));
+  assert.equal((await alice.getInfo()).pool.ownShares, String(V0));
+
+  // Alice pays Bob 1 XAH through the connector: the 1 % fee is the pool's, so every share —
+  // the cluster's own, Alice's and Carol's — is worth a little more.
+  const { fulfillment, condition } = H.condition();
+  const prepare = IlpPacket.serializeIlpPrepare({ amount: '1000000', destination: `${H.peerAddress(sim.config, bob.publicKey)}.x`, expiresAt: new Date(Date.now() + 30_000), executionCondition: condition, data: Buffer.alloc(0) });
+  const replyP = alice.sendData(prepare);
+  await waitFor(cluster, () => find(bOut, (m) => m.t === 'ilp'), 6);
+  await submit(bob, H.fulfillInput(find(bOut, (m) => m.t === 'ilp').id, fulfillment));
+  assert.equal(IlpPacket.deserializeIlpPacket(await replyP).type, IlpPacket.Type.TYPE_ILP_FULFILL);
+  await sleepRounds(cluster, 2);
+  pool = await alice.getPool();
+  const V1 = V0 + 6_000_000n + 10_000n;
+  assert.equal(pool.poolValue, String(V1), 'deposits and the fee');
+  assert.equal(pool.yourShares, '4000000');
+  assert.equal(pool.yourValue, String((4_000_000n * V1) / S1));
+  assert.ok(BigInt(pool.yourValue) > 4_000_000n, 'worth more than she put in');
+  assert.equal(pool.sellableShares, '4000000', 'all of it sells: the ledger holds far more than is owed');
+
+  // She sells everything at the new value, into her balance, and has that paid out.
+  const sold = await alice.withdrawLiquidity('all');
+  assert.equal(sold.ok, true, JSON.stringify(sold));
+  const credited = (4_000_000n * V1) / S1;
+  assert.deepEqual([sold.withdrawn, sold.credited, sold.yourShares, sold.balance, sold.totalShares], ['4000000', String(credited), '0', String(1_000_000n + credited), String(S1 - 4_000_000n)], '1 XAH of balance left after paying Bob, plus the sale');
+  await alice.setPayoutAddress(ALICE_HOME);
+  await alice.withdraw();
+  await waitFor(cluster, () => payouts.some((m) => m.status === 'validated'), 12);
+  assert.equal(mock.balance(ALICE_HOME), 1_000_000n + credited, 'paid on the ledger: her 1 XAH and what her shares were worth');
+  assert.equal((await alice.getBalance()).lpShares, '0');
+  pool = await alice.getPool();
+  assert.equal(pool.poolValue, String(V1 - credited - FEE), "the pool is worth what is left: Carol's and the cluster's shares, less the fee of Alice's payout");
+
+  // The hosts can no longer be paid: the last will. Bob's balance goes home first; Carol's 1 XAH
+  // of balance goes to the account that funded her channel; then, with nothing else left to
+  // pay, her 2 M shares are sold at what the pool is worth and follow — less her payout's fee.
+  mock.acct(master).evr = 0;
+  for (const lease of mock.leases.values()) lease.expiresAt = Date.now() + 20 * 60_000;
+  await waitFor(cluster, () => find(cOut, (m) => m.t === 'lp' && m.cashedOut), 40);
+  const cashed = find(cOut, (m) => m.t === 'lp' && m.cashedOut);
+  assert.equal(cashed.withdrawn, '2000000');
+  pool = await alice.getPool();
+  assert.equal(pool.open, false);
+  assert.equal(pool.totalShares, String(V0), "the cluster's own shares are all that remain");
+  assert.equal(pool.providerShares, '0');
+  await waitFor(cluster, () => mock.balance(carolKeys.address) === 100_000_000n - 5_000_000n + 1_000_000n + BigInt(cashed.credited), 20);
+  assert.equal(mock.balance('rBobPayoutAddress1111111111111111'), 990_000n);
+  assert.equal(mock.channels.get(carolChannel).balance, 3_000_000n, 'her claim was redeemed on the way');
+  // Her shares were sold at the pool's value once everyone else was paid: what the account then
+  // held above the ledger's reserve, times her share of it, less one fee.
+  const carolPaid = find(cOut, (m) => m.t === 'payout' && m.status === 'validated' && m.amt === cashed.credited);
+  assert.ok(carolPaid, JSON.stringify(cOut.filter((m) => m.t === 'payout')));
+  assert.ok(BigInt(cashed.credited) > 2_000_000n - 10_000n && BigInt(cashed.credited) < 2_010_000n, `about 2 XAH: ${cashed.credited}`);
+  // Nobody buys in or sells while the connector winds down.
+  await submit(carol, { t: 'lp', deposit: '1000000' });
+  await sleepRounds(cluster, 2);
+  assert.equal(find(cOut, (m) => m.t === 'lp' && m.ok === false).reason, 'connector is winding down: providers are cashed out last');
+
+  await cluster.stop();
+  assert.deepEqual(errors, [], 'no consensus forks');
+  assert.equal(cluster.forked, false);
+});

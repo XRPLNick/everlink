@@ -104,9 +104,40 @@ Asks for your whole balance to be paid out now (if it is at least the connector'
 
 Read requests, answered by the connected node without a consensus round. `getInfo()` returns
 your ILP address, the connector's prefix and account, fees, limits and counters; `getBalance()`
-returns `{ balance, held, payoutAddress, pendingPayout }`. Field lists are in
+returns `{ balance, held, payoutAddress, pendingPayout, lpShares, … }`. Field lists are in
 [peer-protocol.md](peer-protocol.md#read-requests-peer--node-answered-immediately). Amounts are
 strings of drops.
+
+## Liquidity calls
+
+The connector's float can be yours: balance turned into shares of its pool earns the fees and
+bears the costs, pro rata, and is sold back at what the pool is then worth — the rules are in
+[money.md](money.md#liquidity-providers-shares-of-the-pool). Nothing in the ILP interface
+changes for a provider; these are extra.
+
+### `await plugin.depositLiquidity(drops = 'all') → lp`
+
+Moves `drops` of your balance (`'all'`: the whole balance) into shares. Resolves with the
+connector's `lp` answer: `{ ok: true, deposited, shares, yourShares, totalShares, poolValue,
+balance }`, or `{ ok: false, reason, … }` (refusals do not reject the promise; a malformed
+request refused at the door resolves the same way). Rejects only when the input could not be
+submitted, when no answer came within 30 s, or when the plugin was disconnected before the
+answer came — in which case the outcome is unknown: check `getPool()` before repeating a
+deposit. Requests are matched to answers by an id the plugin adds.
+
+### `await plugin.withdrawLiquidity(shares = 'all') → lp`
+
+Sells `shares` of yours back into balance at the pool's value (`'all'`: every share that can be
+sold now — a sale is limited to what the connector could pay out at once without touching its
+operating reserve; a number is sold whole or refused with `sellableShares`). Resolves with
+`{ ok: true, withdrawn, credited, balance, yourShares, totalShares, poolValue }` or `{ ok: false,
+reason, … }`. The balance is then paid out like any other (`setPayoutAddress`, `withdraw`).
+
+### `await plugin.getPool()`
+
+The `pool` read request: `poolValue`, `liquidValue`, `totalShares`, `ownShares`,
+`providerShares`, `yourShares`, `yourValue`, `sellableShares`, `minDeposit`, `cap`,
+`startedLcl`, `open`.
 
 ## Events
 
@@ -118,6 +149,7 @@ strings of drops.
 | `last_will` | `{ active, deadline, balance?, payoutTo?, payoutSource?, hint?, heir? }` | The connector is winding down (`active: true`: its hosting ends at `deadline` and your balance is being paid to `payoutTo`; with an heir named, a homeless balance goes to `heir`) or has recovered (`active: false`). See [money.md](money.md#if-the-cluster-dies-the-last-will). |
 | `successor` | `{ phase, addr?, nodes?, build?, deadline?, announced? }` | The connector has an heir (`announced`: it keeps working until `deadline`; withdraw before then if you do not want to follow), is handing over (`handing-over`: your balance is going to the heir under your key), is done, or the name was withdrawn (`none`). Reconnect to the heir's `nodes` with the same keys; nothing else is needed. See [money.md](money.md#succession-the-heir). |
 | `inherited` | `{ amt, tx, from, balance }` | This connector credited you a balance handed over by its predecessor `from`. |
+| `lp` | `{ ok, deposited?, withdrawn?, credited?, shares?, yourShares?, totalShares?, poolValue?, balance?, reason?, cashedOut? }` | Every `lp` answer, whether or not it resolves one of your calls. `cashedOut: true` is the connector's own doing: it is winding down or handing over, every peer was settled, and your shares were sold at the pool's value into your balance, which goes out with the rest. |
 | `ack` | `{ of: 'settle_to' \| 'withdraw', … }` | A setting was applied. |
 | `connector_error` | `{ reason, ref? }` | The connector answered one of your inputs with `err` (also passed to `log`). |
 | `message` | any other output | Forward-compatibility hook. |

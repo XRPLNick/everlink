@@ -19,9 +19,11 @@ Peers can read the values that matter to them with the `info` read request; they
 | `feeBps` *info* | `10` | `25` | Spread taken from every fulfilled packet, in basis points, rounded up per packet. |
 | `feeFlat` *info* | `"0"` | `"0"` | Extra drops taken per fulfilled packet. |
 | `minExpiryWindowMs` *info* | `5000` | `8000` | Shaved off the expiry at each hop; a Prepare must expire more than two windows after the consensus timestamp. Must exceed a round comfortably. |
+| `maxHoldMs` *info* | `60000` | `60000` | The longest a packet is held: a Prepare whose expiry (less one window) is further away is forwarded with an expiry this far off instead, and refunded (`R00`) when that passes — so nobody can park funds or probe credit in holds. STREAM's 30-second packets are untouched. |
 | `maxPacketAmount` *info* | `"1000000000"` | same | Largest Prepare accepted (1 000 XAH); larger ones get `F08` with the limit in the data. |
 | `maxPendingPerPeer` | `500` | `500` | Prepares one peer may have in flight (`T03` beyond). |
-| `probeCreditDrops` | `"10000"` | `"10000"` | Credit every peer gets on top of its balance so unfunded receivers can answer STREAM's rate probes. |
+| `probeCreditDrops` | `"10000"` | `"10000"` | Credit every peer gets on top of its balance so unfunded receivers can send STREAM's rate probes. |
+| `probeCreditTotalDrops` | `"1000000"` | `"1000000"` | All the probe credit the cluster will ever extend (1 XAH): every negative balance and every debt written off with a pruned peer counts against it; past it, unfunded peers get `T04`. A fulfilled packet on credit is the one loan the connector can be made to give, and this bounds it for good. |
 | `devFaucetDrops` | `"0"` | `"0"` | **Development only**: starting balance handed to every new peer on clusters without a ledger. Never set on a real deployment. |
 | `maxPeers` | `10000` | `10000` | Cap on peer records (`err: connector is full` beyond). |
 | `idlePeerRounds` | `20000` | `20000` | Peers that owe nothing, hold nothing and have been silent this many rounds are forgotten (checked every 100 rounds). |
@@ -45,6 +47,8 @@ Peers can read the values that matter to them with the `info` read request; they
 | `stewardKey` *info* | `null` | the deploy's user key (from the twelfth cluster on) | The HotPocket user key that may name this cluster's [heir](money.md#succession-the-heir) — and do nothing else. `null`: the cluster cannot be succeeded. The deploy kit fills in `user.mainnet.keys.json`'s public key unless `EVERLINK_STEWARD` says otherwise (`none` disables). |
 | `successionNoticeSec` *info* | `604800` | `604800` | The least notice between naming the heir and the hand-over (seven days); the steward may ask for more. `EVERLINK_NOTICE_SEC` overrides it at deployment. |
 | `predecessorAddress` *info* | `null` | the account inherited from, or `null` | The cluster this one inherits from: its `everlink/inherit` payments credit peers here. `EVERLINK_PREDECESSOR` at deployment (`run-mainnet-heir.cmd` reads it from `predecessor.address.txt`). |
+| `lpMinDepositDrops` *info* | `"1000000"` | `"1000000"` | The least a [liquidity provider](money.md#liquidity-providers-shares-of-the-pool) may deposit at a time (1 XAH): keeps share dust out. |
+| `lpMaxPoolDrops` *info* | `"100000000"` | `"20000000"` | The most the pool may be worth after a deposit (100 XAH; 20 XAH on the mainnet deployments): bounds what is at stake in one cluster while this is new. `EVERLINK_LP_CAP` at deployment; `"0"` takes no deposits at all. |
 
 Failed payouts back off: 20 rounds after the first failure, doubling per failure, at most 2 000
 rounds; a `settle_to` with a different address or tag, or a successful payout, resets it. A

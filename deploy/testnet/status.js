@@ -49,6 +49,7 @@ async function probe(node) {
         say(`    ${n.id.slice(0, 10)} paid until ${new Date(n.expiresAt).toISOString()} (${Math.round((n.expiresAt - Date.now()) / 60000)} min)${n.signer ? '' : ' not a signer'}${n.nomadPending ? ' (everpocket buying its initial life)' : ''}${l.pending ? ` renewal ${l.pending} in flight` : ''}${l.attempts ? ` ${l.attempts} failed attempt(s), next at lcl ${l.backoffUntilLcl}` : ''}${l.extendedLcl ? ` last renewed lcl ${l.extendedLcl}` : ''}`);
       }
     } else if (info && info.leaseNote) say(`  hosting: no lease fact (${info.leaseNote})`);
+    if (info && info.pool) say(`  pool: worth ${(Number(info.pool.poolValue) / 1e6).toFixed(6)} XAH (${(Number(info.pool.liquidValue) / 1e6).toFixed(6)} liquid), ${info.pool.totalShares} shares of which ${info.pool.ownShares} the cluster's own; deposits of ${Number(info.pool.minDeposit) / 1e6} XAH and up, cap ${Number(info.pool.cap) / 1e6} XAH`);
     if (info && info.build !== undefined) say(`  build ${info.build || 'unknown'}; steward ${info.stewardKey ? info.stewardKey.slice(0, 12) + '…' : 'none'}; heir ${info.successor ? `${info.successor.address} (${info.successor.phase}, hand-over ${new Date(info.successor.deadline).toISOString()})` : 'none'}; predecessor ${info.predecessorAddress || 'none'}${info.inherited ? `, ${info.inherited} balance(s) inherited` : ''}`);
     if (diag && diag.last) {
       const l = diag.last;

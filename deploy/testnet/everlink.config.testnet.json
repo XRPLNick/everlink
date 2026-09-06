@@ -28,7 +28,9 @@
     "leaseExtendMoments": 24,
     "stewardKey": null,
     "successionNoticeSec": 604800,
-    "predecessorAddress": null
+    "predecessorAddress": null,
+    "lpMinDepositDrops": "1000000",
+    "lpMaxPoolDrops": "100000000"
   },
   "xahau": {
     "enabled": true,

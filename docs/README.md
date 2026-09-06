@@ -12,11 +12,11 @@ the reasoning behind the design is in the [design note](design.html).
 | [Getting started](getting-started.md) | From zero to a paid STREAM payment: identity, connecting, funding with a channel claim, paying, receiving, getting paid out. Complete example. |
 | [Peer protocol](peer-protocol.md) | The JSON messages over the HotPocket user channel, their fields and limits, read requests, and every ILP rejection code the connector emits. |
 | [Plugin API](plugin-api.md) | `ilp-plugin-hotpocket` reference: constructor, methods, events, helpers. |
-| [Money: funding, fees, settlement](money.md) | How balances, holds, claims, redemptions and payouts work; what a peer risks and what the connector risks; the last will that pays everyone out if the cluster's hosting lapses; succession, by which a cluster hands everything to an heir. |
+| [Money: funding, fees, settlement](money.md) | How balances, holds, claims, redemptions and payouts work; what a peer risks and what the connector risks; the last will that pays everyone out if the cluster's hosting lapses; succession, by which a cluster hands everything to an heir; liquidity providers, who hold shares of the pool and nothing else. |
 | [Configuration](configuration.md) | Every key in `everlink.config.json`, its default and its effect — the numbers a peer sees in the `info` read request. |
 | [Troubleshooting](troubleshooting.md) | The errors and rejections you will meet, what they mean and what to do. |
 | [Glossary](glossary.md) | HotPocket, Evernode, ILP and Xahau terms used throughout. |
-| [Verify the mainnet run](proof.md) | The on-ledger evidence of the 3 and 4 September 2026 runs — the payment, the self-funding, the death of the second cluster and the third cluster's own renewals — and a decoded packet trace. |
+| [Verify the mainnet run](proof.md) | The on-ledger evidence of the 3–6 September 2026 runs — the payment, the self-funding, the death of the second cluster and the third cluster's own renewals, three days running — and a decoded packet trace. |
 
 ## The model in one paragraph
 
@@ -28,8 +28,9 @@ verifies the signature in-contract and credits you at once. To pay, send ILP Pre
 (normally by pointing `ilp-protocol-stream` at the plugin); to receive, register a data handler
 (normally a STREAM server). Fulfilled packets move value between balances minus a
 basis-point fee. To get money out, name a Xahau address and either wait for the payout threshold
-or ask; the cluster co-signs a Payment to you. Every step is a normal ILP or Xahau action, and
-nothing you do depends on trusting any single host.
+or ask; the cluster co-signs a Payment to you. To lend the connector float, turn balance into
+shares of its pool, which earn its fees and sell back at what the pool is then worth. Every
+step is a normal ILP or Xahau action, and nothing you do depends on trusting any single host.
 
 ## Versions
 

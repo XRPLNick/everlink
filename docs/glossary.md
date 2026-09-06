@@ -81,6 +81,12 @@ from everpocket's cluster record, the account's SignerList and Evernode's moment
 voted on like every other fact. The core renews leases from it (most urgent node first, one per
 round) and runs its last will on it. Shown as `lease` in the `info` read request.
 
+**Liquidity provider** — A peer holding shares of the pool: it deposited balance into the
+connector's float, earns the fees and bears the costs pro rata, and sells back at the pool's
+value — as much as the connector's liquidity allows at the time. No say in anything; settled
+last when the cluster winds down or hands over. See
+[money.md](money.md#liquidity-providers-shares-of-the-pool).
+
 **Master account / cluster account** — The Xahau account the cluster controls through its
 SignerList: destination of peers' channels, source of payouts and lease payments. `masterAddress`
 in the configuration and in the `info` read request.
@@ -104,17 +110,26 @@ made when the peer's balance reaches the payout threshold or on `withdraw`.
 
 **Peer** — Anyone connected to the connector with a HotPocket key: payer, receiver or both.
 
+**Pool** — The connector's own money, valued: its ledger balance plus its unredeemed claims,
+less everything it owes its peers and the ledger's reserve for the account. Divided into shares
+once a liquidity provider buys in; the cluster holds shares for the float it began with.
+
 **Predecessor** — The cluster an heir inherits from, named in its configuration; only that
 account's tagged payments credit peers.
 
 **Probe credit** — 0.01 XAH the connector extends to every peer beyond its balance so receivers
-that never funded anything can answer STREAM's rate probes.
+that never funded anything can send STREAM's (unfulfillable) rate probes; 1 XAH in all over the
+cluster's life, after which unfunded peers wait for debts to be repaid.
 
 **Read request** — A HotPocket query answered by one node from agreed state without a consensus
 round (`info`, `balance`, `channels`, `diag`).
 
 **Redemption** — The connector turning a claim into ledger balance with a multisigned
 `PaymentChannelClaim`.
+
+**Share** — A pro-rata claim on the pool's value, bought with a deposit at the price of the
+moment (`deposit × shares ÷ value`) and sold back the same way. Reported in `balance` as
+`lpShares` and in `pool`.
 
 **Signer list / quorum** — Xahau's native multisig: the master account lists the nodes' signer
 keys with weights and a quorum; a transaction is valid when enough signers sign it (2 of 3 on

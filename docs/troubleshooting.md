@@ -54,7 +54,9 @@ key, not the Xahau account.
 
 **`T04 insufficient prepaid balance; send a payment-channel claim`** — the packet amount exceeds
 your balance plus the 0.01 XAH probe credit. Expected for STREAM's large rate probes (10⁹
-drops) — the library takes it in stride; for real packets, claim more.
+drops) — the library takes it in stride; for real packets, claim more. With `… and the probe
+credit is used up`, the cluster's lifetime budget for that credit (1 XAH) is spent: an unfunded
+peer cannot even probe until debts are repaid — fund a small balance with a claim.
 
 **`F08 packet exceeds maximum amount`** — above `maxPacketAmount` (1 000 XAH). Also expected for
 STREAM's largest probe (10¹² drops); STREAM reads the limit from the reject and sizes its
@@ -130,6 +132,32 @@ key (or to your address, if you had asked to withdraw), and you reconnect to one
 what you `inherited`. Channels to the old account can be closed; the heir needs a channel of its
 own and a `settle_to` of its own. If you missed the event, `getInfo()` on the old cluster shows
 `successor` for as long as its hosts keep it alive.
+
+## Providing liquidity
+
+**`lp … reason: the pool is not that liquid now`** — a sale may only turn into balance what the
+connector could pay out at once beyond everything it owes, keeping its operating reserve;
+`sellableShares` says how many of your shares would sell right now. Sell that many
+(`withdrawLiquidity('all')` does), and the rest later — the pool's liquidity grows with every
+fee and every redemption — or leave them for the cash-out at the end. Your shares are worth
+what `getPool().yourValue` says either way.
+
+**`lp … reason: the pool is full`** — the cluster's cap (`lpMaxPoolDrops`, 20 XAH on the
+mainnet deployments) would be exceeded; a smaller deposit may fit (`cap` less `poolValue`).
+
+**`lp … reason: the pool has no value now`** — the connector owes more than it holds above the
+ledger reserve, or holds exactly that; a deposit would be eaten by the deficit and a sale has
+nothing to sell for. Wait for fees or redemptions, and look at `getPool()` first.
+
+**An `lp` event with `cashedOut: true`** — the cluster is winding down or handing over; every
+peer's balance was settled and your shares were then sold at the pool's value into your
+balance, which is going out with the rest: to your payout address (or the account that funded
+your channel) in a wind-down, to the heir under your key in a hand-over. Nothing to do.
+
+**`depositLiquidity` / `withdrawLiquidity` rejected with `no answer from the connector`** — the
+input was accepted but no `lp` output came back within 30 s: the cluster is stalled or your
+connection dropped mid-way. `getPool()` and `getBalance()` show whether it went through; do not
+repeat a deposit blindly.
 
 **`plugin is disconnected` / `plugin not connected` right after a payment** — `ilp-protocol-stream`
 disconnects the plugin when the connection ends (`conn.end()`) or the server closes. Call

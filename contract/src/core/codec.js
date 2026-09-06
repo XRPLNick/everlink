@@ -15,18 +15,21 @@
 //        Where outbound payouts for this peer should go (Xahau classic address).
 //   {"t":"withdraw"}
 //        Ask for the whole available balance to be paid out now.
+//   {"t":"lp","deposit":"<drops>"|"all"}   {"t":"lp","withdraw":"<shares>"|"all"}
+//        Liquidity: move balance into the pool for shares, or shares back into balance (money.md).
 //   {"t":"succeed","addr":"r...","nodes":[{"domain":"host","userPort":26203,"contractId":"..."}],"build":"<sha256>","noticeSec":604800}
 //        From the steward key only: name the cluster that inherits this one (money.md, "Succession").
 //        {"t":"succeed","cancel":true} withdraws the name while the notice is still running.
 //
 // Peer -> connector (read requests, served in readonly mode, no state change):
-//   {"t":"info"}  {"t":"balance"}  {"t":"channels"}
+//   {"t":"info"}  {"t":"balance"}  {"t":"channels"}  {"t":"pool"}
 //
 // Connector -> peer (contract outputs):
 //   {"t":"ilp","id":..,"p":..}          forwarded Prepare, or Fulfill/Reject reply
 //   {"t":"claim_ack","ch":..,"amt":..,"ok":true|false,"reason":..,"credited":..}
 //   {"t":"payout","status":"submitted"|"validated"|"failed","amt":..,"tx":..}
 //   {"t":"last_will","active":true|false,"deadline":..,"balance":..,"payoutTo":..}  winding down / recovered
+//   {"t":"lp","ok":true|false,"reason":..,"deposited":..,"withdrawn":..,"credited":..,"shares":..,"yourShares":..}
 //   {"t":"successor","phase":"announced"|"handing-over"|"done"|"none","addr":..,"nodes":[..],"build":..,"deadline":..}
 //   {"t":"inherited","amt":..,"tx":..,"from":..}   a balance that arrived from the predecessor cluster
 //   {"t":"err","reason":..,"ref":..}
@@ -36,6 +39,9 @@ const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const HEX64_RE = /^[0-9A-Fa-f]{64}$/;
 const HEX_RE = /^[0-9A-Fa-f]+$/;
 const DROPS_RE = /^[0-9]{1,20}$/;
+const MAX_UINT64 = (1n << 64n) - 1n;
+// Decimal string of drops (or shares) that the core's uint64 arithmetic can take.
+const isDrops = (v) => typeof v === 'string' && DROPS_RE.test(v) && BigInt(v) <= MAX_UINT64;
 const XRPL_ADDR_RE = /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/;
 const HOSTNAME_RE = /^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
 const MAX_SUCCESSOR_NODES = 16;
@@ -47,6 +53,15 @@ function parseInput(buf) {
   let msg;
   try { msg = JSON.parse(buf.toString('utf8')); } catch (e) { return { error: 'not json' }; }
   if (!msg || typeof msg !== 'object' || typeof msg.t !== 'string') return { error: 'missing type' };
+  // An `err` answer names what it answers: the message's id when it has a well-formed one, else its type.
+  const ref = typeof msg.id === 'string' && ID_RE.test(msg.id) ? msg.id : msg.t;
+  const r = parseTyped(msg);
+  if (r.error) r.ref = ref;
+  return r;
+}
+
+function parseTyped(msg) {
+  const bad = (error) => ({ error });
   switch (msg.t) {
     case 'ilp': {
       if (!ID_RE.test(msg.id || '')) return { error: 'bad id' };
@@ -58,7 +73,7 @@ function parseInput(buf) {
     }
     case 'claim': {
       if (!HEX64_RE.test(msg.ch || '')) return { error: 'bad channel' };
-      if (!DROPS_RE.test(msg.amt || '')) return { error: 'bad amount' };
+      if (!isDrops(msg.amt)) return { error: 'bad amount' };
       if (typeof msg.sig !== 'string' || !HEX_RE.test(msg.sig) || msg.sig.length > 200) return { error: 'bad signature' };
       return { msg: { t: 'claim', channel: msg.ch.toUpperCase(), amount: msg.amt, signature: msg.sig.toUpperCase() } };
     }
@@ -73,6 +88,18 @@ function parseInput(buf) {
     }
     case 'withdraw':
       return { msg: { t: 'withdraw' } };
+    case 'lp': {
+      // Optional id: echoed in the answer (and as `ref` in an err), so a client can match them.
+      if (msg.id !== undefined && msg.id !== null && !ID_RE.test(msg.id)) return bad('bad id');
+      const hasDeposit = msg.deposit !== undefined && msg.deposit !== null;
+      const hasWithdraw = msg.withdraw !== undefined && msg.withdraw !== null;
+      if (hasDeposit === hasWithdraw) return bad(hasDeposit ? 'deposit or withdraw, not both' : 'deposit or withdraw');
+      const v = hasDeposit ? msg.deposit : msg.withdraw;
+      if (v !== 'all' && !isDrops(v)) return bad('bad amount');
+      const out = hasDeposit ? { t: 'lp', deposit: v } : { t: 'lp', withdraw: v };
+      if (msg.id !== undefined && msg.id !== null) out.id = msg.id;
+      return { msg: out };
+    }
     case 'succeed': {
       if (msg.cancel === true) return { msg: { t: 'succeed', cancel: true } };
       if (!XRPL_ADDR_RE.test(msg.addr || '')) return { error: 'bad address' };
@@ -102,6 +129,8 @@ function parseInput(buf) {
     }
     case 'info': case 'balance': case 'channels':
       return { msg: { t: msg.t } };
+    case 'pool':
+      return { msg: { t: 'pool' } };
     default:
       return { error: 'unknown type' };
   }

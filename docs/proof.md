@@ -253,12 +253,29 @@ This is the first time a cluster of this project has renewed all of its nodes un
 The next renewals fall due about 17:31 UTC on 6 September; the master key stays with a
 person until they too have happened.
 
+## Day four: and again
+
+They happened. At 17:31 UTC on 6 September, with nobody watching for the second day running,
+the account's transaction list shows the same three payments once more:
+
+| UTC | Ledger | Hash | What it is |
+|---|---|---|---|
+| 17:31:12 | 25,613,535 | `E7824BBAC235945E380079FBC84C75D73D90BB6780C252FE958425486AD962E1` | `Payment` of 0.000024 EVR to `rLJU57DimMryraUobdL3iiAMhMmHHfCmnf` (zeb-a-nodew-04.xahaud.xyz), `evnExtendLease`, three signers — 24 more moments for node 3 |
+| 17:31:20 | 25,613,537 | `12D0B98B783A18A02C30B2BEF7A5576FB44FBEF2F27E29EE7F0048952C68EA20` | the same for node 2, `rfHECp4mtFnc6Y3jTsknjJocCisCVjtjf9` (xrp-arnie13.sbs.xrp-arnie1.com), three signers |
+| 17:31:22 | 25,613,539 | `93D026AE3283B96880E2A14B8DE851833420965403AE926FDEBD9CEA963901AD` | the same for node 1, `rfW86DFVRKUCc53pKdWTyGFMTfeYNNERhs` (evernode.kimchigraphics.com), three signers |
+
+Sequences 841857703–705, 600 drops of fee each, the same order as the day before (the leases
+end together, the tie is broken by node id), and nothing else on the account in between; it
+holds 9.990038 XAH after them. That makes three renewal rounds in three days, two of them
+unattended — the condition set for retiring this account's master key. Whether to retire it
+is a decision for its owner, not the cluster; nothing in the code depends on it.
+
 ## What this does and does not prove
 
 It proves that a HotPocket contract running on three Evernode hosts observed the ledger,
 verified an off-ledger payment-channel claim, routed an ILP/STREAM payment, produced valid
 multisigned Xahau transactions under 2-of-3 consensus, paid for its own hosting from its own
-account — ten times across two clusters, the last four of them with no one watching — and
+account — thirteen times across two clusters, seven of them with no one watching — and
 that no person could sign for the first cluster's account after 20:43 UTC on 3 September: no
 operator process anywhere, no human signing anything after the cluster was created, and no
 key left that could. (The second cluster's account still has its master key, on purpose, until

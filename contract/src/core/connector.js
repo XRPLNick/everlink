@@ -27,6 +27,15 @@
 //     when the nodes' hosting is about to lapse and has not been extended, the connector stops
 //     taking money, redeems every claim and pays every peer out to where its money belongs —
 //     while it can still sign. Driven by the same lease fact.
+//   * Liquidity providers: a peer can turn balance into shares of the pool — the connector's
+//     own equity: what is on the ledger and in unredeemed claims, less what it owes and the
+//     ledger reserve. Fees raise the value of every share; hosting lowers it. A share is sold
+//     back at that value into a balance, paid out like any other — but only as many as the
+//     connector could pay out right now without touching its operating reserve; the rest sells
+//     later or is cashed out at the end. The cluster holds shares for the float it started with.
+//     Providers have withdrawal rights over their share and nothing else: no parameter, no vote,
+//     no say in who inherits. In a wind-down or hand-over they are settled after every peer's
+//     balance, at whatever the pool is then worth.
 //   * Succession: the only change a person can make to a running cluster is to tell it which
 //     cluster inherits it. The steward key names an heir; peers get notice, during which
 //     anything can be withdrawn; then every balance is handed to the heir as a payment tagged
@@ -89,9 +98,11 @@ const DEFAULT_CONFIG = Object.freeze({
   feeBps: 10,                       // 0.10% spread
   feeFlat: '0',                     // extra drops per fulfilled packet
   minExpiryWindowMs: 5000,          // shaved off expiry at each hop; must exceed a round
+  maxHoldMs: 60000,                 // the longest a packet is held for: a later expiry is cut to this (ilp-connector's maxHoldTime)
   maxPacketAmount: '1000000000',    // 1000 XAH per packet
   maxPendingPerPeer: 500,
   probeCreditDrops: '10000',        // tiny credit line (0.01 XAH) so unfunded peers can probe rates
+  probeCreditTotalDrops: '1000000', // ... and 1 XAH of it in all, for the cluster's life: a fulfilled probe-credit packet is a debt written off
   devFaucetDrops: '0',              // DEV ONLY: starting balance for every new peer (local clusters without a ledger)
   maxPeers: 10000,                  // cap on peer records (each HotPocket key is a potential peer)
   idlePeerRounds: 20000,            // forget peers with nothing owed that have been silent this long
@@ -121,6 +132,10 @@ const DEFAULT_CONFIG = Object.freeze({
   // most urgent node first, one per round. 0 for leaseExtendAheadMoments disables renewals.
   leaseExtendAheadMoments: 2,
   leaseExtendMoments: 24,
+  // Liquidity (see money.md): the least a deposit may be, and the most the pool may be worth
+  // after one — the custodial exposure this cluster is allowed to carry.
+  lpMinDepositDrops: '1000000',
+  lpMaxPoolDrops: '100000000',
   // Succession (see money.md). The steward — one HotPocket user key, the deployer's own — can do
   // exactly one thing: name the cluster that inherits this one. Peers get at least this much
   // notice, during which anything can be withdrawn; then every balance is handed to the heir as
@@ -153,9 +168,11 @@ function initialState() {
       leaseNote: null,      // why the bridge could not (fully) tell, when it could not
       clock: null,          // Evernode's moment clock once a vote carried it: { momentSec, baseIdx }
       accountReserve: null, // the ledger's own reserve for the account (base + owner count x increment), when the bridge can tell
+      creditWrittenOff: '0', // probe credit that left with pruned peers who never repaid it
     },
     lastWill: null,         // set while winding down: { sinceLcl, sinceTs, deadlineMs }
     leases: {},             // node pubkey -> renewal bookkeeping: { pending, attempts, backoffUntilLcl, lastLcl, extendedLcl, moments }
+    pool: { totalShares: '0', ownShares: '0', startedLcl: null }, // liquidity shares: providers' and the cluster's own
     succession: null,       // the heir, once named: { to: { address, nodes, build }, phase, deadlineTs, ... }
     inheritance: { scannedTo: 0, credited: {} }, // hand-over payments from the predecessor, credited once each (by hash)
     stats: { prepares: 0, fulfills: 0, rejects: 0, expiries: 0, claims: 0 },
@@ -167,7 +184,7 @@ function ensurePeer(state, pubkey, lcl, config) {
   if (!p) {
     p = state.peers[pubkey] = {
       balance: str((config && config.devFaucetDrops) || '0'), held: '0', payoutAddress: null, payoutTag: null,
-      withdrawRequested: false, inflight: {}, pendingPayout: null,
+      withdrawRequested: false, inflight: {}, pendingPayout: null, lpShares: '0',
       firstSeenLcl: lcl, lastSeenLcl: lcl,
     };
   }
@@ -549,10 +566,10 @@ class RoundContext {
 
   handleInput(peer, raw) {
     const parsed = codec.parseInput(raw);
-    if (parsed.error) { this.out(peer, { t: 'err', reason: parsed.error }); return; }
+    if (parsed.error) { this.out(peer, parsed.ref ? { t: 'err', reason: parsed.error, ref: parsed.ref } : { t: 'err', reason: parsed.error }); return; }
     const msg = parsed.msg;
     if (!this.state.peers[peer] && peer !== this.config.stewardKey && Object.keys(this.state.peers).length >= this.config.maxPeers) {
-      return this.out(peer, { t: 'err', reason: 'connector is full' });
+      return this.out(peer, { t: 'err', reason: 'connector is full', ref: msg.id || msg.t });
     }
     ensurePeer(this.state, peer, this.lcl, this.config);
     switch (msg.t) {
@@ -560,6 +577,7 @@ class RoundContext {
       case 'claim': return this.handleClaim(peer, msg);
       case 'settle_to': return this.handleSettleTo(peer, msg);
       case 'withdraw': return this.handleWithdraw(peer);
+      case 'lp': return this.handleLp(peer, msg);
       case 'succeed': return this.handleSucceed(peer, msg);
       default: return this.out(peer, { t: 'err', reason: 'read-only request sent as input', ref: msg.t });
     }
@@ -611,12 +629,25 @@ class RoundContext {
     const inExpiresAt = prepare.expiresAt.getTime();
     const window = config.minExpiryWindowMs;
     if (!(inExpiresAt > this.ts + 2 * window)) return rej('R02', 'insufficient timeout');
-    const outExpiresAt = inExpiresAt - window;
+    // A packet is held for at most maxHoldMs whatever its expiry says (as ilp-connector does):
+    // the destination sees the shorter expiry, and the sender's funds — or credit — are back
+    // by then. Otherwise a sender could park holds for a year.
+    const outExpiresAt = Math.min(inExpiresAt - window, this.ts + config.maxHoldMs);
 
-    // Liquidity is the sender's own prepaid balance (plus a negligible probe credit so that
-    // STREAM's exchange-rate probes from unfunded receivers get answered). We lend nothing else.
-    if (amount > toSigned(from.balance) + toBig(config.probeCreditDrops)) return rej('T04', 'insufficient prepaid balance; send a payment-channel claim');
+    // Liquidity is the sender's own prepaid balance, plus a probe credit of probeCreditDrops so
+    // that STREAM's exchange-rate probes from unfunded receivers get answered (their conditions
+    // are random: nobody can fulfil them). A packet that is fulfilled on credit all the same
+    // leaves a debt the sender may never repay, so credit is a budget for the cluster's whole
+    // life (probeCreditTotalDrops) and never a loan of any size: past the budget, an unfunded
+    // peer gets T04 like anyone else.
+    const bal = toSigned(from.balance);
+    const shortfall = amount > bal ? amount - (bal > 0n ? bal : 0n) : 0n;
+    if (amount > bal) {
+      if (amount > bal + toBig(config.probeCreditDrops)) return rej('T04', 'insufficient prepaid balance; send a payment-channel claim');
+      if (this.creditUsed() + shortfall > toBig(config.probeCreditTotalDrops)) return rej('T04', 'insufficient prepaid balance and the probe credit is used up; send a payment-channel claim');
+    }
     if (Object.keys(from.inflight).length >= config.maxPendingPerPeer) return rej('T03', 'too many packets in flight');
+    if (shortfall > 0n) this._creditUsed += shortfall;
 
     const fee = amount > 0n ? bpsOf(amount, config.feeBps) + toBig(config.feeFlat) : 0n;
     const outAmount = amount > fee ? amount - fee : 0n;
@@ -729,6 +760,112 @@ class RoundContext {
     this.out(peer, { t: 'ack', of: 'withdraw' });
   }
 
+  // ---- Liquidity ----------------------------------------------------------------------
+  //
+  // The pool is the connector's equity: what is on the ledger plus what its claims will bring
+  // in, less what it owes its peers and the ledger's reserve. Shares are a claim on that value;
+  // the cluster itself holds shares for the float it had when the pool began, so the first
+  // provider buys in at the same price as every later one.
+  poolAssets() {
+    const { state } = this;
+    let a = toBig(state.treasury.masterBalance);
+    for (const ch of Object.values(state.channels)) { const un = toBig(ch.lastClaimAmount) - toBig(ch.ledgerBalance); if (un > 0n) a += un; }
+    return a;
+  }
+  poolValue() { return this.poolAssets() - this.liabilities() - this.reserveFloor(true); }
+  // What could be paid out right now beyond everything already owed, keeping the operating
+  // reserve: the most a sale of shares may turn into balance. Claims not yet redeemed are pool
+  // value but not liquidity; neither is the operating buffer, until the wind-down releases it.
+  liquidValue() { return toBig(this.state.treasury.masterBalance) - this.reserveFloor(false) - this.liabilities(); }
+  pool() { if (!this.state.pool) this.state.pool = { totalShares: '0', ownShares: '0', startedLcl: null }; return this.state.pool; }
+  lpShares(p) { return toBig(p.lpShares || '0'); }
+  // How many of a holder's shares could be sold now: their value must fit the liquidity.
+  sellableShares(p, V, S) {
+    const mine = this.lpShares(p);
+    if (mine <= 0n || V <= 0n || S <= 0n) return 0n;
+    const liquid = this.liquidValue();
+    const sh = liquid > 0n ? bigMin(mine, (liquid * S) / V) : 0n;
+    return (sh * V) / S > 0n ? sh : 0n; // shares worth less than a drop do not sell
+  }
+
+  handleLp(peer, msg) {
+    const { state, config } = this;
+    const p = state.peers[peer];
+    const pool = this.pool();
+    const tagged = (m) => (msg.id !== undefined ? { t: 'lp', id: msg.id, ...m } : { t: 'lp', ...m });
+    const refuse = (reason, extra) => this.out(peer, tagged({ ok: false, reason, ...extra }));
+    const succ = state.succession;
+    // Winding down or handing over, providers are cashed out together, all at one price, once
+    // every peer is settled — nobody buys in, and nobody sells ahead of the others.
+    if (state.lastWill || (succ && succ.phase !== 'announced')) return refuse(state.lastWill ? 'connector is winding down: providers are cashed out last' : 'connector has handed over to its successor');
+    const V = this.poolValue();
+    let S = toBig(pool.totalShares);
+    if (msg.deposit !== undefined) {
+      const bal = toSigned(p.balance);
+      const d = msg.deposit === 'all' ? bal : toBig(msg.deposit);
+      if (d < toBig(config.lpMinDepositDrops)) return refuse('below the minimum deposit', { minDeposit: config.lpMinDepositDrops });
+      if (d > bal) return refuse('insufficient balance', { balance: p.balance });
+      // A pool worth nothing (or less: the connector owes more than it has above the reserve)
+      // would eat part of the deposit; nobody buys into that.
+      if (V < 0n || (S > 0n && V === 0n)) return refuse('the pool has no value now', { poolValue: sstr(V) });
+      if (V + d > toBig(config.lpMaxPoolDrops)) return refuse('the pool is full', { poolValue: sstr(V), cap: config.lpMaxPoolDrops });
+      if (S === 0n) {
+        // The pool begins: the float the cluster already has becomes its own shares, one per drop.
+        if (V > 0n) { pool.ownShares = str(V); S = V; }
+        pool.startedLcl = this.lcl;
+      }
+      const shares = S === 0n ? d : (d * S) / V;
+      if (shares <= 0n) return refuse('too small for a share');
+      p.balance = sstr(bal - d);
+      p.lpShares = str(this.lpShares(p) + shares);
+      pool.totalShares = str(S + shares);
+      this.note(`lp: ${peer.slice(0, 10)} deposited ${d} drops for ${shares} shares`);
+      return this.out(peer, tagged({ ok: true, deposited: str(d), shares: str(shares), yourShares: p.lpShares, totalShares: pool.totalShares, poolValue: sstr(V + d), balance: p.balance }));
+    }
+    const mine = this.lpShares(p);
+    if (mine <= 0n) return refuse('no shares', { yourShares: '0' });
+    if (V <= 0n || S <= 0n) return refuse('the pool has no value now', { poolValue: sstr(V) });
+    // 'all' sells what can be sold now; a number is sold whole or not at all.
+    const sellable = this.sellableShares(p, V, S);
+    const sh = msg.withdraw === 'all' ? sellable : toBig(msg.withdraw);
+    if (msg.withdraw !== 'all' && (sh <= 0n || sh > mine)) return refuse('not that many shares', { yourShares: str(mine), sellableShares: str(sellable) });
+    if (sh <= 0n || sh > sellable) return refuse('the pool is not that liquid now', { yourShares: str(mine), sellableShares: str(sellable), liquidValue: sstr(this.liquidValue()) });
+    const value = (sh * V) / S;
+    if (value <= 0n) return refuse('too small for a drop', { yourShares: str(mine) });
+    p.lpShares = str(mine - sh);
+    pool.totalShares = str(S - sh);
+    p.balance = sstr(toSigned(p.balance) + value);
+    this.note(`lp: ${peer.slice(0, 10)} sold ${sh} shares for ${value} drops`);
+    return this.out(peer, tagged({ ok: true, withdrawn: str(sh), credited: str(value), balance: p.balance, yourShares: p.lpShares, totalShares: pool.totalShares, poolValue: sstr(V - value) }));
+  }
+
+  // Winding down or handing over, once every balance is settled and every claim redeemed: every
+  // provider's shares are sold at the pool's value then, all at the same price, less the fee of
+  // each provider's own payout (and the fees of `deferred` peer payouts still to come, kept back
+  // from the pool), and the proceeds go out like any balance. Providers come last because they
+  // hold the residual — that is what a share is.
+  cashOutProviders(deferred = 0) {
+    const { state } = this;
+    const pool = this.pool();
+    const holders = Object.keys(state.peers).filter((pub) => this.lpShares(state.peers[pub]) > 0n).sort();
+    if (!holders.length) return;
+    const S = toBig(pool.totalShares);
+    if (S <= 0n) return;
+    const fee = this.txFee();
+    const V = this.poolValue() - fee * BigInt(deferred);
+    for (const pub of holders) {
+      const p = state.peers[pub];
+      const sh = this.lpShares(p);
+      const gross = V > 0n ? (sh * V) / S : 0n;
+      const value = gross > fee ? gross - fee : 0n;
+      p.lpShares = '0';
+      p.balance = sstr(toSigned(p.balance) + value);
+      this.out(pub, { t: 'lp', ok: true, withdrawn: str(sh), credited: str(value), balance: p.balance, yourShares: '0', cashedOut: true });
+      this.note(`lp: ${pub.slice(0, 10)} cashed out ${sh} shares for ${value} drops`);
+    }
+    pool.totalShares = pool.ownShares; // the providers' shares are gone; the cluster's own remain
+  }
+
   // The steward names the heir (or takes the name back while the notice still runs). The
   // notice can be made longer than the configured minimum, never shorter.
   handleSucceed(peer, msg) {
@@ -767,11 +904,24 @@ class RoundContext {
 
   // ---- Settlement & treasury planning -------------------------------------------------
 
+  // What is owed to peers. A negative balance — probe credit spent on a fulfilled packet — is
+  // a debt to the connector, not an asset: it is worth nothing until the peer funds again.
   liabilities() {
     let sum = 0n;
-    for (const p of Object.values(this.state.peers)) sum += toSigned(p.balance) + toBig(p.held);
+    for (const p of Object.values(this.state.peers)) { const b = toSigned(p.balance); sum += (b > 0n ? b : 0n) + toBig(p.held); }
     for (const po of Object.values(this.state.payouts)) if (!po.bequest) sum += toBig(po.amount);
     return sum;
+  }
+
+  // Probe credit in use: every negative balance (in flight or spent), plus what left with
+  // pruned peers. Computed once per round, then kept up with the packets this round accepts.
+  creditUsed() {
+    if (this._creditUsed === undefined) {
+      let used = toBig(this.state.treasury.creditWrittenOff || '0');
+      for (const p of Object.values(this.state.peers)) { const b = toSigned(p.balance); if (b < 0n) used -= b; }
+      this._creditUsed = used;
+    }
+    return this._creditUsed;
   }
 
   prunePeers() {
@@ -780,8 +930,13 @@ class RoundContext {
     const bound = new Set(Object.values(state.channels).map((c) => c.peer));
     for (const [pub, p] of Object.entries(state.peers)) {
       const idle = this.lcl - (p.lastSeenLcl || 0) > config.idlePeerRounds;
-      const empty = toSigned(p.balance) === 0n && toBig(p.held) === 0n && !p.pendingPayout && Object.keys(p.inflight).length === 0;
-      if (idle && empty && !bound.has(pub)) delete state.peers[pub];
+      const bal = toSigned(p.balance);
+      const empty = bal <= 0n && toBig(p.held) === 0n && !p.pendingPayout && Object.keys(p.inflight).length === 0 && this.lpShares(p) === 0n;
+      if (idle && empty && !bound.has(pub)) {
+        // A debt that leaves with its peer stays counted against the credit budget for good.
+        if (bal < 0n) state.treasury.creditWrittenOff = str(toBig(state.treasury.creditWrittenOff || '0') - bal);
+        delete state.peers[pub];
+      }
     }
   }
 
@@ -911,6 +1066,23 @@ class RoundContext {
     //    hand-over was forced by the last will, who is paid home as the last will promised (only
     //    the homeless go to the heir on that path); and a peer the heir keeps refusing, whose
     //    home is tried instead.
+    //    Providers come last: once every claim is redeemed, nothing is in flight and no peer
+    //    holds a balance that can still be paid now, their shares are sold at what the pool is
+    //    worth and paid out with the rest. A balance with nowhere to go (in a last will) stays a
+    //    liability the pool does not own, and so does one whose payout is waiting out a backoff —
+    //    the pool never counted either, so neither holds the providers up; the fee of that later
+    //    payout is kept back from them.
+    const claimsOpen = Object.values(state.channels).some((ch) => ch.redeemPending || ch.closePending || toBig(ch.lastClaimAmount) > toBig(ch.ledgerBalance));
+    if (winding && !claimsOpen && !Object.values(state.payouts).some((po) => !po.bequest)) {
+      let blocking = false; let deferred = 0;
+      for (const [pub, p] of Object.entries(state.peers)) {
+        if (p.pendingPayout || toBig(p.held) > 0n) { blocking = true; break; }
+        if (toSigned(p.balance) < toBig(config.lastWillMinDrops)) continue;
+        if (!(handingOver || p.payoutAddress || payoutHome(state, pub))) continue;
+        if ((p.payoutBackoffUntilLcl || 0) > this.lcl) deferred += 1; else { blocking = true; break; }
+      }
+      if (!blocking) this.cashOutProviders(deferred);
+    }
     const reserve = this.reserveFloor(winding);
     let available = toBig(state.treasury.masterBalance) - reserve;
     for (const po of Object.values(state.payouts)) if (po.bequest !== 'evr') available -= toBig(po.amount);
@@ -965,8 +1137,7 @@ class RoundContext {
     //    the EVR first, less a few moments of every node's hosting so the cluster outlives the
     //    XAH's journey; then the XAH, down to the ledger's own reserve less the real fee; then
     //    the EVR that was held back. Then the hand-over is done and nothing more is renewed.
-    if (handingOver && unsettled === 0 && !Object.values(state.channels).some((ch) => ch.redeemPending || ch.closePending || toBig(ch.lastClaimAmount) > toBig(ch.ledgerBalance))
-        && !Object.values(state.payouts).some((po) => !po.bequest)) {
+    if (handingOver && unsettled === 0 && !claimsOpen && !Object.values(state.payouts).some((po) => !po.bequest)) {
       const record = () => ({ status: 'pending', attempts: 0, backoffUntilLcl: 0, hash: null });
       if (!succ.bequest) succ.bequest = { evr: record(), xah: record(), evr2: record() };
       const b = succ.bequest;
@@ -1137,7 +1308,7 @@ function handleReadRequest(state, config, peer, raw) {
         ilpAddress: peerAddress(config, peer), connectorAddress: config.ilpAddress,
         assetCode: config.assetCode, assetScale: config.assetScale,
         feeBps: config.feeBps, feeFlat: config.feeFlat, maxPacketAmount: config.maxPacketAmount,
-        minExpiryWindowMs: config.minExpiryWindowMs, masterAddress: config.masterAddress,
+        minExpiryWindowMs: config.minExpiryWindowMs, maxHoldMs: config.maxHoldMs, masterAddress: config.masterAddress,
         redeemThresholdDrops: config.redeemThresholdDrops, payoutThresholdDrops: config.payoutThresholdDrops,
         minPayoutDrops: config.minPayoutDrops, rounds: state.rounds, stats: state.stats,
         lastWillSec: config.lastWillSec, winding: !!state.lastWill, lastWill: state.lastWill || null,
@@ -1148,17 +1319,32 @@ function handleReadRequest(state, config, peer, raw) {
         predecessorAddress: config.predecessorAddress || null,
         inherited: state.inheritance ? Object.keys(state.inheritance.credited || {}).length : 0,
         build: config.build || null,
+        pool: (() => { const rc = new RoundContext(state, config, { timestamp: 0, lclSeqNo: 0 }); const pool = state.pool || { totalShares: '0', ownShares: '0' }; return { poolValue: sstr(rc.poolValue()), liquidValue: sstr(rc.liquidValue()), totalShares: pool.totalShares, ownShares: pool.ownShares, minDeposit: config.lpMinDepositDrops, cap: config.lpMaxPoolDrops }; })(),
+        probeCredit: { perPeer: config.probeCreditDrops, total: config.probeCreditTotalDrops, used: str(new RoundContext(state, config, { timestamp: 0, lclSeqNo: 0 }).creditUsed()) },
       };
     case 'balance':
       return {
         t: 'balance', balance: p ? p.balance : '0', held: p ? p.held : '0',
         payoutAddress: p ? p.payoutAddress : null, pendingPayout: p && p.pendingPayout ? state.payouts[p.pendingPayout] : null,
         lastWillTo: payoutHome(state, peer),
+        lpShares: p ? (p.lpShares || '0') : '0',
         inherited: Object.entries((state.inheritance && state.inheritance.credited) || {}).filter(([, c]) => c.peer === peer).map(([hash, c]) => ({ tx: hash, amt: c.amount })),
       };
     case 'channels': {
       const mine = Object.entries(state.channels).filter(([, c]) => c.peer === peer || (!c.peer && c.owner === (p && p.payoutAddress)));
       return { t: 'channels', channels: mine.map(([id, c]) => ({ id, ...c })) };
+    }
+    case 'pool': {
+      const rc = new RoundContext(state, config, { timestamp: 0, lclSeqNo: 0 });
+      const pool = state.pool || { totalShares: '0', ownShares: '0', startedLcl: null };
+      const V = rc.poolValue(); const S = toBig(pool.totalShares);
+      const mine = p ? toBig(p.lpShares || '0') : 0n;
+      const winding = !!state.lastWill || !!(state.succession && state.succession.phase !== 'announced');
+      return {
+        t: 'pool', poolValue: sstr(V), liquidValue: sstr(rc.liquidValue()), totalShares: pool.totalShares, ownShares: pool.ownShares, providerShares: str(S - toBig(pool.ownShares)),
+        yourShares: str(mine), yourValue: str(S > 0n && V > 0n ? (mine * V) / S : 0n), sellableShares: str(p && !winding ? rc.sellableShares(p, V, S) : 0n),
+        minDeposit: config.lpMinDepositDrops, cap: config.lpMaxPoolDrops, startedLcl: pool.startedLcl, open: !winding,
+      };
     }
     default:
       return { t: 'err', reason: 'not a read request', ref: parsed.msg.t };

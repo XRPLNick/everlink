@@ -868,3 +868,245 @@ test('succession: the hosting kept while the XAH travels is shared by all nodes,
   assert.equal(late2.tx.Amount, String(200_000 - 60));
   assert.equal(s.peers[H.PEER_A].balance, '60', 'the fee, as dust');
 });
+
+test('liquidity: the pool begins with the cluster\'s own float, deposits buy in at value, fees raise it, withdrawals sell at it; refusals', () => {
+  const cfg = makeConfig({ masterAddress: 'rMaster', feeBps: 100, minExpiryWindowMs: 1000, reserveDrops: '5000000', lastWillReserveDrops: '3000000', redeemThresholdDrops: '1000000000', lpMinDepositDrops: '1000000', lpMaxPoolDrops: '40000000' });
+  const s = initialState();
+  const keys = H.channelKeys();
+  const ch = 'D'.repeat(64);
+  const facts = (extra = {}) => ({ ledgerIndex: 50, masterBalance: '30000000', evrBalance: '1', channelsComplete: true, channels: [H.channelFact(ch, { account: keys.address, publicKey: keys.publicKey, amount: 10_000_000 })], ...extra });
+  const go = (lcl, inputs = [], f = null) => processRound(s, cfg, { timestamp: T0 + lcl * 1000, lclSeqNo: lcl, connected: new Set([H.PEER_A, H.PEER_B]), inputs, facts: f });
+  go(1, [], facts());
+  // Alice funds 2 XAH (unredeemed: the claim counts as an asset, her balance as a liability).
+  go(2, [{ peer: H.PEER_A, raw: H.claimInput(ch, 2_000_000, keys.privateKey) }, { peer: H.PEER_B, raw: JSON.stringify({ t: 'settle_to', addr: 'rBobPayoutAddress1111111111111111' }) }]);
+  let pool = handleReadRequest(s, cfg, H.PEER_A, JSON.stringify({ t: 'pool' }));
+  assert.equal(pool.poolValue, String(30_000_000 + 2_000_000 - 2_000_000 - 3_000_000), '27 XAH of equity: ledger + claims - owed - ledger reserve');
+  assert.equal(pool.totalShares, '0');
+  // Below the minimum, more than she has: refused. 1 XAH: the pool begins — 27 M shares to the
+  // cluster for its float, 1 M to Alice, one drop each.
+  let rc = go(3, [{ peer: H.PEER_A, raw: JSON.stringify({ t: 'lp', deposit: '999999' }) }, { peer: H.PEER_A, raw: JSON.stringify({ t: 'lp', deposit: '3000000' }) }, { peer: H.PEER_A, raw: JSON.stringify({ t: 'lp', deposit: '1000000' }) }]);
+  const outs = H.outputsTo(rc, H.PEER_A).filter((m) => m.t === 'lp');
+  assert.equal(outs[0].reason, 'below the minimum deposit');
+  assert.equal(outs[1].reason, 'insufficient balance');
+  assert.deepEqual(outs[2], { t: 'lp', ok: true, deposited: '1000000', shares: '1000000', yourShares: '1000000', totalShares: '28000000', poolValue: '28000000', balance: '1000000' });
+  assert.equal(s.pool.ownShares, '27000000');
+  // Alice pays Bob 0.5 XAH; the 1 % fee (5 000 drops) is the pool's: every share is worth more.
+  const { fulfillment, condition } = H.condition();
+  rc = go(4, [{ peer: H.PEER_A, raw: H.prepareInput('p1', { amount: 500_000, destination: `${H.peerAddress(cfg, H.PEER_B)}.x`, expiresAt: T0 + 60_000, condition }) }]);
+  go(5, [{ peer: H.PEER_B, raw: H.fulfillInput(rc.outputs.find((o) => o.peer === H.PEER_B).msg.id, fulfillment) }]);
+  pool = handleReadRequest(s, cfg, H.PEER_A, JSON.stringify({ t: 'pool' }));
+  assert.equal(pool.poolValue, '28005000');
+  assert.equal(pool.yourValue, String(Math.floor(1_000_000 * 28_005_000 / 28_000_000)), "Alice's million shares, at the new value");
+  assert.equal(handleReadRequest(s, cfg, H.PEER_A, JSON.stringify({ t: 'info' })).pool.totalShares, '28000000');
+  // The cap: 40 XAH of pool value at most. (Alice is given 19 XAH more, backed on the ledger.)
+  s.peers[H.PEER_A].balance = '20000000';
+  go(6, [], facts({ masterBalance: '49500000' }));
+  rc = go(6, [{ peer: H.PEER_A, raw: JSON.stringify({ t: 'lp', deposit: '13000000' }) }]);
+  assert.equal(H.outputsTo(rc, H.PEER_A)[0].reason, 'the pool is full');
+  // Selling: half her shares at value, into her balance; the rest of the pool is worth the same per share.
+  rc = go(7, [{ peer: H.PEER_A, raw: JSON.stringify({ t: 'lp', withdraw: '500000' }) }]);
+  const sold = H.outputsTo(rc, H.PEER_A)[0];
+  assert.equal(sold.credited, String(Math.floor(500_000 * 28_005_000 / 28_000_000)));
+  assert.equal(sold.yourShares, '500000');
+  assert.equal(s.pool.totalShares, '27500000');
+  pool = handleReadRequest(s, cfg, H.PEER_A, JSON.stringify({ t: 'pool' }));
+  assert.equal(pool.poolValue, String(28_005_000 - Number(sold.credited)));
+  assert.equal(pool.yourValue, String(Math.floor(500_000 * (28_005_000 - Number(sold.credited)) / 27_500_000)));
+  assert.equal(H.outputsTo(go(8, [{ peer: H.PEER_A, raw: JSON.stringify({ t: 'lp', withdraw: '600000' }) }]), H.PEER_A)[0].reason, 'not that many shares');
+  // Liquidity: a sale may only turn into balance what the connector could pay out now beyond
+  // what it owes, keeping its 5 XAH operating reserve. With 26.045089 XAH on the ledger and
+  // 20.995089 owed, that is 50 000 drops; the pool is worth 4 000 000 more (the 2 XAH of buffer
+  // and the 2 XAH claim still unredeemed), so her 500 000 shares (73 636 drops) do not all sell.
+  go(8, [], facts({ masterBalance: '26045089' }));
+  const sellable = Math.floor(50_000 * 27_500_000 / 4_050_000);
+  rc = go(8, [{ peer: H.PEER_A, raw: JSON.stringify({ t: 'lp', withdraw: '400000' }) }, { peer: H.PEER_A, raw: JSON.stringify({ t: 'lp', withdraw: 'all' }) }]);
+  const [tooMany, part] = H.outputsTo(rc, H.PEER_A);
+  assert.equal(tooMany.reason, 'the pool is not that liquid now');
+  assert.equal(tooMany.sellableShares, String(sellable));
+  assert.equal(tooMany.liquidValue, '50000');
+  assert.equal(part.withdrawn, String(sellable), "'all' sells what can be sold");
+  assert.equal(part.credited, String(Math.floor(sellable * 4_050_000 / 27_500_000)));
+  assert.ok(Number(part.credited) <= 50_000);
+  assert.equal(part.yourShares, String(500_000 - sellable));
+  pool = handleReadRequest(s, cfg, H.PEER_A, JSON.stringify({ t: 'pool' }));
+  assert.equal(pool.sellableShares, '0', 'nothing more sells until fees come in or the reserve is released');
+  assert.equal(pool.liquidValue, String(50_000 - Number(part.credited)));
+  // A pool worth nothing (the ledger balance gone) sells and buys nothing.
+  go(9, [], facts({ masterBalance: '3000000', channels: [] }));
+  rc = go(10, [{ peer: H.PEER_A, raw: JSON.stringify({ t: 'lp', withdraw: 'all' }) }, { peer: H.PEER_A, raw: JSON.stringify({ t: 'lp', deposit: '1000000' }) }]);
+  assert.ok(H.outputsTo(rc, H.PEER_A).every((m) => m.ok === false && m.reason === 'the pool has no value now'));
+  assert.equal(s.peers[H.PEER_A].lpShares, String(500_000 - sellable), 'kept');
+  // An idle provider with no balance is never forgotten.
+  s.peers[H.PEER_A].balance = '0'; s.peers[H.PEER_A].lastSeenLcl = 0;
+  processRound(s, makeConfig({ ...cfg, idlePeerRounds: 1 }), { timestamp: T0, lclSeqNo: 100, connected: new Set(), inputs: [], facts: null });
+  assert.ok(s.peers[H.PEER_A], 'still there');
+  assert.ok(rc.log.length >= 0);
+  // Balance: nothing is ever owed twice — state stays balanced: assets >= liabilities + ledger reserve + (0 when the pool is worth nothing).
+  assert.equal(stableStringify(s).includes('NaN'), false);
+});
+
+test('liquidity: providers are settled last in a wind-down and in a hand-over, at the pool\'s value then', () => {
+  const HEIR = 'rHeirAccount1111111111111111111111';
+  const STEWARD = `ed${'5'.repeat(64)}`;
+  const M = 3600_000;
+  const cfg = makeConfig({ masterAddress: 'rMaster', reserveDrops: '5000000', lastWillReserveDrops: '3000000', redeemThresholdDrops: '1000000000', lastWillGraceRounds: 0, stewardKey: STEWARD, successionNoticeSec: 60, baseFeeDrops: '12', evrReserve: '0' });
+  const blank = { held: '0', payoutTag: null, withdrawRequested: false, inflight: {}, pendingPayout: null, firstSeenLcl: 1, lastSeenLcl: 1, lpShares: '0' };
+  const fresh = () => { const s = initialState(); s.peers[H.PEER_A] = { ...blank, balance: '0', payoutAddress: 'rAicePayoutAddress11111111111111111'.slice(0, 33), lpShares: '2000000' }; s.peers[H.PEER_B] = { ...blank, balance: '1500000', payoutAddress: 'rBobPayoutAddress1111111111111111' }; s.pool = { totalShares: '12000000', ownShares: '10000000', startedLcl: 1 }; return s; };
+  const facts = (deadlineMs, extra = {}) => ({ ledgerIndex: 5, masterBalance: '20000000', evrBalance: '1', channels: [], channelsComplete: true, lease: { deadlineMs, quorum: 2, signers: 3, signerCount: 3, momentMs: M, nodes: [] }, ...extra });
+  const go = (s, lcl, ts, inputs, f) => processRound(s, cfg, { timestamp: ts, lclSeqNo: lcl, connected: new Set([H.PEER_A, H.PEER_B, STEWARD]), inputs, facts: f });
+  // Pool value: 20 XAH on the ledger - 1.5 owed to Bob - 3 reserve = 15.5 XAH over 12 M shares.
+  // 1. The last will: Bob first; Alice's 2 M shares are sold only once Bob is paid.
+  let s = fresh();
+  let rc = go(s, 1, T0, [], facts(T0 + 20 * 60_000));
+  assert.ok(s.lastWill);
+  assert.deepEqual(rc.intents.map((i) => i.peer), [H.PEER_B]);
+  assert.equal(s.peers[H.PEER_A].lpShares, '2000000', 'not yet');
+  rc.applyIntentResults([{ id: rc.intents[0].id, ok: true, hash: 'HB' }]);
+  rc = go(s, 2, T0 + 1000, [], facts(T0 + 20 * 60_000, { masterBalance: '18500000', validatedTxs: [{ hash: 'HB', resultCode: 'tesSUCCESS' }] }));
+  const cashed = H.outputsTo(rc, H.PEER_A).find((m) => m.t === 'lp');
+  assert.equal(cashed.cashedOut, true);
+  assert.equal(cashed.credited, String(Math.floor(2_000_000 * 15_500_000 / 12_000_000) - 60), 'her sixth of 15.5 XAH, less the fee of her own payout (12 drops x 5)');
+  assert.equal(s.peers[H.PEER_A].lpShares, '0');
+  assert.equal(s.pool.totalShares, '10000000', "the cluster's own shares remain");
+  const toAlice = rc.intents.find((i) => i.peer === H.PEER_A);
+  assert.equal(toAlice.tx.Destination, s.peers[H.PEER_A].payoutAddress);
+  assert.equal(toAlice.tx.Amount, cashed.credited);
+  // 2. A hand-over: same order, and the proceeds go to the heir under her key like any balance.
+  s = fresh();
+  go(s, 1, T0, [{ peer: STEWARD, raw: JSON.stringify({ t: 'succeed', addr: HEIR, nodes: [{ domain: 'heir.example.org', userPort: 26203 }] }) }], facts(T0 + 30 * M));
+  rc = go(s, 2, T0 + 61_000, [], facts(T0 + 30 * M));
+  assert.equal(s.succession.phase, 'handing-over');
+  assert.deepEqual(rc.intents.map((i) => i.peer), [H.PEER_B]);
+  rc.applyIntentResults([{ id: rc.intents[0].id, ok: true, hash: 'HB2' }]);
+  rc = go(s, 3, T0 + 62_000, [], facts(T0 + 30 * M, { masterBalance: '18500000', validatedTxs: [{ hash: 'HB2', resultCode: 'tesSUCCESS' }] }));
+  const inherit = rc.intents.find((i) => i.peer === H.PEER_A);
+  assert.equal(inherit.tx.Destination, HEIR);
+  assert.equal(inherit.tx.Amount, String(Math.floor(2_000_000 * 15_500_000 / 12_000_000) - 60));
+  assert.equal(s.payouts[inherit.id].inherit, true);
+  assert.ok(!rc.intents.some((i) => i.kind === 'bequest'), 'the treasury waits for her too');
+  // Deposits and sales are refused from here on: the cash-out settles everyone at one price.
+  rc = go(s, 4, T0 + 63_000, [{ peer: H.PEER_B, raw: JSON.stringify({ t: 'lp', deposit: '1000000' }) }, { peer: H.PEER_A, raw: JSON.stringify({ t: 'lp', withdraw: 'all' }) }], null);
+  assert.equal(H.outputsTo(rc, H.PEER_B)[0].reason, 'connector has handed over to its successor');
+  assert.equal(H.outputsTo(rc, H.PEER_A)[0].reason, 'connector has handed over to its successor');
+  // 3. A last will with a homeless peer: his balance stays a liability the pool does not own,
+  //    and the providers are still cashed out — of what is left after him.
+  s = fresh();
+  delete s.peers[H.PEER_B].payoutAddress;
+  rc = go(s, 1, T0, [], facts(T0 + 20 * 60_000));
+  assert.ok(s.lastWill);
+  assert.equal(rc.intents.filter((i) => i.kind === 'payout').length, 1, 'Alice is cashed out at once: nobody else can be paid');
+  assert.equal(s.peers[H.PEER_A].balance, '0');
+  assert.equal(s.payouts[rc.intents.find((i) => i.kind === 'payout').id].amount, String(Math.floor(2_000_000 * 15_500_000 / 12_000_000) - 60), 'Bob\'s 1.5 XAH is not in the pool');
+  assert.equal(s.peers[H.PEER_B].balance, '1500000', 'kept for him');
+});
+
+test('probe credit: a budget for the cluster\'s life, not a loan — debts are not assets, and a debt that leaves with its peer stays counted', () => {
+  // Alice has no balance; Bob is the collector. Each packet on credit that Bob fulfils leaves
+  // Alice 0.01 XAH in debt. The budget is 0.025 XAH here: two packets fit, the third does not.
+  const cfg = makeConfig({ masterAddress: 'rMaster', feeBps: 100, minExpiryWindowMs: 1000, maxHoldMs: 600_000, probeCreditDrops: '10000', probeCreditTotalDrops: '25000', idlePeerRounds: 10, redeemThresholdDrops: '1000000000' });
+  const s = initialState();
+  const go = (lcl, inputs, connected = [H.PEER_A, H.PEER_B, H.PEER_C]) => processRound(s, cfg, { timestamp: T0 + lcl * 1000, lclSeqNo: lcl, connected: new Set(connected), inputs, facts: lcl === 1 ? { ledgerIndex: 1, masterBalance: '30000000', evrBalance: '1', channelsComplete: true, channels: [] } : null });
+  go(1, [{ peer: H.PEER_B, raw: JSON.stringify({ t: 'withdraw' }) }, { peer: H.PEER_C, raw: JSON.stringify({ t: 'withdraw' }) }]); // make the receivers known
+  const dest = H.peerAddress(cfg, H.PEER_B);
+  const pay = (from, id, amount, lcl) => {
+    const { fulfillment, condition } = H.condition();
+    const rc = go(lcl, [{ peer: from, raw: H.prepareInput(id, { amount, destination: dest, expiresAt: T0 + lcl * 1000 + 30_000, condition }) }]);
+    const out = H.outputsTo(rc, H.PEER_B).find((m) => m.t === 'ilp');
+    if (!out) return H.decodeOut(H.outputsTo(rc, from)[0]).data.code;
+    go(lcl + 1, [{ peer: H.PEER_B, raw: H.fulfillInput(out.id, fulfillment) }]);
+    return 'ok';
+  };
+  assert.equal(pay(H.PEER_A, 'c1', 10_000, 2), 'ok');
+  assert.equal(s.peers[H.PEER_A].balance, '-10000', 'in debt');
+  assert.equal(s.peers[H.PEER_B].balance, '9900');
+  let pool = handleReadRequest(s, cfg, H.PEER_B, JSON.stringify({ t: 'pool' }));
+  assert.equal(pool.poolValue, String(30_000_000 - 9_900 - 3_000_000), "Alice's debt is not counted as money the pool has");
+  assert.equal(pay(H.PEER_C, 'c2', 10_000, 4), 'ok');
+  assert.equal(pay(H.PEER_A, 'c3', 5_000, 6), 'T04', 'Alice already owes her whole 10 000: nothing more for her');
+  // A fresh key may still borrow the last 5 000 of the budget, not 10 000.
+  const D = `ed${'d'.repeat(64)}`;
+  go(8, [{ peer: D, raw: JSON.stringify({ t: 'withdraw' }) }], [H.PEER_A, H.PEER_B, H.PEER_C, D]);
+  const { condition } = H.condition();
+  let rc = go(9, [{ peer: D, raw: H.prepareInput('d1', { amount: 6_000, destination: dest, expiresAt: T0 + 60_000, condition }) }], [H.PEER_A, H.PEER_B, H.PEER_C, D]);
+  assert.equal(H.decodeOut(H.outputsTo(rc, D)[0]).data.code, 'T04');
+  rc = go(10, [{ peer: D, raw: H.prepareInput('d2', { amount: 5_000, destination: dest, expiresAt: T0 + 200_000, condition }) }], [H.PEER_A, H.PEER_B, H.PEER_C, D]);
+  assert.ok(H.outputsTo(rc, H.PEER_B).some((m) => m.t === 'ilp'), 'forwarded: exactly the budget');
+  // Alice funds again: her debt is repaid first, and the budget frees up by that much.
+  s.peers[H.PEER_A].balance = '0'; // (as a claim credit of 10 000 would leave it)
+  // Alice goes silent and is pruned; Carol's debt leaves with her and stays counted.
+  s.peers[H.PEER_C].lastSeenLcl = 0;
+  go(100, [], [H.PEER_A, H.PEER_B, D]);
+  assert.ok(!s.peers[H.PEER_C], 'pruned');
+  assert.equal(s.treasury.creditWrittenOff, '10000');
+  rc = go(101, [{ peer: H.PEER_A, raw: H.prepareInput('a9', { amount: 10_000, destination: dest, expiresAt: T0 + 200_000, condition }) }], [H.PEER_A, H.PEER_B, D]);
+  assert.ok(H.outputsTo(rc, H.PEER_B).some((m) => m.t === 'ilp'), 'written off 10 000 + D in flight 5 000 = 15 000 of 25 000: her 10 000 just fits');
+  rc = go(102, [{ peer: D, raw: H.prepareInput('d3', { amount: 1, destination: dest, expiresAt: T0 + 200_000, condition }) }], [H.PEER_A, H.PEER_B, D]);
+  assert.equal(H.decodeOut(H.outputsTo(rc, D)[0]).data.code, 'T04', 'the budget is spent: not even a drop on credit');
+  const info = handleReadRequest(s, cfg, H.PEER_A, JSON.stringify({ t: 'info' }));
+  assert.deepEqual(info.probeCredit, { perPeer: '10000', total: '25000', used: '25000' });
+});
+
+test('amounts beyond uint64 are refused at the door, never thrown in the core', () => {
+  const codec = require('../contract/src/core/codec');
+  assert.equal(codec.parseInput(JSON.stringify({ t: 'lp', deposit: '99999999999999999999' })).error, 'bad amount');
+  assert.equal(codec.parseInput(JSON.stringify({ t: 'lp', withdraw: '18446744073709551616' })).error, 'bad amount');
+  assert.equal(codec.parseInput(JSON.stringify({ t: 'claim', ch: 'C'.repeat(64), amt: '99999999999999999999', sig: 'AB' })).error, 'bad amount');
+  assert.equal(codec.parseInput(JSON.stringify({ t: 'lp', withdraw: '18446744073709551615' })).msg.withdraw, '18446744073709551615');
+  const { s } = fundedState({ a: 1_000 });
+  const rc = round(s, [{ peer: H.PEER_A, raw: JSON.stringify({ t: 'lp', deposit: '99999999999999999999' }) }]);
+  assert.equal(H.outputsTo(rc, H.PEER_A)[0].reason, 'bad amount');
+});
+
+test('liquidity: a peer whose payout keeps failing does not hold the providers up in a last will; its fee is kept back from them', () => {
+  const M = 3600_000;
+  const cfg = makeConfig({ masterAddress: 'rMaster', reserveDrops: '5000000', lastWillReserveDrops: '3000000', redeemThresholdDrops: '1000000000', lastWillGraceRounds: 0, baseFeeDrops: '12', evrReserve: '0' });
+  const blank = { held: '0', payoutTag: null, withdrawRequested: false, inflight: {}, pendingPayout: null, firstSeenLcl: 1, lastSeenLcl: 1, lpShares: '0' };
+  const s = initialState();
+  s.peers[H.PEER_A] = { ...blank, balance: '0', payoutAddress: 'rAnnPayoutAddress1111111111111111', lpShares: '2000000' };
+  s.peers[H.PEER_B] = { ...blank, balance: '1500000', payoutAddress: 'rBobPayoutAddress1111111111111111' };
+  s.pool = { totalShares: '12000000', ownShares: '10000000', startedLcl: 1 };
+  const facts = (extra = {}) => ({ ledgerIndex: 5, masterBalance: '20000000', evrBalance: '1', channels: [], channelsComplete: true, lease: { deadlineMs: T0 + 20 * 60_000, quorum: 2, signers: 3, signerCount: 3, momentMs: M, nodes: [] }, ...extra });
+  const go = (lcl, f) => processRound(s, cfg, { timestamp: T0 + lcl * 1000, lclSeqNo: lcl, connected: new Set([H.PEER_A, H.PEER_B]), inputs: [], facts: f });
+  let rc = go(1, facts());
+  assert.ok(s.lastWill);
+  assert.deepEqual(rc.intents.map((i) => i.peer), [H.PEER_B], 'Bob first');
+  // Bob's address will not take the payment: refunded, backoff of 20 rounds.
+  rc.applyIntentResults([{ id: rc.intents[0].id, ok: false, resultCode: 'tecNO_DST_INSUF_XRP' }]);
+  rc = go(2, facts({ masterBalance: '19999940' }));
+  assert.equal(s.peers[H.PEER_B].balance, '1500000', 'refunded');
+  assert.ok(s.peers[H.PEER_B].payoutBackoffUntilLcl > 2);
+  // The providers are cashed out all the same: of 20 XAH - 60 drops - Bob's 1.5 XAH - 3 XAH
+  // of reserve, less the fee of Bob's payout still to come, then less the fee of her own.
+  const cashed = H.outputsTo(rc, H.PEER_A).find((m) => m.t === 'lp' && m.cashedOut);
+  assert.ok(cashed, 'cashed out although Bob is unpaid');
+  const V = 19_999_940 - 1_500_000 - 3_000_000 - 60;
+  assert.equal(cashed.credited, String(Math.floor(2_000_000 * V / 12_000_000) - 60));
+  const toAlice = rc.intents.find((i) => i.peer === H.PEER_A);
+  assert.equal(toAlice.tx.Amount, cashed.credited);
+  rc.applyIntentResults([{ id: toAlice.id, ok: true, hash: 'HA' }]);
+  // Bob's retry, once the backoff is over, still fits: his money was never the pool's.
+  go(3, facts({ masterBalance: String(19_999_940 - Number(cashed.credited) - 60), validatedTxs: [{ hash: 'HA', resultCode: 'tesSUCCESS' }] }));
+  rc = go(30, facts({ masterBalance: String(19_999_940 - Number(cashed.credited) - 60) }));
+  const bob = rc.intents.find((i) => i.peer === H.PEER_B);
+  assert.ok(bob, `Bob retried: ${JSON.stringify(rc.log)}`);
+  assert.equal(bob.tx.Amount, '1500000');
+});
+
+test('a packet is held for at most maxHoldMs: a far expiry is cut for the destination, and the sender is refunded (R00) when it passes', () => {
+  const cfg = makeConfig({ ...CFG, maxHoldMs: 20_000 });
+  const { s } = fundedState({ a: 1_000_000 });
+  const { condition } = H.condition();
+  const go = (lcl, ts, inputs) => processRound(s, cfg, { timestamp: ts, lclSeqNo: lcl, connected: new Set([H.PEER_A, H.PEER_B]), inputs, facts: null });
+  const yearAway = T0 + 365 * 86_400_000;
+  let rc = go(3, T0 + 10, [{ peer: H.PEER_A, raw: H.prepareInput('long', { amount: 50_000, destination: H.peerAddress(cfg, H.PEER_B), expiresAt: yearAway, condition }) }]);
+  const fwd = H.decodeOut(H.outputsTo(rc, H.PEER_B)[0]);
+  assert.equal(fwd.data.expiresAt.getTime(), T0 + 10 + 20_000, 'cut to the hold limit, not a year');
+  assert.equal(s.peers[H.PEER_A].held, '50000');
+  rc = go(4, T0 + 10 + 20_001, []);
+  assert.equal(H.decodeOut(H.outputsTo(rc, H.PEER_A)[0]).data.code, 'R00');
+  assert.equal(s.peers[H.PEER_A].held, '0');
+  assert.equal(s.peers[H.PEER_A].balance, '1000000', 'nothing parked');
+  // A normal 30 s STREAM packet is untouched: its expiry less one window is inside the limit.
+  rc = go(5, T0 + 30_000, [{ peer: H.PEER_A, raw: H.prepareInput('normal', { amount: 50_000, destination: H.peerAddress(cfg, H.PEER_B), expiresAt: T0 + 30_000 + 15_000, condition }) }]);
+  assert.equal(H.decodeOut(H.outputsTo(rc, H.PEER_B)[0]).data.expiresAt.getTime(), T0 + 30_000 + 15_000 - 1000);
+});

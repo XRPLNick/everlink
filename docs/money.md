@@ -9,7 +9,16 @@ Each peer has a `balance` (spendable) and a `held` amount (locked behind in-flig
 Both live under your HotPocket public key. The connector **lends nothing**: a Prepare is
 accepted only if its amount is at most `balance + probe credit`, where the probe credit is a
 fixed 0.01 XAH extended to every peer so that STREAM receivers who never funded anything can
-still answer the payer's rate-probe packets. Everything else has to be prepaid.
+still send the rate-probe packets both ends of a STREAM connection open with. Those probes
+carry random conditions and cannot be fulfilled, so the credit is normally never spent; a
+packet that *is* fulfilled on credit leaves the sender in debt (a negative balance, repaid by
+its next claim) and the connector writes the debt off if the sender never returns. So the
+credit is a budget for the cluster's whole life — `probeCreditTotalDrops`, 1 XAH — never a
+loan of any size: every negative balance and every written-off debt counts against it, and
+once it is used up an unfunded peer gets `T04` like anyone else, until debts are repaid. The
+budget is shared, so it can be exhausted by others: for good by write-offs, and for at most a
+minute at a time by credit held in flight, since no packet is held longer than `maxHoldMs`.
+Everything else has to be prepaid.
 
 ## Funding in: payment channels and claims
 
@@ -122,6 +131,11 @@ quorum of hosts (2 of 3 on the mainnet cluster) could take them. Mitigations are
 small float, early redemption, a reserve, payout thresholds — and are why the mainnet run was
 made with pocket money.
 
+**A liquidity provider's exposure** is its share of the pool, which is exposed to all of the
+above and to the connector's costs: a share is worth what the pool is worth, no more (see
+[Liquidity providers](#liquidity-providers-shares-of-the-pool)); the cap on the pool's value
+(`lpMaxPoolDrops`) bounds how much can be at stake in one cluster.
+
 **Loss of your key** loses your balance: there is no recovery path, because there is no
 administrator to appeal to. Persist the HotPocket private key with the same care as a wallet
 seed.
@@ -185,8 +199,14 @@ So the contract carries a last will, executed by the cluster itself while it can
    `last_will … active: false`); nothing already paid out is asked back, and peers simply fund
    again.
 
-What the last will does not do: it leaves the connector's own float (its fees and the ledger
-reserve) in the account, since no one owns it; it cannot help a peer whose money it never knew
+   - once every claim is redeemed, nothing is in flight and no peer is left with a balance that
+     can still be paid, the [liquidity providers](#liquidity-providers-shares-of-the-pool) are
+     cashed out — their shares sold at what the pool is then worth, all at one price, and paid
+     out like any balance.
+
+What the last will does not do: it leaves the cluster's own share of the pool (the deployer's
+float and the fees on it, and the ledger reserve) in the account, since no one owns it; it
+cannot help a peer whose money it never knew
 where to send; it cannot pay out more than is on the ledger (a shortfall is deferred, and dies
 with the cluster if nothing arrives); and it cannot run if the cluster dies faster than its clock
 can see. Set a payout address early — it is where your money goes when the connector cannot ask
@@ -264,13 +284,71 @@ before it is named, and why its build hash travels with the name.
 
 ## Where the fees go
 
-Fees accrue in XAH in the connector's account and are the only income of the cluster. When the
-account's EVR balance falls under `evrReserve`, and there is free equity (ledger balance minus
-reserve minus everything owed to peers), the treasury places an immediate-or-cancel offer on
-the Xahau DEX to buy EVR with up to `evrTopUpXahDrops` of XAH, asking at least `evrTopUpMinEvr`
-for it; if the book cannot fill it, it waits twenty rounds and tries again. That EVR is what
-the lease renewals below are paid with. On the mainnet runs the leases cost millionths of an
-EVR per hour, so no DEX purchase was ever needed.
+Fees accrue in XAH in the connector's account and are the only income of the cluster — the
+income of the **pool** (below), which is what the cluster's equity is called once anyone else
+holds a share of it. When the account's EVR balance falls under `evrReserve`, and there is free
+equity (ledger balance minus reserve minus everything owed to peers), the treasury places an
+immediate-or-cancel offer on the Xahau DEX to buy EVR with up to `evrTopUpXahDrops` of XAH,
+asking at least `evrTopUpMinEvr` for it; if the book cannot fill it, it waits twenty rounds and
+tries again. That EVR is what the lease renewals below are paid with. On the mainnet runs the
+leases cost millionths of an EVR per hour, so no DEX purchase was ever needed.
+
+## Liquidity providers: shares of the pool
+
+A connector needs float: a payment is forwarded on the strength of the connector's balance
+before the fee ever comes in, and a peer's payout is a Payment from the account. The float of
+the mainnet clusters was the deployer's few XAH. Anyone can add to it — and be paid for it —
+by turning balance into **shares of the pool**, and back.
+
+**The pool** is the connector's own money: what its account holds on the ledger, plus what
+its unredeemed claims will bring in, **less** everything it owes its peers (balances, holds,
+payouts in flight) and the ledger's own reserve for the account (the smaller of `reserveDrops`
+and `lastWillReserveDrops`, or the reserve the ledger was last seen to require, whichever is
+higher). EVR bought for hosting is not counted: it is spent, not held. `pool` (a read request)
+and `info.pool` report the value in drops.
+
+**Shares** are a claim on that value, pro rata. `lp` with `deposit` moves drops out of your
+balance into shares; the first deposit ever made is the pool's beginning, and at that moment
+the float the cluster already has becomes **its own shares**, one per drop, so the first
+provider buys in at the same price as every later one and never owns the cluster's float.
+A deposit of `d` drops into a pool worth `V` with `S` shares outstanding buys `d × S ÷ V`
+shares, rounded down. Rules: at least `lpMinDepositDrops` (1 XAH); no more than your balance
+(`deposit: "all"` puts it all in); the pool may not be worth more than `lpMaxPoolDrops` after
+it (100 XAH by default; 20 XAH on the mainnet deployments); a pool worth nothing or less takes
+no deposit (it would eat part of it); none during a wind-down or a hand-over.
+
+**Value.** Every fee raises the pool's value and so every share's, the cluster's own included;
+every cost lowers it — the EVR the treasury buys for hosting, the fee of every transaction it
+signs, probe credit written off with a peer that never repaid it (at most 1 XAH, ever), and a
+claim the connector credited but could not redeem (a channel that closed during an outage
+longer than its settle delay: the peer keeps its balance, the pool bears the loss). A share is
+worth `V ÷ S`; `pool` tells you `yourValue`. There is no other return: no token, no interest,
+nothing a person decides.
+
+**Selling.** `lp` with `withdraw` sells shares back at that value into your balance, which is
+then paid out like any balance (`settle_to` and `withdraw`, or the payout threshold). One
+limit: a sale may only turn into balance what the connector could pay out **right now** beyond
+everything it already owes while keeping its operating reserve (`reserveDrops`) — its
+**liquidity**, `liquidValue` in `pool`. Claims not yet redeemed and the operating buffer are
+pool value but not liquidity. `withdraw: "all"` sells every share that can be sold now
+(`sellableShares`); a number is sold whole or refused (`the pool is not that liquid now`, with
+the number that would sell). What does not sell today sells as fees come in, or is cashed out
+at the end. Shares worth less than a drop do not sell.
+
+**At the end.** Providers hold the residual — that is what a share is — so in a
+[wind-down](#if-the-cluster-dies-the-last-will) or a [hand-over](#succession-the-heir) they
+come **last**: no deposit and no sale is taken from the moment either begins, and once every
+claim is redeemed, nothing is in flight and no peer holds a balance that can still be paid,
+every provider's shares are sold at once, all at the same price, each less the fee of the
+provider's own payout, into balances that go out with the rest — home, or to the heir under the
+provider's key, where it is a balance again (deposit it there if you want shares there). In a
+last will a balance with nowhere to go stays a liability the pool does not own; the providers
+are cashed out of what is left after it. `lp … cashedOut: true` tells a provider it happened.
+
+**What a provider does not get:** any say. No parameter, no vote, no voice in who inherits, no
+way to pull the cluster's own shares. The bargain is the fee income of a machine nobody
+controls, against its costs and its bugs, for as long as one wants to leave money in it. A
+provider is never forgotten by the peer bookkeeping, however long it stays silent.
 
 ## Keeping the hosts paid
 

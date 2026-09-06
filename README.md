@@ -26,13 +26,16 @@ renewed all three of its leases in its second minute
 ([hashes](docs/proof.md#day-two-evening-a-new-cluster-renews-its-own-leases-in-its-second-minute)).
 
 *5 September.* The new cluster renewed all three again with nobody watching — the first here to
-do so ([hashes](docs/proof.md#day-three-the-cluster-renews-itself-with-nobody-watching)). Its
-master key stays in a person's hands until it has done that twice.
+do so ([hashes](docs/proof.md#day-three-the-cluster-renews-itself-with-nobody-watching)).
+
+*6 September.* And again, unattended ([hashes](docs/proof.md#day-four-and-again)): three
+renewal rounds in three days. Its master key stays in a person's hands for now; that is his
+decision, and nothing in the code depends on it.
 
 Every mainnet transaction, with hashes and signers, is laid out for independent checking in
 [docs/proof.md](docs/proof.md), with a packet-level trace of a payment through the cluster
 ([docs/proof/stream-trace.txt](docs/proof/stream-trace.txt)); the deployment transcript is in
-[deploy/testnet/README.md](deploy/testnet/README.md). 35 tests (`npm test`) cover the core, the
+[deploy/testnet/README.md](deploy/testnet/README.md). 42 tests (`npm test`) cover the core, the
 simulator, the plugin with STREAM end-to-end and the production bridge; the local `hpdevkit`
 run is in `deploy/local/`.
 
@@ -77,8 +80,9 @@ plugin API, the money model, configuration, troubleshooting — is in [docs/](do
   it never holds up the others — and everpocket's `NomadContext` replaces dead nodes from the
   same account.
 * **Nothing lent.** A peer can only send what it has prepaid (plus a 0.01 XAH probe credit so
-  receivers can run STREAM's rate probes). A peer's exposure to the connector is bounded by
-  the payout threshold; the connector's custodial exposure is its float plus unredeemed claims.
+  receivers can run STREAM's rate probes — 1 XAH of it in all, ever). A peer's exposure to the
+  connector is bounded by the payout threshold; the connector's custodial exposure is its float
+  plus unredeemed claims.
 * **A last will.** Every ledger observation carries the time at which the signer quorum's
   Evernode leases run out. If that comes within half an hour and the cluster has not managed to
   extend them, it stops taking money, redeems every claim and pays every peer out — to its
@@ -91,6 +95,14 @@ plugin API, the money model, configuration, troubleshooting — is in [docs/](do
   their balances without doing anything), bequeaths its treasury, and stops renewing its leases.
   The steward never decides where a peer's money goes. Not exercised on mainnet; proven in the
   simulator with two clusters on one ledger ([docs/money.md](docs/money.md#succession-the-heir)).
+* **Liquidity providers, without a say.** Any peer can turn balance into shares of the pool —
+  the connector's own money: ledger balance and unredeemed claims, less what it owes and the
+  ledger reserve — and sell them back at what the pool is then worth. Fees raise every share,
+  hosting lowers it; the cluster holds shares for the float it began with, so nobody buys the
+  deployer's money. A sale may only turn into balance what the connector could pay out at once
+  without touching its operating reserve; in a wind-down or hand-over providers are settled
+  last, all at one price. No parameter, no vote, no voice in who inherits. Not exercised on
+  mainnet; proven in the simulator ([docs/money.md](docs/money.md#liquidity-providers-shares-of-the-pool)).
 
 ## Layout
 
@@ -116,9 +128,10 @@ docs/                documentation (start at docs/README.md), design document, p
 | `{"t":"claim","ch":…,"amt":…,"sig":…}` | signed payment-channel claim (cumulative drops) |
 | `{"t":"settle_to","addr":"r…","tag":n}` | where to pay this peer out |
 | `{"t":"withdraw"}` | pay out now (≥ `minPayoutDrops`) |
-| read requests `info` / `balance` / `channels` | answered from state, no mutation |
+| `{"t":"lp","deposit":…}` / `{"t":"lp","withdraw":…}` | balance into shares of the pool, or shares back into balance (`"all"` for everything) |
+| read requests `info` / `balance` / `channels` / `pool` | answered from state, no mutation |
 
-Outputs: `ilp`, `claim_ack`, `payout {submitted|validated|failed}`, `last_will`, `ack`, `err`.
+Outputs: `ilp`, `claim_ack`, `payout {submitted|validated|failed}`, `last_will`, `successor`, `inherited`, `lp`, `ack`, `err`.
 
 ## Design choices worth knowing
 
@@ -138,7 +151,9 @@ Outputs: `ilp`, `claim_ack`, `payout {submitted|validated|failed}`, `last_will`,
 
 ## Known gaps
 
-* No liquidity providers: the float is whatever the account starts with plus fees.
+* Liquidity providers have run only in the simulator, and the pool is capped at 20 XAH on the
+  mainnet deployments: the bargain — fee income against a machine's costs and bugs — is
+  unaudited, and a share is worth exactly what the pool is, nothing guaranteed.
 * Single asset (XAH). Multi-asset routing needs per-asset ledgers and a rate source.
 * One channel per peer direction is assumed; channel key rotation is not handled.
 * everpocket's own bookkeeping (`transactions.json`) is written from unvoted ledger queries.
@@ -154,9 +169,9 @@ Outputs: `ilp`, `claim_ack`, `payout {submitted|validated|failed}`, `last_will`,
 * Staying alive is not yet proven. Two mainnet clusters renewed leases on their own and both
   died at a later renewal; the second one's failure is diagnosed only by inference, because
   its diagnostics kept a minute of history. The rebuilt loop (one node per round, most urgent
-  first, per-node backoff, full history) has renewed a mainnet cluster's three leases twice:
-  at start-up with a person watching, and a day later with nobody watching. One unattended
-  renewal is a day, not a habit.
+  first, per-node backoff, full history) has renewed a mainnet cluster's three leases three
+  times: at start-up with a person watching, and on each of the next two days with nobody
+  watching. Two unattended renewals are two days, not yet a habit.
 * Deployment is not reliable: the tenth mainnet deployment — the ninth's procedure on the
   hour's best-ranked hosts — never formed a mesh, for reasons the tooling cannot see, while the
   eleventh, on the ninth's hosts, came up at once ([deploy/testnet/README.md](deploy/testnet/README.md#tenth-deployment-1730-utc-4-september-the-mesh-never-formed)).
