@@ -39,7 +39,7 @@ async function read(c, req) {
 
 (async () => {
   const predecessor = JSON.parse(fs.readFileSync(predecessorFile, 'utf8'));
-  const steward = JSON.parse(fs.readFileSync(path.join(__dirname, `user.${NETWORK}.keys.json`), 'utf8'));
+  const steward = require('./read-json')(path.join(__dirname, `user.${NETWORK}.keys.json`)); // (PowerShell wrote it: UTF-16)
   const keys = await HotPocket.generateKeys(steward.privateKey);
   const pNode = predecessor.nodes.find((n) => n.domain && n.userPort);
   say(`predecessor: ${predecessor.nodes.length} nodes (${predecessorFile}); steward ${steward.publicKey.slice(0, 12)}…`);

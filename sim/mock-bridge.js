@@ -9,6 +9,8 @@
 const { busFor, majority } = require('../contract/src/adapters/npl-vote');
 const { inheritedPeerFromMemos } = require('../contract/src/core/connector');
 
+const MOCK_LEDGERS_UNTIL_LOST = 6; // ledgers (rounds here) before an unseen submission counts as never made
+
 class MockBridge {
   constructor(mock, { masterAddress, factsEvery = 1, voteTimeoutMs = 25, predecessorAddress = null }) {
     this.mock = mock;
@@ -17,13 +19,38 @@ class MockBridge {
     this.voteTimeoutMs = voteTimeoutMs;
     this.predecessor = predecessorAddress;
     this._closedForRound = 0;
+    // Test hook: intents (by id) whose submission is applied to the ledger but reported as
+    // failed — what everpocket did on mainnet on 6 September 2026.
+    this.misreport = new Set();
+    // Test hook: intents (by id) whose submission never reaches the ledger and is reported failed.
+    this.drop = new Set();
+  }
+
+  // Intents whose submission was never recorded or was reported failed: found on the ledger by
+  // their memo, or declared lost after their window — as the production bridge's _reconcile.
+  _reconcile(state, lcl) {
+    const { intentIdFromMemos } = require('../contract/src/core/connector');
+    const stale = [];
+    for (const [id, p] of Object.entries(state.payouts || {})) if (p.status === 'planned' && !p.txHash && p.lcl < lcl) stale.push({ id, plannedLedger: p.plannedLedger, payout: p });
+    for (const [chId, ch] of Object.entries(state.channels || {})) {
+      for (const key of ['redeemPending', 'closePending']) { const pend = ch[key]; if (pend && pend.intentId && !pend.hash && (pend.lcl || 0) < lcl) stale.push({ id: pend.intentId, plannedLedger: pend.ledger, channel: chId }); }
+    }
+    if (!stale.length) return [];
+    const txs = this.mock.accountTx(this.master, Math.max(1, Math.min(...stale.map((s) => Number(s.plannedLedger) || 1)) - 2));
+    const out = [];
+    for (const s of stale) {
+      const hit = txs.find((t) => intentIdFromMemos(t.tx.Memos) === s.id && t.tx.Account === this.master && (s.channel ? t.tx.TransactionType === 'PaymentChannelClaim' && t.tx.Channel === s.channel : t.tx.TransactionType === 'Payment' && t.tx.Destination === s.payout.destination && String(t.tx.Amount) === String(s.payout.amount)));
+      if (hit) out.push({ id: s.id, hash: hit.tx.hash, resultCode: hit.meta.TransactionResult });
+      else if (this.mock.ledgerIndex - (Number(s.plannedLedger) || 0) > MOCK_LEDGERS_UNTIL_LOST) out.push({ id: s.id, lost: true });
+    }
+    return out.sort((a, b) => (a.id < b.id ? -1 : 1));
   }
 
   // As the production bridge: every `factsEvery` rounds, and whenever there is ledger work
   // (a settlement or renewal in flight, or a renewal just made) whose outcome the facts carry.
   _hasLedgerWork(state, lcl) {
     return Object.keys(state.payouts).length > 0
-      || Object.values(state.channels).some((c) => c.redeemPending)
+      || Object.values(state.channels).some((c) => c.redeemPending || c.closePending)
       || Object.values(state.leases || {}).some((l) => l && (l.pending || (l.extendedLcl && lcl - l.extendedLcl <= 2)))
       || !!state.treasury.offerPending
       || !!(state.succession && state.succession.phase === 'handing-over');
@@ -43,6 +70,7 @@ class MockBridge {
       validatedTxs: seen.filter((v) => v.resultCode === 'tesSUCCESS').map((v) => ({ hash: v.hash, resultCode: v.resultCode })),
       failedTxs: seen.filter((v) => v.resultCode !== 'tesSUCCESS').map((v) => ({ hash: v.hash, resultCode: v.resultCode })),
       lease: this._lease(ctx),
+      reconciled: this._reconcile(state, ctx.lclSeqNo),
     };
     // The predecessor's hand-over payments, as the production bridge scans account_tx for them.
     if (this.predecessor) {
@@ -78,9 +106,11 @@ class MockBridge {
       // production). Keyed per round so every node's call is the same one submission.
       // everpocket charges the base fee times signers + 2 for a multisigned transaction.
       const tx = i.tx && i.tx.Fee !== undefined ? { ...i.tx, Fee: String(BigInt(i.tx.Fee) * BigInt(ctx.unl.count() + 2)) } : i.tx;
+      if (this.drop.has(i.id)) return { id: i.id, ok: false, error: 'No enough signatures: Total weight: 1, Quorum: 2' };
       const r = i.kind === 'extend'
         ? this.mock.extendLease(this.master, i.node, i.moments, `extend:${i.node}:${ctx.lclSeqNo}`)
         : this.mock.submitMultisigned(tx, i.id); // idempotent per intent across nodes
+      if (this.misreport.has(i.id)) return { id: i.id, ok: false, error: `${i.tx ? i.tx.TransactionType : 'extend'} | Could not consider as a valid submission.` };
       return { id: i.id, ok: r.resultCode === 'tesSUCCESS', hash: r.hash, resultCode: r.resultCode };
     });
     const votes = await busFor(ctx).vote(`submit:${ctx.lclSeqNo}`, local, { expected: ctx.unl.count(), timeoutMs: this.voteTimeoutMs });

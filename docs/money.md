@@ -50,8 +50,10 @@ Claims are IOUs until the cluster redeems them. It does so with a multisigned
 (1 XAH on the deployed configuration; 10 XAH by default), or **immediately** when the channel's
 owner asks to close it — an unredeemed claim on a closed channel would be a loss. In the
 mainnet run the redemption landed one second after the claim was credited, because the
-channel's first claim already cleared the threshold. A redemption that never confirms is
-retried after 200 rounds.
+channel's first claim already cleared the threshold. A redemption whose submission is reported
+failed is not believed: it stays pending until the channel fact shows it done, or the ledger
+(asked by its memo) shows it failed or never made — then it is retried; one that simply never
+confirms is retried after 200 rounds.
 
 Redemption is invisible to you except for the ledger: it does not change your balance.
 
@@ -81,9 +83,20 @@ Payouts are paid **only from funds already on the ledger**: the account's balanc
 reserve (`reserveDrops`, 5 XAH deployed) minus payouts already planned. If that is short —
 typically because a redemption is still in flight — your payout is deferred a few rounds, not
 lost. The amount is debited from your balance when the payout is planned, so it cannot be
-spent twice; if the transaction fails, or is rejected on submission, the amount is refunded and
-you get a `payout … failed` message. You see `submitted` (with the transaction hash) when the
-cluster's nodes have co-signed and submitted it, and `validated` when the ledger confirms it.
+spent twice; if the ledger rejects the transaction, the amount is refunded and you get a
+`payout … failed` message. You see `submitted` (with the transaction hash) when the cluster's
+nodes have co-signed and submitted it, and `validated` when the ledger confirms it.
+
+What the submission itself reports is **not believed**, only what the ledger shows. A
+submission that comes back "failed" may still be queued, or may have landed through another
+node while this one heard otherwise — on 6 September 2026 the fourth mainnet cluster was told
+its redemption was "not a valid submission" and the ledger validated it seconds later, and the
+copy planned in its place failed for a fee. So a payout whose submission is reported failed is
+neither refunded nor retried on that word: it stays planned, and the next observations look for
+it on the ledger by its memo (below). Found, it is settled by its result; absent after its
+window, it was never submitted and is refunded then. The submission results of every node are
+voted before the core sees them, so that the one node told something different (`tefPAST_SEQ`
+against the others' `terQUEUED`, that evening) applies the same outcome as the rest.
 
 A payout that fails is not retried every round — the ledger charges its fee even for a
 rejected Payment, so an address that cannot receive (an account that does not exist, say) would
@@ -94,15 +107,18 @@ and so does a payout that succeeds.
 
 Every transaction the cluster submits names the intent behind it in a memo (`everlink/intent`,
 e.g. `p12`). The state is saved before the transactions of a round go out, so if a node's process
-dies while they are in flight — a hung ledger connection, HotPocket's execution limit — the next
-round finds the payouts still "planned" with no hash and asks the ledger whether they went out:
+dies while they are in flight — a hung ledger connection, HotPocket's execution limit — or its
+submission is reported failed, the next round finds the payouts still "planned" with no hash
+and asks the ledger whether they went out:
 a Payment from the connector's account to exactly the planned destination and amount, carrying
-that memo, is recorded as the payout's transaction; nothing of the kind after 200 ledgers means it
+that memo, is recorded as the payout's transaction; nothing of the kind after 80 ledgers (about five minutes) means it
 was never submitted, and the balance is refunded (`payout … failed`, reason `submission lost`, no
 backoff — the address did nothing wrong). A transaction whose hash the cluster recorded but the
 ledger library did not is likewise looked up on the ledger before it is ever called `expired`.
 At most four transactions are submitted per round, closing channels first; anything further waits
-a round, in the same order on every node.
+a round, in the same order on every node. Redemptions and closes are looked after the same
+way: one reported failed stays pending until the channel fact shows it done, the ledger shows
+it failed (then it is retried at once), or its window passes with nothing (retried too).
 
 The mainnet run's payout: 0.996499 XAH to Bob, 3 signers, fee 60 drops, ledger 25,528,756 —
 see [proof.md](proof.md).
@@ -349,6 +365,11 @@ are cashed out of what is left after it. `lp … cashedOut: true` tells a provid
 way to pull the cluster's own shares. The bargain is the fee income of a machine nobody
 controls, against its costs and its bugs, for as long as one wants to leave money in it. A
 provider is never forgotten by the peer bookkeeping, however long it stays silent.
+
+On mainnet the pool has made one round trip so far (6 September 2026, the fourth cluster): a
+2 XAH claim, a 1 XAH deposit that began the pool with 6,995,849 shares of the cluster's own,
+a sale at the unchanged price, a payout — a hundred seconds, every step on the ledger
+([proof.md](proof.md#day-four-evening-the-twelfth-cluster-and-the-pool-with-real-money)).
 
 ## Keeping the hosts paid
 

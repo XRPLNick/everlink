@@ -26,7 +26,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { majority } = require('./npl-vote');
+const { majority, strictMajority, digest } = require('./npl-vote');
 const { intentIdFromMemos, inheritedPeerFromMemos } = require('../core/connector');
 
 const TIMEOUT_MS = 6000;
@@ -45,7 +45,11 @@ const EXTEND_TIMEOUT_MS = 90000;
 // that observation may have been a few rounds old). Same window for a submitted transaction that
 // everpocket did not record and the ledger does not have. Generous on purpose: a late refund
 // costs nothing, an early one pays twice.
-const LEDGERS_UNTIL_LOST = 200;
+// everpocket signs with LastLedgerSequence at most 40 ledgers past the one it saw, and the
+// planned ledger is at most a few behind the network: nothing planned can land more than about
+// 45 ledgers after it. 80 is that with margin, and short enough (some five minutes) that a
+// submission which really never happened is refunded and retried inside a last will's window.
+const LEDGERS_UNTIL_LOST = 80;
 const NETWORK_IDS = { mainnet: 21337, testnet: 21338 };
 // evernode-js-client fetches these from GitHub (https.get without a timeout) every time a
 // context is initialised; a host without outbound HTTPS would hang the round. Same content as
@@ -130,7 +134,7 @@ class XahauBridge {
 
   _hasLedgerWork(state, lcl = 0) {
     return Object.keys(state.payouts).length > 0
-      || Object.values(state.channels).some((c) => c.redeemPending)
+      || Object.values(state.channels).some((c) => c.redeemPending || c.closePending)
       // a renewal in flight, or one just made whose new expiry the lease fact has yet to show
       || Object.values(state.leases || {}).some((l) => l && (l.pending || (l.extendedLcl && lcl - l.extendedLcl <= 2)))
       || !!state.treasury.offerPending
@@ -284,7 +288,7 @@ class XahauBridge {
       if (intent.kind === 'extend') { results.push(await this._extend(ctx, intent, stateDir)); continue; }
       try {
         // everpocket: decides Sequence/LastLedgerSequence by vote, collects signer
-        // signatures over NPL, one node submits, the result is voted back to everyone.
+        // signatures over NPL, every node in agreement submits, and the results are voted.
         const res = await xrpl.multiSignAndSubmitTransaction(this._txEnvelope(intent.tx));
         const ok = res && (res.resultCode === 'tesSUCCESS' || res.resultCode === 'tefALREADY' || res.resultCode === 'tefPAST_SEQ');
         results.push({ id: intent.id, ok: !!ok, hash: res && res.hash, resultCode: res && res.resultCode });
@@ -292,7 +296,31 @@ class XahauBridge {
         results.push({ id: intent.id, ok: false, error: String(e && e.message ? e.message : e) });
       }
     }
-    return results;
+    return this._agreeResults(ctx, results);
+  }
+
+  // What everpocket hands back is not always the same on every node — on 6 September 2026 one
+  // node was told `tefPAST_SEQ` (counted as success) and the other two `terQUEUED` for the same
+  // transaction — and the core applies results to consensus state, so they are voted first and
+  // the majority's view is what every node applies. No majority (a node cut off from the vote,
+  // three different views): every node treats every result as unknown, which the core reads as
+  // "the ledger decides" — the safe answer, and the same one everywhere.
+  async _agreeResults(ctx, results) {
+    if (!results.length) return results;
+    const unknown = () => results.map((r) => ({ id: r.id, ok: false, error: 'no agreement on the submission results', unknown: true }));
+    let votes;
+    try {
+      const r = this._contexts(ctx);
+      const unlCount = r.hpContext.getContractUnl().length;
+      votes = await r.voteContext.vote(`everlink-results-${ctx.lclSeqNo}`, [results], new this.evp.AllVoteElector(unlCount, TIMEOUT_MS));
+      const agreed = strictMajority(votes.map((v) => ({ sender: v.sender.publicKey, data: v.data })), unlCount);
+      if (!agreed) { this.log(`results lcl ${ctx.lclSeqNo}: no majority among ${votes.length}/${unlCount} votes; every result unknown`); return unknown(); }
+      if (digest(agreed) !== digest(results)) this.log(`results lcl ${ctx.lclSeqNo}: this node's results were outvoted: ${JSON.stringify(results)} -> ${JSON.stringify(agreed)}`);
+      return agreed;
+    } catch (e) {
+      this.log(`results lcl ${ctx.lclSeqNo}: vote failed (${String(e && e.message ? e.message : e).slice(0, 120)}); every result unknown`);
+      return unknown();
+    }
   }
 
   // A lease renewal the core asked for: everpocket's own extend flow (lease token lookup, the
@@ -505,7 +533,16 @@ function leaseDeadline({ nodes, signerList, momentSec, baseIdx = null, nowMs, le
 // is on the ledger: found → here is its hash and result; not found after its ledger window →
 // it was never submitted and the core refunds it.
 XahauBridge.prototype._reconcile = async function reconcile(ctx, xrpl, state) {
-  const stale = Object.entries(state.payouts || {}).filter(([, p]) => p.status === 'planned' && !p.txHash && p.lcl < ctx.lclSeqNo);
+  const stale = Object.entries(state.payouts || {}).filter(([, p]) => (p.status === 'planned' || p.status === 'submitted') && !p.txHash && p.lcl < ctx.lclSeqNo);
+  // Redemptions and closes whose submission was never recorded, or was reported failed: the
+  // same question, answered by the same lookup (a PaymentChannelClaim of ours on that channel).
+  const channelIntents = new Map(); // intent id -> { channel, pending }
+  for (const [id, ch] of Object.entries(state.channels || {})) {
+    for (const key of ['redeemPending', 'closePending']) {
+      const pend = ch[key];
+      if (pend && pend.intentId && !pend.hash && (pend.lcl || 0) < ctx.lclSeqNo) { channelIntents.set(pend.intentId, { channel: id, pend }); stale.push([pend.intentId, { plannedLedger: pend.ledger, channel: id }]); }
+    }
+  }
   if (!stale.length) return [];
   const ledgerNow = xrpl.xrplApi.ledgerIndex;
   const oldest = Math.min(...stale.map(([, p]) => Number(p.plannedLedger) || 0));
@@ -527,8 +564,16 @@ XahauBridge.prototype._reconcile = async function reconcile(ctx, xrpl, state) {
     if (!tx || t.validated === false) continue;
     const id = intentIdFromMemos(tx.Memos);
     if (!id) continue;
+    const ci = channelIntents.get(id);
+    if (ci) {
+      if (tx.Account !== this.master || tx.TransactionType !== 'PaymentChannelClaim' || tx.Channel !== ci.channel) continue;
+      const hit = { hash: tx.hash || t.hash, resultCode: (t.meta && t.meta.TransactionResult) || (tx.meta && tx.meta.TransactionResult) || null, ledger: Number(t.ledger_index || tx.ledger_index) || 0 };
+      const prev = byIntent.get(id);
+      if (!prev || (hit.resultCode === 'tesSUCCESS' && prev.resultCode !== 'tesSUCCESS') || (hit.resultCode === prev.resultCode && hit.ledger < prev.ledger)) byIntent.set(id, hit);
+      continue;
+    }
     const p = state.payouts[id];
-    if (!p) continue; // a redemption, a close, an offer, a payout long settled — or anyone's memo
+    if (!p) continue; // an offer, a payout long settled — or anyone's memo
     const amount = tx.Amount !== undefined ? tx.Amount : tx.DeliverMax; // rippled API v2 reports DeliverMax
     const sameAmount = typeof p.amount === 'object' && p.amount ? JSON.stringify(amount) === JSON.stringify(p.amount) : String(amount) === String(p.amount);
     if (tx.Account !== this.master || tx.TransactionType !== 'Payment' || tx.Destination !== p.destination || !sameAmount) continue;

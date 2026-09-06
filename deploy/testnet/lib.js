@@ -61,4 +61,4 @@ async function xahBalance(client, address) {
   return Number(bal);
 }
 
-module.exports = { connect, faucetAccount, submit, createChannel, accountChannels, xahBalance, sleep, say, xrpl };
+module.exports = { connect, faucetAccount, submit, createChannel, accountChannels, xahBalance, sleep, say, xrpl, readJson: require('./read-json') };

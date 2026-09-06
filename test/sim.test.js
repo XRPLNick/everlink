@@ -475,3 +475,67 @@ test('3-node cluster: a liquidity provider buys into the pool, earns the fees, s
   assert.deepEqual(errors, [], 'no consensus forks');
   assert.equal(cluster.forked, false);
 });
+
+test('3-node cluster: a submission reported failed is not believed — a payout and a redemption that landed all the same are paid and redeemed once; one that never landed is refunded after its window', async (t) => {
+  const sim = createSimConnector({
+    nodeCount: 3, roundTimeMs: 30, factsEvery: 1,
+    config: { feeBps: 100, minExpiryWindowMs: 500, redeemThresholdDrops: '2000000', payoutThresholdDrops: '1500000', minPayoutDrops: '500000', reserveDrops: '20000000', evrReserve: '0', leaseExtendMoments: 4 },
+  });
+  const { cluster, mock, master, bridge } = sim;
+  t.after(() => cluster.stop());
+  const errors = [];
+  cluster.on('error', (e) => errors.push(e));
+  const aliceKeys = H.channelKeys();
+  mock.fund(aliceKeys.address, 100_000_000n);
+  const channel = mock.createChannel({ account: aliceKeys.address, destination: master, amount: 5_000_000n, publicKey: aliceKeys.publicKey });
+  const alice = sim.peerClient(); const bob = sim.peerClient();
+  await alice.connect(); await bob.connect();
+  const aOut = collect(alice); const bOut = collect(bob);
+  // Every submission of this run is applied to the ledger but reported as failed, as everpocket
+  // did on mainnet on 6 September 2026 ("Could not consider as a valid submission" for a
+  // redemption that was validated seconds later).
+  const origSubmit = bridge.submit.bind(bridge);
+  bridge.submit = async (ctx, intents) => { for (const i of intents) if (i.kind !== 'extend') bridge.misreport.add(i.id); return origSubmit(ctx, intents); };
+  cluster.start();
+  await sleepRounds(cluster, 1);
+  await submit(alice, H.claimInput(channel, 3_000_000, aliceKeys.privateKey));
+  await submit(bob, { t: 'settle_to', addr: 'rBobPayoutAddress1111111111111111' });
+  await sleepRounds(cluster, 2);
+  const { fulfillment, condition } = H.condition();
+  await submit(alice, H.prepareInput('pay1', { amount: 2_000_000, destination: H.peerAddress(sim.config, bob.publicKey), expiresAt: Date.now() + 30_000, condition }));
+  await sleepRounds(cluster, 2);
+  await submit(bob, H.fulfillInput(find(bOut, (m) => m.t === 'ilp').id, fulfillment));
+  // The redemption (3 XAH) and Bob's payout (1.98 XAH) are planned, submitted, "fail" — and land.
+  await waitFor(cluster, () => mock.balance('rBobPayoutAddress1111111111111111') === 1_980_000n, 10);
+  await sleepRounds(cluster, 8);
+  assert.equal(mock.balance('rBobPayoutAddress1111111111111111'), 1_980_000n, 'paid exactly once');
+  assert.equal(mock.channels.get(channel).balance, 3_000_000n, 'redeemed');
+  assert.equal(mock.log.filter((l) => l.type === 'PaymentChannelClaim').length, 1, 'redeemed exactly once: no second claim for a fee');
+  assert.equal(mock.log.filter((l) => l.type === 'Payment' && !l.lease).length, 1, 'one Payment to Bob, not two');
+  const bobBal = JSON.parse(await bob.submitContractReadRequest(JSON.stringify({ t: 'balance' })));
+  assert.equal(bobBal.balance, '0', 'nothing refunded to him');
+  assert.equal(bobBal.pendingPayout, null);
+  const validated = find(bOut, (m) => m.t === 'payout' && m.status === 'validated');
+  assert.ok(validated, JSON.stringify(bOut.filter((m) => m.t === 'payout')));
+  assert.ok(!bOut.some((m) => m.t === 'payout' && m.status === 'failed'), 'never told it failed');
+  assert.equal(find(bOut, (m) => m.t === 'payout' && m.status === 'submitted').tx, validated.tx, 'the hash came from the ledger, by memo');
+
+  // Now a submission that really never happens: reported failed, nothing on the ledger. After
+  // its window the payout is refunded and tried again — and the retry goes through.
+  bridge.submit = async (ctx, intents) => { for (const i of intents) if (i.kind !== 'extend' && !bridge.drop.has(i.id) && !bridge.misreport.has(i.id) && bridge.dropNext) { bridge.drop.add(i.id); bridge.dropNext = false; } return origSubmit(ctx, intents); };
+  bridge.dropNext = true;
+  const firstFwd = find(bOut, (m) => m.t === 'ilp').id;
+  await submit(alice, H.prepareInput('pay2', { amount: 900_000, destination: H.peerAddress(sim.config, bob.publicKey), expiresAt: Date.now() + 30_000, condition }));
+  await sleepRounds(cluster, 2);
+  await submit(bob, H.fulfillInput(find(bOut, (m) => m.t === 'ilp' && m.id !== firstFwd).id, fulfillment));
+  await sleepRounds(cluster, 2);
+  await submit(bob, { t: 'withdraw' }); // 0.891 XAH: below the threshold, above the minimum
+  await waitFor(cluster, () => bOut.some((m) => m.t === 'payout' && m.status === 'failed' && m.reason === 'submission lost'), 40);
+  const lost = find(bOut, (m) => m.t === 'payout' && m.status === 'failed');
+  assert.equal(lost.retryAfterRounds, 0, 'nobody\'s fault: no backoff');
+  await waitFor(cluster, () => mock.balance('rBobPayoutAddress1111111111111111') === 1_980_000n + 891_000n, 20);
+  assert.equal(mock.log.filter((l) => l.type === 'Payment' && !l.lease).length, 2, 'the retry, once');
+  await cluster.stop();
+  assert.deepEqual(errors, [], 'no consensus forks');
+  assert.equal(cluster.forked, false);
+});

@@ -26,7 +26,7 @@ const keysFile = path.join(__dirname, `user.${NETWORK}.keys.json`);
 const stewardEnv = (process.env.EVERLINK_STEWARD || '').trim();
 if (stewardEnv.toLowerCase() === 'none') cfg.connector.stewardKey = null;
 else if (stewardEnv) cfg.connector.stewardKey = stewardEnv.toLowerCase();
-else if (fs.existsSync(keysFile)) cfg.connector.stewardKey = String(JSON.parse(fs.readFileSync(keysFile, 'utf8')).publicKey || '').toLowerCase() || null;
+else if (fs.existsSync(keysFile)) cfg.connector.stewardKey = String(require('./read-json')(keysFile).publicKey || '').toLowerCase() || null; // (PowerShell wrote it: UTF-16)
 if (cfg.connector.stewardKey && !/^ed[0-9a-f]{64}$/.test(cfg.connector.stewardKey)) throw new Error(`steward key is not a HotPocket public key: ${cfg.connector.stewardKey}`);
 const predecessor = (process.env.EVERLINK_PREDECESSOR || '').trim();
 cfg.connector.predecessorAddress = predecessor && /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(predecessor) ? predecessor : null;

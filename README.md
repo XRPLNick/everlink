@@ -30,12 +30,20 @@ do so ([hashes](docs/proof.md#day-three-the-cluster-renews-itself-with-nobody-wa
 
 *6 September.* And again, unattended ([hashes](docs/proof.md#day-four-and-again)): three
 renewal rounds in three days. Its master key stays in a person's hands for now; that is his
-decision, and nothing in the code depends on it.
+decision, and nothing in the code depends on it. That evening a fourth cluster went up with the
+code that has a steward and a pool, renewed its leases in its first minute, took a
+provider's 1 XAH into its pool and paid her out again at the pool's value — the pool's first
+round trip with real money — and carried a 1 XAH STREAM payment whose fee was the pool's first
+income ([hashes](docs/proof.md#day-four-evening-the-twelfth-cluster-and-the-pool-with-real-money)).
+That payment also caught a bug: the nodes were told a redemption had failed to submit, believed
+it, and planned it again while the ledger validated the first — so the code now votes the
+nodes' submission reports and believes none of them over the ledger
+([money.md](docs/money.md#paying-out)); the cluster running tonight predates the fix.
 
 Every mainnet transaction, with hashes and signers, is laid out for independent checking in
 [docs/proof.md](docs/proof.md), with a packet-level trace of a payment through the cluster
 ([docs/proof/stream-trace.txt](docs/proof/stream-trace.txt)); the deployment transcript is in
-[deploy/testnet/README.md](deploy/testnet/README.md). 42 tests (`npm test`) cover the core, the
+[deploy/testnet/README.md](deploy/testnet/README.md). 45 tests (`npm test`) cover the core, the
 simulator, the plugin with STREAM end-to-end and the production bridge; the local `hpdevkit`
 run is in `deploy/local/`.
 
@@ -101,8 +109,9 @@ plugin API, the money model, configuration, troubleshooting — is in [docs/](do
   hosting lowers it; the cluster holds shares for the float it began with, so nobody buys the
   deployer's money. A sale may only turn into balance what the connector could pay out at once
   without touching its operating reserve; in a wind-down or hand-over providers are settled
-  last, all at one price. No parameter, no vote, no voice in who inherits. Not exercised on
-  mainnet; proven in the simulator ([docs/money.md](docs/money.md#liquidity-providers-shares-of-the-pool)).
+  last, all at one price. No parameter, no vote, no voice in who inherits. One round trip on
+  mainnet (a 1 XAH deposit, sold back and paid out, 6 September); the rest proven in the
+  simulator ([docs/money.md](docs/money.md#liquidity-providers-shares-of-the-pool)).
 
 ## Layout
 
@@ -151,9 +160,10 @@ Outputs: `ilp`, `claim_ack`, `payout {submitted|validated|failed}`, `last_will`,
 
 ## Known gaps
 
-* Liquidity providers have run only in the simulator, and the pool is capped at 20 XAH on the
-  mainnet deployments: the bargain — fee income against a machine's costs and bugs — is
-  unaudited, and a share is worth exactly what the pool is, nothing guaranteed.
+* Liquidity providers have made one round trip on mainnet and the rest in the simulator, and
+  the pool is capped at 20 XAH on the mainnet deployments: the bargain — fee income against a
+  machine's costs and bugs — is unaudited, and a share is worth exactly what the pool is,
+  nothing guaranteed.
 * Single asset (XAH). Multi-asset routing needs per-asset ledgers and a rate source.
 * One channel per peer direction is assumed; channel key rotation is not handled.
 * everpocket's own bookkeeping (`transactions.json`) is written from unvoted ledger queries.

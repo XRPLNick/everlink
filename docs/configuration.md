@@ -54,7 +54,7 @@ Failed payouts back off: 20 rounds after the first failure, doubling per failure
 rounds; a `settle_to` with a different address or tag, or a successful payout, resets it. A
 failed lease renewal backs off per node: 20 rounds, doubling, at most 200. At most four
 transactions are submitted per round, lease renewals first, then closing channels. A
-transaction the cluster submitted but cannot find on the ledger is given up after 200 ledgers.
+transaction the cluster submitted but cannot find on the ledger is given up after 80 ledgers (about five minutes; nothing everpocket signs can land later than about 45 after its planning).
 A lease renewal that has not returned after 90 s counts as failed. In a hand-over, a payment
 the heir refuses backs off the same way (per peer, counted apart from the peer's own address's
 failures) and is tried at the peer's own address after three refusals; a homeless peer handed

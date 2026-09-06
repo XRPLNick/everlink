@@ -270,12 +270,62 @@ holds 9.990038 XAH after them. That makes three renewal rounds in three days, tw
 unattended — the condition set for retiring this account's master key. Whether to retire it
 is a decision for its owner, not the cluster; nothing in the code depends on it.
 
+## Day four, evening: the twelfth cluster, and the pool with real money
+
+The code with succession and the pool — the build whose SHA-256 the contract reports as
+`56c3332be8fef0116e20fac0230a7936783bd4f6df6cdd1996c06041a989d7fa` — went out on a fourth
+account, `rwGj7C3979JNbemvgbQCfVdBXWH6ngt8a8`, funded by hand with 10 XAH and 1 EVR; its
+master key is kept. `cluster-create` ran 20:49–20:52 UTC on `evernode.kimchigraphics.com`,
+`zeb-a-nodew-04.xahaud.xyz` and `xrp-arnie15.monster.xrp-arnie1.com` (signers
+`rLLn5VeniRafYGUg9kJRNwJREjsMGCWYPU`, `rBKkY3wWrFR2xeHjSFam6yWtdxVxJXJgtE`,
+`r32zdcPQ1uAWSAGAoskWp5TMMKvPL4Pjn5`; SignerListSet `45B6636D…`), with two-moment leases, and
+the contract renewed all three within a minute of its first lease fact:
+
+| UTC | Ledger | Hash | What it is |
+|---|---|---|---|
+| 20:53:02 | 25,616,935 | `4B17998E79CEB98D2ECC21745ACC0E59ECB348EBD1236F5152DB42812CD16377` | 0.000024 EVR to `rfW86DFVRKUCc53pKdWTyGFMTfeYNNERhs` (evernode.kimchigraphics.com), `evnExtendLease`, two signers (the third had not joined the mesh yet) — 24 moments for node 1 |
+| 20:53:22 | 25,616,940 | `1174C928EF416F2AFE795E9E068645218137FA1A23DB7EDE11F1BDBA7CC2DE54` | the same for node 2, `rLJU57DimMryraUobdL3iiAMhMmHHfCmnf` (zeb-a-nodew-04.xahaud.xyz), three signers |
+| 20:53:31 | 25,616,942 | `039E1CFAF0E4A38E9E39DB3A450075FD471F969DFC1186109D9C4B35C610C287` | the same for node 3, `rBZYysfou3T4cYDFpqdotHtFG8FDRVAi1B` (xrp-arnie15.monster.xrp-arnie1.com), three signers |
+
+Then the [pool](money.md#liquidity-providers-shares-of-the-pool) was used for the first time
+with real money, from Alice's account `rLwxGWqbvXKo8n8VfgqHDZ1ijKBNUn63rD`, in one hundred
+seconds (`deploy/testnet/pool.js`; `out/pool.json` keeps the figures):
+
+| UTC | Ledger | Hash | What it is |
+|---|---|---|---|
+| 20:57:43 | — | `D788B8496E59D5642E58ADB35CFF8363FD9C51C701DCA47D8B6E068379CC9B0F` | Alice's `PaymentChannelCreate`: a 2 XAH channel `F764B0A3…` to the cluster's account. Her claim for all 2 XAH was accepted by the contract at 20:57:56 |
+| 20:57:52 | 25,617,020 | `3D601BD43B592A6C0E1D44EA227316D3B8ED8017C1227E074D4CF0D4F6275771` | the cluster's multisigned `PaymentChannelClaim` redeeming her 2 XAH claim in the round that accepted it (memo `everlink/intent: r4`, three signers, fee 60 drops) |
+| 20:58:14 | (contract) | — | Alice's `lp` deposit of 1 XAH: the pool begins — 6,995,849 shares to the cluster for its float of 6.995849 XAH (the 12 XAH then on the ledger less the 2 XAH owed to her, the 3 XAH ledger floor and the redemption's fee), 1,000,000 to her, one drop each; pool worth 7.995849 XAH |
+| 20:58:32 | (contract) | — | Alice sells all 1,000,000 shares for 1,000,000 drops — the price unchanged, no fee having accrued in between; her balance 2 XAH, the pool 6.995849 XAH of the cluster's own shares |
+| 20:58:51 | 25,617,036 | `01865C00C6F5762E57624E41BDC7B13000EEFAF1EE22B1FA905F762AD08FED95` | the cluster's multisigned `Payment` of 2 XAH to Alice (`everlink/intent: p5`, three signers, 60 drops) |
+| 20:59:02 | 25,617,040 | `8814841D45A7CC26CC2F85A6A267CF769E52FF65BCBA3041DF6DCCB188184CF9` | Alice's own `PaymentChannelClaim` with `tfClose`: nothing was left in the channel, so the ledger closed it at once |
+
+Alice's account: 3.999952 XAH before, 3.999928 after (her two fees). The cluster's account:
+9.995909 before, 9.995789 after (its two fees). The pool afterwards: worth 6.995789 XAH, all of
+it the cluster's own 6,995,849 shares — a share is worth a hair less than a drop now, the two
+fees having been the cluster's costs, which is how it is meant to be.
+
+Then a 1 XAH STREAM payment through the same cluster, 21:13–21:17 UTC (the trace, as on day one):
+
+| UTC | Ledger | Hash | What it is |
+|---|---|---|---|
+| 21:13 | — | `B75CDA93434B813396700C363CB16D0A7BAEF357148D77E0B38A2B1A3EC6DDBC` | Alice's `PaymentChannelCreate`, a 2 XAH channel; her 1 XAH claim was accepted at 21:13:5x |
+| 21:14 | — | `2C5ECC7E0DFB9421C576B7DE98A3BC476404BB964B1848BFEB763118A7516D19` | the cluster's redemption of that claim (intent `r6`, 60 drops) — reported to every node as "not a valid submission", validated all the same |
+| 21:14 | — | `4F05F7D8FACAF3CC7B7207C039346D1D26F20E9EC6FE7D2AC17FC2F566E23898` | the redemption planned in its place (intent `r8`): `tecUNFUNDED_PAYMENT`, the claim already redeemed; 60 drops of fee for believing a report. See the [deploy README](../deploy/testnet/README.md#day-four-6-september-unattended-again-and-the-twelfth-deployment) for what changed because of it |
+| 21:15 | — | (STREAM) | 25 ILP packets between Alice, the cluster and Bob; 6 fulfilled, 1,000,000 drops sent, 997,500 delivered, 2,500 the pool's — `deploy/testnet/out/stream-trace.txt` |
+| 21:15 | — | `BC741398AB38DDD2DD4AB3C0EEDAE9C67E9E2728F053F1201C1BC7A4785A682B` | the cluster's `Payment` of 0.996499 XAH to Bob (`rpjRMytx1WoHraemK1zGXfxkokY1JaPcit`, intent `p15`, three signers): his balance at the moment his payout was planned, two probe packets of 1 and 1,000 drops still in flight |
+| 21:17 | — | `C7F622F703A9C147CF04B6CBED1534270B80BF3CAA4918555ADDC84D914F16B8` | the cluster's close of Alice's channel on her request (intent `c19`, `tfClose` as the destination), returning her unspent 1 XAH |
+
+The pool afterwards: worth 6.998049 XAH on the same 6,995,849 shares — its first income.
+
 ## What this does and does not prove
 
 It proves that a HotPocket contract running on three Evernode hosts observed the ledger,
 verified an off-ledger payment-channel claim, routed an ILP/STREAM payment, produced valid
 multisigned Xahau transactions under 2-of-3 consensus, paid for its own hosting from its own
-account — thirteen times across two clusters, seven of them with no one watching — and
+account — sixteen times across three clusters, seven of them with no one watching — took a
+provider's deposit into its pool and paid her out again at the pool's value, and carried a
+second STREAM payment on a fourth cluster — and
 that no person could sign for the first cluster's account after 20:43 UTC on 3 September: no
 operator process anywhere, no human signing anything after the cluster was created, and no
 key left that could. (The second cluster's account still has its master key, on purpose, until

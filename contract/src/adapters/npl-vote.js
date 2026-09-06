@@ -64,4 +64,17 @@ function majority(votes) {
   return ranked.length ? ranked[0][1].value : null;
 }
 
-module.exports = { busFor, majority, digest };
+// The value more than half of `expected` nodes voted for, or null: for results that every node
+// must apply identically, a plurality among a partial set of votes is not good enough.
+function strictMajority(votes, expected) {
+  const tally = new Map();
+  for (const v of votes) {
+    const d = digest(v.data);
+    const t = tally.get(d) || { count: 0, value: v.data };
+    t.count += 1; tally.set(d, t);
+  }
+  for (const t of tally.values()) if (t.count * 2 > expected) return t.value;
+  return null;
+}
+
+module.exports = { busFor, majority, strictMajority, digest };

@@ -43,7 +43,7 @@ function fakeClusterManager(stateDir) {
   };
 }
 
-function fakeEverpocket(mock, calls, forgotten = new Set()) {
+function fakeEverpocket(mock, calls, forgotten = new Set(), { diverge = null } = {}) {
   // Same shape as everpocket's VoteContext: the bridge registers ctx.unl.onMessage once and
   // feeds every NPL message here; vote() broadcasts and collects for one election.
   class VoteContext {
@@ -118,6 +118,13 @@ function fakeEverpocket(mock, calls, forgotten = new Set()) {
       if (tx.SigningPubKey !== '' || tx.NetworkID !== 21338) throw new Error('Xahau multisig envelope missing (SigningPubKey "", NetworkID)');
       const r = mock.submitMultisigned(tx, key);
       const votes = await this.voteContext.vote(`txSubmit${this.voteContext.getUniqueNumber()}`, [r], new AllVoteElector(this.hpContext.getContractUnl().length, 50));
+      // What everpocket did on mainnet on 6 September 2026: the transaction landed, one node was
+      // told tefPAST_SEQ and the others "terQUEUED" — a different answer on every node.
+      if (diverge && diverge.type === tx.TransactionType && !diverge.done.has(key)) {
+        diverge.done.add(key);
+        if (this.hpContext.ctx.sim.node === 0) return { ...votes[0].data, resultCode: 'tefPAST_SEQ' };
+        throw new Error('Transaction failed with error terQUEUED');
+      }
       return votes[0].data;
     }
   }
@@ -388,16 +395,59 @@ test('reconciliation ignores memos that are not live payouts (redemptions, close
   const mock = new MockXahau();
   const ME = 'rHeirAccount1111111111111111111111'; const PEER_ADDR = 'rPeerAddress111111111111111111111'; const STRANGER = 'rStranger1111111111111111111111111';
   mock.fund(ME, 100_000_000n); mock.fund(STRANGER, 10_000_000n);
-  const state = { payouts: { p9: { peer: 'edX', amount: '400000', destination: PEER_ADDR, tag: null, status: 'planned', txHash: null, lcl: 1, plannedLedger: 1 } } };
+  const CH = 'C'.repeat(64);
+  const state = { payouts: { p9: { peer: 'edX', amount: '400000', destination: PEER_ADDR, tag: null, status: 'planned', txHash: null, lcl: 1, plannedLedger: 1 } }, channels: { [CH]: { redeemPending: { intentId: 'r3', hash: null, lcl: 1, ledger: 1 } } } };
   mock.submitMultisigned({ TransactionType: 'Payment', Account: ME, Destination: PEER_ADDR, Amount: '1', Fee: '12', Memos: intentMemo('p1') }, 'k1'); // a payout long settled and gone from state
   mock.submitMultisigned({ TransactionType: 'Payment', Account: STRANGER, Destination: ME, Amount: '1', Fee: '12', Memos: intentMemo('p9') }, 'k2'); // a stranger writing our memo
-  mock.submitMultisigned({ TransactionType: 'Payment', Account: ME, Destination: PEER_ADDR, Amount: '400000', Fee: '12', Memos: intentMemo('r3') }, 'k3'); // a memo of another kind
+  mock.submitMultisigned({ TransactionType: 'Payment', Account: ME, Destination: PEER_ADDR, Amount: '400000', Fee: '12', Memos: intentMemo('r3') }, 'k3'); // a Payment wearing a redemption's memo
   const real = mock.submitMultisigned({ TransactionType: 'Payment', Account: ME, Destination: PEER_ADDR, Amount: '400000', Fee: '12', Memos: intentMemo('p9') }, 'k4');
+  const redeem = mock.submitMultisigned({ TransactionType: 'PaymentChannelClaim', Account: ME, Channel: CH, Balance: '1', Amount: '1', Fee: '12', Memos: intentMemo('r3') }, 'k5'); // the redemption itself (the mock rejects it: no such channel — a failure is still an answer)
   mock.close();
   const xrpl = { xrplApi: { ledgerIndex: mock.ledgerIndex }, xrplAcc: { getAccountTrx: async (minLedger) => mock.accountTx(ME, minLedger === -1 ? 0 : minLedger) } };
   const bridge = new XahauBridge({ masterAddress: ME, evrIssuer: mock.evrIssuer, evp: {} });
   const out = await bridge._reconcile({ lclSeqNo: 5 }, xrpl, state);
-  assert.deepEqual(out, [{ id: 'p9', hash: real.hash, resultCode: 'tesSUCCESS' }]);
+  assert.deepEqual(out, [{ id: 'p9', hash: real.hash, resultCode: 'tesSUCCESS' }, { id: 'r3', hash: redeem.hash, resultCode: redeem.resultCode }]);
+  assert.notEqual(redeem.resultCode, 'tesSUCCESS');
+});
+
+test('XahauBridge: a submission result that differs from node to node is voted, and a redemption reported failed but landed is not made twice', async (t) => {
+  const mock = new MockXahau();
+  mock.fund(MASTER, 60_000_000n); mock.fundEvr(MASTER, 25);
+  const calls = [];
+  const config = makeConfig({ masterAddress: MASTER, feeBps: 100, minExpiryWindowMs: 300, redeemThresholdDrops: '1000000', payoutThresholdDrops: '1000000', lastWillGraceRounds: 3 });
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'everlink-bridge-'));
+  const diverge = { type: 'PaymentChannelClaim', done: new Set() };
+  const bridge = new XahauBridge({
+    masterAddress: MASTER, network: 'testnet', evrIssuer: config.evrIssuer, factsEvery: 1, nomadEvery: 1,
+    nomad: { targetNodeCount: 3, lifeIncrMomentMinLimit: 2 }, evp: fakeEverpocket(mock, calls, new Set(), { diverge }), cacheDir,
+  });
+  const logs = [];
+  bridge.log = (...a) => logs.push(a.join(' '));
+  const cluster = new SimCluster({ nodeCount: 3, roundTimeMs: 25, handler: (ctx) => runRound(ctx, { stateDir: ctx.sim.stateDir, config, bridge }) });
+  t.after(() => cluster.stop());
+  cluster.on('error', (e) => { throw e; });
+  writeClusterJson(cluster, 5);
+  for (const [i, n] of cluster.nodes.entries()) mock.addLease(n.publicKey, { host: `rHost${i}`, expiresAt: Date.now() + 5 * MOMENT * 1000, evrPerMoment: 0.000001 });
+  const alice = new SimClient(cluster, edKeys());
+  await alice.connect();
+  const aOut = [];
+  alice.on('contract_output', ({ outputs }) => outputs.forEach((o) => aOut.push(JSON.parse(o))));
+  const aliceX = H.channelKeys();
+  mock.fund(aliceX.address, 20_000_000n);
+  const channel = mock.createChannel({ account: aliceX.address, destination: MASTER, amount: 5_000_000n, publicKey: aliceX.publicKey });
+  await cluster.runRound();
+  await alice.submitContractInput(H.claimInput(channel, 2_500_000, aliceX.privateKey));
+  await cluster.runRound(); // the claim; the redemption is planned and submitted: node 0 hears tefPAST_SEQ, the others terQUEUED
+  assert.ok(logs.some((l) => /outvoted/.test(l)), `node 0 was outvoted: ${logs.filter((l) => /results/.test(l)).join(' | ')}`);
+  assert.equal(cluster.forked, false, 'every node applied the same result');
+  mock.close();
+  await cluster.runRound(); // the ledger: the redemption is there, found by its memo
+  await cluster.runRound();
+  await cluster.runRound();
+  assert.equal(mock.channels.get(channel).balance, 2_500_000n, 'redeemed');
+  assert.equal(mock.log.filter((l) => l.type === 'PaymentChannelClaim').length, 1, 'once: the failure report was not believed');
+  assert.equal(cluster.forked, false);
+  await cluster.stop();
 });
 
 test('inheritance scan under a dust flood: a page-filling ledger is read whole and the scan moves on, so a later hand-over payment is still found', async () => {

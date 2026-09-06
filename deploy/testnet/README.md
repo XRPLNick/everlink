@@ -21,7 +21,7 @@ scripts only ever spend from the tenant account when *you* launch the deploy or 
 | `run-mainnet-demo.cmd` | Alice opens a 5 XAH channel to the cluster account, claims 3 XAH, pays Bob 1 XAH over STREAM; the cluster redeems the claim and pays Bob out with multisigned transactions; Alice then asks to close and the cluster closes the channel, returning her unspent 2 XAH | 1 XAH goes Alice -> Bob (fee 0.0025 XAH stays in the cluster account) |
 | `run-mainnet-trace.cmd` | the same payment again (2 XAH channel, 1 XAH claim, 1 XAH over STREAM) with every ILP packet recorded and decoded into `out/stream-trace.txt` / `.json`; Bob is paid out and Alice's channel closed as in the demo | 1 XAH Alice -> Bob (fee 0.0025 XAH) |
 | `run-mainnet-2h.cmd` | `run-mainnet.cmd` with `EVERLINK_MOMENTS=2`: two-moment leases, so the contract's own renewals (`leaseExtendAheadMoments` 2) fall due the moment it starts — the self-funding test | lease EVR + what the cluster then spends on renewals (0.000024 EVR per host: 24 moments) |
-| `run-mainnet-2h-known-hosts.cmd` | the same, with `EVERLINK_PREFER_HOSTS` set to the three hosts of the 3 September cluster, which are put first in `hosts.mainnet.txt` if they are active with a free slot (the ranked list follows) — used after the tenth deployment's hosts never formed a mesh | as above |
+| `run-mainnet-2h-known-hosts.cmd` | the same, with `EVERLINK_PREFER_HOSTS` set to hosts known to form a mesh (the three of the 3 September cluster, plus a second host of one of those operators for when one is full), which are put first in `hosts.mainnet.txt` if they are active with a free slot (the ranked list follows) — used after the tenth deployment's hosts never formed a mesh | as above |
 | `run-mainnet-probe.cmd` | from this machine: TCP and WebSocket probes of every node's peer port and user port (`out/probe-peers.log`) — the first thing to run when the nodes report no peers | nothing (read-only) |
 | `run-mainnet-heir-prepare.cmd` | [succession](../../docs/money.md#succession-the-heir), step one: sets the running cluster aside as the predecessor (`cluster.json` → `predecessor.cluster.json`, `tenant.mainnet.json` → `tenant.predecessor.json`, the old address → `predecessor.address.txt`; moved, never deleted) and generates the heir's tenant key pair, printing the address to fund | nothing |
 | *you* | send **10 XAH**, then (after the trust line) **1 EVR** to the heir's tenant | as for any cluster |
@@ -29,6 +29,10 @@ scripts only ever spend from the tenant account when *you* launch the deploy or 
 | `run-mainnet-succeed.cmd` | step three, once the heir has lived on its own: connects to the predecessor as its steward, checks the heir is alive, runs code with a build hash and expects this very predecessor, and names it — the notice (7 days, or `EVERLINK_NOTICE_SEC` if longer) starts; `EVERLINK_CANCEL=1` takes the name back | one round of the predecessor's time; the hand-over itself later costs a fee per peer and three for the treasury |
 | `run-mainnet-retire.cmd` | **irreversible**: disables the tenant's master key (`AccountSet asfDisableMaster`) so the cluster's signer list is the only control of the account; refuses unless the ledger's signer list is the running cluster's and a quorum of nodes answers | one fee; the account's balance is the connector's from then on |
 | `run-mainnet-status.cmd` | asks every node for its ledger height, UNL, contract counters and diagnostics (`out/status.log`) | nothing (read-only) |
+| `run-mainnet-status-11.cmd` | the same for the eleventh cluster, whose files were set aside in `clusters/` when the twelfth was deployed (it lives on, and is still checked) | nothing (read-only) |
+| `run-mainnet-pool.cmd` | the [pool](../../docs/money.md#liquidity-providers-shares-of-the-pool), with real money: Alice opens a 2 XAH channel to the cluster's account and claims it, buys into the pool with 1 XAH (the cluster's own float becomes its own shares the first time), reads what her shares are worth, sells them back, is paid out and closes the channel; every hash into `out/pool.json` | Alice's 2 XAH make the round trip (her two fees); the cluster pays the fees of its redemption and her payout |
+| `run-mainnet-pool-read.cmd` | the pool's value, liquidity and shares, and Alice's holding (`out/pool-read.log`) | nothing (read-only) |
+| `run-mainnet-events.cmd` | every node's own diagnostic events, filtered — by default every submission and its result as that node heard it (`out/events.log`; `EVERLINK_FILTER=word^|word`, `EVERLINK_COUNT=n` for something else) | nothing (read-only) |
 | `run-mainnet-withdraw.cmd` | a saved demo peer names its payout address and asks for its unspent connector credit back (`EVERLINK_PEER`, default alice) | nothing beyond the cluster's own fee |
 
 After the demo the tenant account holds its 10 XAH plus the 3 XAH redeemed minus the ~1 XAH
@@ -213,13 +217,76 @@ on the first day with money: that the first redemption and payout — every one 
 contract's own transactions carries an `everlink/intent` memo — are accepted at the usual
 multisig fee (a `telINSUF_FEE_P` in the diagnostics would mean `baseFeeDrops` needs raising).
 
+### Day four (6 September): unattended again, and the twelfth deployment
+
+The eleventh cluster renewed all three leases again at 17:31:12 / 17:31:20 / 17:31:22 UTC
+(ledgers 25,613,535 / 537 / 539; `E7824BBA…`, `12D0B98B…`, `93D026AE…`; same order, three
+signers), the second unattended day — the condition set for retiring its master key, which
+stays a person's decision. Its files were then set aside in `deploy/testnet/clusters/` (with
+`run-mainnet-status-11.cmd` to keep checking it) and the code with succession and the pool
+went out as the **twelfth cluster** on a fresh tenant, `rwGj7C3979JNbemvgbQCfVdBXWH6ngt8a8`
+(10 XAH, then 1 EVR once the trust line was set), with `run-mainnet-2h-known-hosts.cmd`:
+
+- The read-only host check first: xrp-arnie13 had no free slot (the eleventh cluster holds
+  one of its three), so a second host of that operator, `xrp-arnie15.monster.xrp-arnie1.com`,
+  was added fourth to `EVERLINK_PREFER_HOSTS`; the deploy took kimchigraphics, zeb-a-nodew-04
+  and arnie15 — the same three operators as before.
+- The first deploy pass failed at step 4: `patch-config.js` read `user.mainnet.keys.json` as
+  UTF-8 to fill in the steward key, and Windows PowerShell had written that file as UTF-16
+  with a byte-order mark (the steward code had never run on this machine). `read-json.js`
+  now reads either; `succeed.js` had the same read and the same fix.
+- `cluster-create` 20:49–20:52 UTC (contract id `321faffa-6d00-4ecb-8aa4-3701cfdfc624`;
+  nodes `ed6f9df4…` kimchigraphics:26201, `ed57d487…` zeb-a-nodew-04:26212, `eda20d10…`
+  arnie15:26201; signers `rLLn5VeniRafYGUg9kJRNwJREjsMGCWYPU`,
+  `rBKkY3wWrFR2xeHjSFam6yWtdxVxJXJgtE`, `r32zdcPQ1uAWSAGAoskWp5TMMKvPL4Pjn5`). The first lease
+  fact came at 20:52:31 and the three renewals followed inside a minute: `4B17998E…`
+  (20:53:02, ledger 25,616,935, kimchigraphics, two signers — the submission took 40 s while
+  the mesh was still forming), `1174C928…` (20:53:22, 25,616,940, zeb), `039E1CFA…` (20:53:31,
+  25,616,942, arnie15), 24 moments each, paid until 22:31 UTC on 7 September.
+- `run-mainnet-status.cmd` at 20:55: 3/3 reachable and advancing, votes 3/3, `info` reporting
+  build `56c3332be8fef0116e20fac0230a7936783bd4f6df6cdd1996c06041a989d7fa` (the SHA-256 of
+  `contract/dist/index.js` as built here), steward `ed09235e…` (this machine's user key), no
+  heir, no predecessor; pool worth 6.995909 XAH, 4.995909 liquid, no shares.
+
+Then `run-mainnet-pool.cmd`, the pool with real money, 20:57–20:59 UTC, one hundred seconds
+end to end ([proof.md](../../docs/proof.md#day-four-evening-the-twelfth-cluster-and-the-pool-with-real-money)
+has the table): Alice's 2 XAH channel (`D788B849…`), her claim credited in thirteen seconds,
+her deposit of 1 XAH beginning the pool — 6,995,849 shares to the cluster for its float,
+1,000,000 to her, one drop each — the cluster's redemption of her claim (`3D601BD4…`, intent
+`r4`), her sale of all 1,000,000 shares for 1,000,000 drops, her payout of 2 XAH (`01865C00…`,
+intent `p5`), and the close of her channel on her own request (nothing was left in it, so the
+ledger closed it at once). Alice ended with her 4 XAH less her own two fees; the cluster
+account paid two fees of 60 drops. `run-mainnet-pool-read.cmd` reads the pool any time.
+
+Then `run-mainnet-trace.cmd`, 21:13–21:17 UTC: the 1 XAH STREAM payment from Alice to Bob
+through the twelfth cluster — 25 packets, 6 fulfilled, 997,500 drops delivered, the 2,500-drop
+fee the pool's first income (worth 6.998049 XAH afterwards: a share a third of a thousandth
+more than a drop). Bob paid out (`BC741398…`, intent `p15`, 0.996499 XAH: the two probe packets
+his STREAM server had in flight, 1 and 1,000 drops, were held when the payout was planned and
+stay his balance), Alice's channel closed by the cluster (`C7F622F7…`, intent `c19`). And a
+lesson in the middle. The round that accepted Alice's claim planned two transactions, the
+redemption `r6` and — her balance being over the payout threshold and her `settle_to` still set
+from the pool run — an automatic payout `p7` of the same 1 XAH; everpocket reported both as
+"Could not consider as a valid submission", the core took it at its word (refunded `p7`,
+re-planned the redemption as `r8`), and the ledger then showed `r6` validated all the same
+(`2C5ECC7E…`) and `r8` failing with `tecUNFUNDED_PAYMENT` for a 60-drop fee (`4F05F7D8…`) —
+with the nodes disagreeing about `r8` itself: `tefPAST_SEQ` on one (a success, to everpocket),
+`terQUEUED` on the other two. Had `p7` landed the way `r6` did, Alice would have been paid 1 XAH
+and refunded 1 XAH. `run-mainnet-events.cmd` was written to see this, and the code changed the
+same night ([money.md](../../docs/money.md#paying-out)): the bridge votes the nodes' submission
+results and hands the core the majority's, and the core treats a failure report as nothing —
+a payout, redemption or close reported failed stays planned until the ledger, asked by memo,
+says it landed, failed, or never was. The twelfth cluster runs the older code; the fix goes out
+with the thirteenth.
+
 ### Succession: replacing a running cluster without a key to it
 
 Clusters from the twelfth on carry a [steward](../../docs/money.md#succession-the-heir): the
 HotPocket user key this machine deploys with (`user.mainnet.keys.json`, patched in by
 `patch-config.js` as `stewardKey`; `EVERLINK_STEWARD=none` leaves it out). The eleventh cluster
 runs code from before it existed and has no steward, so it cannot be succeeded — its end is its
-last will, or the retired-key question above; it still serves as the test of staying alive.
+last will, or the retired-key question above; it still serves as the test of staying alive. The
+twelfth has one.
 
 To replace a cluster that has a steward: `run-mainnet-heir-prepare.cmd` (the old cluster's files
 move aside, the heir's tenant is generated), fund the new tenant, `run-mainnet-heir.cmd` (the

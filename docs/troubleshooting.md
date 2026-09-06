@@ -111,8 +111,15 @@ example an unfunded destination below reserve, `tecNO_DST_INSUF_XRP`); the amoun
 your balance. The connector waits before trying again (`retryAfterRounds`: 20 rounds, doubling
 per failure); `setPayoutAddress` with a different address clears the wait. Fix the destination and
 `withdraw()` again. `reason: submission lost` means the round that planned it died before the
-transaction went out; nothing was sent, the balance is back, and it is planned again at once (no
-backoff).
+transaction went out — or its submission was reported failed and the ledger never showed it
+within its window (80 ledgers, about five minutes); nothing was sent, the balance is back, and it is planned
+again at once (no backoff). A payout can therefore sit `planned` for some minutes with neither
+`submitted` nor `failed`: the cluster is asking the ledger before it believes a failure report.
+
+**`withdraw()` acknowledged, then nothing for a few minutes** — see the previous entry: a
+submission the nodes reported as failed is checked against the ledger before anything is
+refunded or retried. `getBalance().pendingPayout` shows the payout still planned; the node's
+events (`run-mainnet-events.cmd`) show the report and, later, what the ledger said.
 
 **`F02 connector is winding down` / `claim_ack … connector is winding down` / a `last_will`
 event** — the cluster's hosting is about to lapse and it could not extend it, so it is executing

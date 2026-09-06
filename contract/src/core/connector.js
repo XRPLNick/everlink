@@ -264,11 +264,25 @@ class RoundContext {
     if (facts.clock && facts.clock.momentSec > 0 && Number.isFinite(facts.clock.baseIdx)) t.clock = { momentSec: facts.clock.momentSec, baseIdx: facts.clock.baseIdx };
     if (facts.accountReserve !== undefined && facts.accountReserve !== null) { try { t.accountReserve = str(facts.accountReserve); } catch (e) { /* not a number: ignored */ } }
 
-    // Payouts planned in a round that never got to record its submissions (the process died
-    // between submitting and saving): the bridge looked for them on the ledger by their memo.
+    // Payouts (and redemptions, closes) whose submission was never recorded — the process died
+    // between submitting and saving, or the submission was reported failed: the bridge looked
+    // for them on the ledger by their memo.
     for (const r of facts.reconciled || []) {
       const po = state.payouts[r.id];
-      if (!po || po.status !== 'planned') continue;
+      if (!po) {
+        for (const [id, ch] of Object.entries(state.channels)) {
+          for (const key of ['redeemPending', 'closePending']) {
+            const pend = ch[key];
+            if (!pend || pend.intentId !== r.id || pend.hash) continue;
+            const what = key === 'redeemPending' ? 'redemption' : 'close';
+            if (r.hash && r.resultCode === 'tesSUCCESS') { pend.hash = r.hash; this.note(`channel ${id}: ${what} ${r.id} found on the ledger as ${r.hash}`); }
+            else if (r.hash) { ch[key] = null; this.note(`channel ${id}: ${what} ${r.id} failed on the ledger (${r.resultCode}); retrying`); }
+            else if (r.lost) { ch[key] = null; this.note(`channel ${id}: ${what} ${r.id} was never submitted; retrying`); }
+          }
+        }
+        continue;
+      }
+      if (po.status !== 'planned') continue;
       if (r.hash) {
         po.status = 'submitted'; po.txHash = r.hash;
         if (po.bequest) { const b = state.succession && state.succession.bequest && state.succession.bequest[po.bequest]; if (b) { b.status = 'submitted'; b.hash = r.hash; } }
@@ -1250,32 +1264,39 @@ class RoundContext {
         }
         continue;
       }
+      // A submission's result is advisory. A success names the hash the ledger is then watched
+      // for; a failure proves nothing — the transaction may be queued, or landed through another
+      // node while this one heard "failed" (it happened on mainnet: a redemption reported as
+      // "not a valid submission" was validated seconds later, and the copy planned in its place
+      // failed for a fee). So a payout reported failed stays planned, with no refund, until the
+      // ledger has been asked: found by its memo, it is settled by its result; absent after its
+      // window, it was never submitted and is refunded then. Redemptions and closes likewise
+      // stay pending until the channel fact or the ledger says otherwise.
       const po = state.payouts[r.id];
       if (po) {
-        if (r.ok) {
+        if (r.ok && r.hash) {
           po.status = 'submitted'; po.txHash = r.hash;
           if (po.bequest) { const b = state.succession && state.succession.bequest && state.succession.bequest[po.bequest]; if (b) { b.status = 'submitted'; b.hash = r.hash; } }
           else this.out(po.peer, this.payoutMsg(po, { status: 'submitted', tx: r.hash }));
         } else {
-          this.payoutFailed(r.id, po, r.error || r.resultCode, null);
+          po.reported = String(r.error || r.resultCode || 'unknown').slice(0, 120);
+          this.note(`payout ${r.id}: submission reported failed (${po.reported}); the ledger decides`);
         }
         continue;
       }
       for (const ch of Object.values(state.channels)) {
         if (ch.redeemPending && ch.redeemPending.intentId === r.id) {
-          if (r.ok) ch.redeemPending.hash = r.hash; else ch.redeemPending = null;
+          if (r.ok && r.hash) ch.redeemPending.hash = r.hash; else { ch.redeemPending.reported = String(r.error || r.resultCode || 'unknown').slice(0, 120); this.note(`redemption ${r.id}: submission reported failed (${ch.redeemPending.reported}); the ledger decides`); }
         }
         if (ch.closePending && ch.closePending.intentId === r.id) {
-          if (r.ok) ch.closePending.hash = r.hash; else ch.closePending = null;
+          if (r.ok && r.hash) ch.closePending.hash = r.hash; else { ch.closePending.reported = String(r.error || r.resultCode || 'unknown').slice(0, 120); this.note(`close ${r.id}: submission reported failed (${ch.closePending.reported}); the ledger decides`); }
         }
       }
       const t = state.treasury;
       if (t.offerPending && t.offerPending.intentId === r.id) {
-        if (r.ok) { t.offerPending.hash = r.hash; } else {
-          // The book did not have EVR at our limit price; try again later, not every round.
-          t.offerPending = null;
-          t.offerBackoffUntilLcl = this.lcl + OFFER_BACKOFF_ROUNDS;
-        }
+        // An offer reported failed keeps its record: it ages out after OFFER_BACKOFF_ROUNDS —
+        // the same wait a failure earns — so the report changes nothing on any node.
+        if (r.ok && r.hash) t.offerPending.hash = r.hash;
       }
     }
   }

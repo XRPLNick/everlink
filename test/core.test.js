@@ -198,19 +198,38 @@ test('payouts: threshold or withdraw, only from on-ledger funds, refund on failu
   assert.equal(tx.Amount, '6000000');
   assert.equal(tx.DestinationTag, 7);
   assert.equal(s.peers[H.PEER_B].balance, '0');
-  rc.applyIntentResults([{ id: rc.intents[0].id, ok: false, error: 'tecUNFUNDED' }]);
+  // The submission is reported failed. That proves nothing (the transaction may be queued, or
+  // have landed through another node): the payout stays planned and the ledger is asked.
+  const p1 = rc.intents[0].id;
+  rc.applyIntentResults([{ id: p1, ok: false, error: 'Payment | Could not consider as a valid submission.' }]);
+  assert.equal(s.peers[H.PEER_B].balance, '0', 'not refunded on a report alone');
+  assert.equal(s.payouts[p1].status, 'planned');
+  assert.equal(s.payouts[p1].reported, 'Payment | Could not consider as a valid submission.');
+  assert.ok(!H.outputsTo(rc, H.PEER_B).some((m) => m.t === 'payout' && m.status === 'failed'));
+  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 4, connected: new Set([H.PEER_B]), inputs: [], facts: null });
+  assert.equal(rc.intents.length, 0, 'nothing new while the ledger has not answered');
+  // The ledger has it, failed: refunded now, with the backoff a rejected Payment earns.
+  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 5, connected: new Set([H.PEER_B]), inputs: [], facts: { ...facts('40000000'), reconciled: [{ id: p1, hash: 'HF1', resultCode: 'tecUNFUNDED' }] } });
   assert.equal(s.peers[H.PEER_B].balance, '6000000', 'refunded');
   assert.deepEqual(s.payouts, {});
-  const failed = H.outputsTo(rc, H.PEER_B).at(-1);
-  assert.equal(failed.status, 'failed');
+  const failed = H.outputsTo(rc, H.PEER_B).find((m) => m.t === 'payout' && m.status === 'failed');
+  assert.equal(failed.tx, 'HF1');
   assert.equal(failed.retryAfterRounds, 20, 'a failed payout is not retried every round (fees are charged for rejected Payments)');
   // Still owed 6 XAH, still above the threshold: no new attempt until the backoff has passed.
-  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 4, connected: new Set([H.PEER_B]), inputs: [], facts: null });
+  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 6, connected: new Set([H.PEER_B]), inputs: [], facts: null });
   assert.equal(rc.intents.length, 0, 'backing off');
-  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 23, connected: new Set([H.PEER_B]), inputs: [], facts: null });
+  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 25, connected: new Set([H.PEER_B]), inputs: [], facts: null });
   assert.equal(rc.intents.length, 1, 'retried after the backoff');
-  rc.applyIntentResults([{ id: rc.intents[0].id, ok: false, error: 'tecUNFUNDED' }]);
-  assert.equal(H.outputsTo(rc, H.PEER_B).at(-1).retryAfterRounds, 40, 'backoff doubles');
+  const p2 = rc.intents[0].id;
+  rc.applyIntentResults([{ id: p2, ok: false, error: 'tecUNFUNDED' }]);
+  // This time the ledger never sees it: it was never submitted, so it is refunded without blame.
+  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 26, connected: new Set([H.PEER_B]), inputs: [], facts: { ...facts('40000000'), reconciled: [{ id: p2, lost: true }] } });
+  assert.equal(H.outputsTo(rc, H.PEER_B).find((m) => m.t === 'payout' && m.status === 'failed').retryAfterRounds, 0, 'a submission that never happened is nobody\'s fault');
+  assert.equal(rc.intents.length, 1, 'refunded and tried again in the same round');
+  assert.equal(s.peers[H.PEER_B].balance, '0');
+  rc.applyIntentResults([{ id: rc.intents[0].id, ok: true, hash: 'HF2', resultCode: 'tesSUCCESS' }]);
+  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 28, connected: new Set([H.PEER_B]), inputs: [], facts: { ...facts('40000000'), failedTxs: [{ hash: 'HF2', resultCode: 'tecUNFUNDED' }] } });
+  assert.equal(H.outputsTo(rc, H.PEER_B).find((m) => m.t === 'payout' && m.status === 'failed').retryAfterRounds, 40, 'backoff doubles');
   // Re-sending the same address changes nothing; a new one (here a new tag) resets the backoff.
   // Withdraw below threshold but above minimum.
   s.peers[H.PEER_B].balance = '1500000';
@@ -644,11 +663,13 @@ test('succession: only the steward names an heir; notice, then every balance han
   assert.equal(xahBequest.tx.Amount, String(31_000_000 - 3_000_000 - 600 * 5), 'down to the ledger reserve less the real fee: base x (3 signers + 2)');
   assert.equal(Buffer.from(xahBequest.tx.Memos[1].Memo.MemoType, 'hex').toString(), 'everlink/bequest');
   assert.equal(s.succession.phase, 'handing-over', 'not done while the XAH is on its way');
-  // The ledger rejects it once: backoff, then again.
-  rc.applyIntentResults([{ id: xahBequest.id, ok: false, resultCode: 'tecUNFUNDED_PAYMENT' }]);
+  // The ledger rejects it once: backoff, then again. (A rejection is the ledger's word, carried
+  // by the facts; the submission itself only names the hash.)
+  rc.applyIntentResults([{ id: xahBequest.id, ok: true, hash: 'HXAH0', resultCode: 'tesSUCCESS' }]);
+  assert.equal(s.succession.bequest.xah.status, 'submitted');
+  rc = run(13, tDue + 9000, [], facts({ masterBalance: '31000000', evrBalance: '0', failedTxs: [{ hash: 'HXAH0', resultCode: 'tecUNFUNDED_PAYMENT' }], channels: [H.channelFact(ch, { account: keys.address, publicKey: keys.publicKey, amount: 5_000_000, balance: 1_000_000 })] }));
   assert.equal(s.succession.bequest.xah.status, 'failed');
   assert.equal(s.succession.bequest.xah.attempts, 1);
-  rc = run(13, tDue + 9000, [], null);
   assert.equal(rc.intents.length, 0, 'waiting out the backoff');
   rc = run(13 + 20, tDue + 12000, [], facts({ masterBalance: '31000000', evrBalance: '0', channels: [H.channelFact(ch, { account: keys.address, publicKey: keys.publicKey, amount: 5_000_000, balance: 1_000_000 })] }));
   const again = rc.intents.find((i) => i.kind === 'bequest');
@@ -730,7 +751,9 @@ test('succession: the last will keeps its promise to peers with a home; a refusi
     rc = go(s, lcl, ts, [], null);
     const a = rc.intents.find((i) => i.peer === H.PEER_A);
     assert.equal(a.tx.Destination, HEIR, `attempt ${attempt} goes to the heir`);
-    rc.applyIntentResults(rc.intents.map((i) => ({ id: i.id, ok: false, resultCode: 'tecDST_TAG_NEEDED' })));
+    rc.applyIntentResults(rc.intents.map((i) => ({ id: i.id, ok: true, hash: `HR${attempt}${i.id}`, resultCode: 'tesSUCCESS' })));
+    // The ledger rejects them: refunded then, not on the submission's say-so.
+    rc = go(s, lcl + 1, ts + 500, [], facts(T0 + 30 * M, { failedTxs: rc.intents.map((i) => ({ hash: `HR${attempt}${i.id}`, resultCode: 'tecDST_TAG_NEEDED' })) }));
     assert.equal(s.peers[H.PEER_A].balance, '400000', 'refunded');
     lcl += s.peers[H.PEER_A].payoutBackoffUntilLcl - lcl + 1; ts += 1000;
   }
@@ -745,9 +768,10 @@ test('succession: the last will keeps its promise to peers with a home; a refusi
   //    to normal: balances refunded, backoffs forgotten, packets accepted again.
   rc = go(s, lcl + 1, ts + 1000, [{ peer: STEWARD, raw: JSON.stringify({ t: 'succeed', cancel: true }) }], null);
   assert.match(H.outputsTo(rc, STEWARD)[0].reason, /in flight/);
-  // Alice's payment home goes through; the heir refuses Bob's once more.
-  rc.applyIntentResults(planned.map((i) => ({ id: i.id, ok: !s.payouts[i.id].inherit, hash: `H${i.id}`, resultCode: s.payouts[i.id].inherit ? 'tecDST_TAG_NEEDED' : 'tesSUCCESS' })));
-  rc = go(s, lcl + 2, ts + 2000, [{ peer: STEWARD, raw: JSON.stringify({ t: 'succeed', cancel: true }) }], { ledgerIndex: 6, masterBalance: '50000000', evrBalance: '1', channels: [], channelsComplete: true, validatedTxs: planned.filter((i) => s.payouts[i.id]).map((i) => ({ hash: `H${i.id}`, resultCode: 'tesSUCCESS' })) });
+  // Alice's payment home goes through; the heir refuses Bob's once more (the ledger says so).
+  const inherits = planned.filter((i) => s.payouts[i.id].inherit).map((i) => i.id);
+  rc.applyIntentResults(planned.map((i) => ({ id: i.id, ok: true, hash: `H${i.id}`, resultCode: 'tesSUCCESS' })));
+  rc = go(s, lcl + 2, ts + 2000, [{ peer: STEWARD, raw: JSON.stringify({ t: 'succeed', cancel: true }) }], { ledgerIndex: 6, masterBalance: '50000000', evrBalance: '1', channels: [], channelsComplete: true, validatedTxs: planned.filter((i) => !inherits.includes(i.id)).map((i) => ({ hash: `H${i.id}`, resultCode: 'tesSUCCESS' })), failedTxs: inherits.map((id) => ({ hash: `H${id}`, resultCode: 'tecDST_TAG_NEEDED' })) });
   assert.equal(s.succession, null);
   assert.equal(s.peers[H.PEER_B].balance, '300000', 'refunded');
   assert.equal(s.peers[H.PEER_B].inheritFailures, 0);
@@ -762,9 +786,11 @@ test('succession: the last will keeps its promise to peers with a home; a refusi
   const w = rc.intents.find((i) => i.peer === H.PEER_A);
   assert.equal(w.tx.Destination, s.peers[H.PEER_A].payoutAddress);
   rc.applyIntentResults([{ id: w.id, ok: false, error: 'Could not consider as a valid submission' }]);
-  assert.equal(s.peers[H.PEER_A].withdrawRequested, true, 'the request survives the failure');
-  rc = go(s, 2 + s.peers[H.PEER_A].payoutBackoffUntilLcl, T0 + 62_000, [], null);
-  assert.equal(rc.intents.find((i) => i.peer === H.PEER_A).tx.Destination, s.peers[H.PEER_A].payoutAddress, 'retried to her address, not the heir');
+  assert.equal(s.payouts[w.id].status, 'planned', 'a failure report alone changes nothing');
+  rc = go(s, 3, T0 + 62_000, [], facts(T0 + 30 * M, { reconciled: [{ id: w.id, lost: true }] }));
+  const w2 = rc.intents.find((i) => i.peer === H.PEER_A);
+  assert.equal(w2.tx.Destination, s.peers[H.PEER_A].payoutAddress, 'refunded and retried in the same round, to her address, not the heir');
+  assert.equal(s.payouts[w2.id].withdraw, true, 'the request survived the failure');
 });
 
 test('succession: an heir named while the hosting lapses is handed everything at once; the heir credits inherited balances once', () => {
@@ -1070,9 +1096,9 @@ test('liquidity: a peer whose payout keeps failing does not hold the providers u
   let rc = go(1, facts());
   assert.ok(s.lastWill);
   assert.deepEqual(rc.intents.map((i) => i.peer), [H.PEER_B], 'Bob first');
-  // Bob's address will not take the payment: refunded, backoff of 20 rounds.
-  rc.applyIntentResults([{ id: rc.intents[0].id, ok: false, resultCode: 'tecNO_DST_INSUF_XRP' }]);
-  rc = go(2, facts({ masterBalance: '19999940' }));
+  // Bob's address will not take the payment (the ledger says so): refunded, backoff of 20 rounds.
+  rc.applyIntentResults([{ id: rc.intents[0].id, ok: true, hash: 'HB0', resultCode: 'tesSUCCESS' }]);
+  rc = go(2, facts({ masterBalance: '19999940', failedTxs: [{ hash: 'HB0', resultCode: 'tecNO_DST_INSUF_XRP' }] }));
   assert.equal(s.peers[H.PEER_B].balance, '1500000', 'refunded');
   assert.ok(s.peers[H.PEER_B].payoutBackoffUntilLcl > 2);
   // The providers are cashed out all the same: of 20 XAH - 60 drops - Bob's 1.5 XAH - 3 XAH
@@ -1109,4 +1135,44 @@ test('a packet is held for at most maxHoldMs: a far expiry is cut for the destin
   // A normal 30 s STREAM packet is untouched: its expiry less one window is inside the limit.
   rc = go(5, T0 + 30_000, [{ peer: H.PEER_A, raw: H.prepareInput('normal', { amount: 50_000, destination: H.peerAddress(cfg, H.PEER_B), expiresAt: T0 + 30_000 + 15_000, condition }) }]);
   assert.equal(H.decodeOut(H.outputsTo(rc, H.PEER_B)[0]).data.expiresAt.getTime(), T0 + 30_000 + 15_000 - 1000);
+});
+
+test('redemptions: a submission reported failed stays pending until the ledger answers — found, it is done; failed there, it is retried; never seen, it is retried', () => {
+  const s = initialState();
+  const keys = H.channelKeys();
+  const ch = 'E'.repeat(64);
+  const cfg = makeConfig({ masterAddress: 'rMaster', redeemThresholdDrops: '1000000' });
+  const facts = (extra = {}) => ({ ledgerIndex: 5, masterBalance: '30000000', evrBalance: '30', channelsComplete: true, channels: [H.channelFact(ch, { account: keys.address, publicKey: keys.publicKey, amount: 10_000_000, ...extra })] });
+  processRound(s, cfg, { timestamp: T0, lclSeqNo: 1, connected: new Set(), inputs: [], facts: facts() });
+  let rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 2, connected: new Set(), inputs: [{ peer: H.PEER_A, raw: H.claimInput(ch, 1_200_000, keys.privateKey) }], facts: null });
+  const r1 = rc.intents[0].id;
+  // 1. Reported failed — as on mainnet, where the same transaction was validated seconds later.
+  rc.applyIntentResults([{ id: r1, ok: false, error: 'PaymentChannelClaim | Could not consider as a valid submission.' }]);
+  assert.equal(s.channels[ch].redeemPending.intentId, r1, 'still pending: the report is not believed');
+  assert.equal(s.channels[ch].redeemPending.reported, 'PaymentChannelClaim | Could not consider as a valid submission.');
+  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 3, connected: new Set(), inputs: [], facts: facts() });
+  assert.equal(rc.intents.length, 0, 'no second redemption for a fee');
+  // The ledger has it: the hash is recorded; the channel fact then clears the pending.
+  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 4, connected: new Set(), inputs: [], facts: { ...facts(), reconciled: [{ id: r1, hash: 'HR1', resultCode: 'tesSUCCESS' }] } });
+  assert.equal(s.channels[ch].redeemPending.hash, 'HR1');
+  assert.equal(rc.intents.length, 0);
+  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 5, connected: new Set(), inputs: [], facts: facts({ balance: 1_200_000 }) });
+  assert.equal(s.channels[ch].redeemPending, null, 'redeemed');
+  // 2. A further claim; the redemption is reported failed and the ledger confirms a failure: retried at once.
+  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 6, connected: new Set(), inputs: [{ peer: H.PEER_A, raw: H.claimInput(ch, 2_500_000, keys.privateKey) }], facts: null });
+  const r2 = rc.intents[0].id;
+  rc.applyIntentResults([{ id: r2, ok: false, resultCode: 'terQUEUED' }]);
+  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 7, connected: new Set(), inputs: [], facts: { ...facts({ balance: 1_200_000 }), reconciled: [{ id: r2, hash: 'HR2', resultCode: 'tecUNFUNDED_PAYMENT' }] } });
+  assert.equal(rc.intents.length, 1, 'retried');
+  assert.notEqual(rc.intents[0].id, r2);
+  assert.equal(rc.intents[0].tx.Balance, '2500000');
+  const r3 = rc.intents[0].id;
+  // 3. Never seen on the ledger within its window: retried too.
+  rc.applyIntentResults([{ id: r3, ok: false, error: 'No enough signatures: Total weight: 1, Quorum: 2' }]);
+  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 8, connected: new Set(), inputs: [], facts: { ...facts({ balance: 1_200_000 }), reconciled: [{ id: r3, lost: true }] } });
+  assert.equal(rc.intents.length, 1, 'retried');
+  assert.notEqual(rc.intents[0].id, r3);
+  // A success report still records the hash at once.
+  rc.applyIntentResults([{ id: rc.intents[0].id, ok: true, hash: 'HR4', resultCode: 'tesSUCCESS' }]);
+  assert.equal(s.channels[ch].redeemPending.hash, 'HR4');
 });
