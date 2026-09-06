@@ -183,7 +183,7 @@ test('XahauBridge drives the core through fake everpocket on a 3-node cluster', 
   assert.ok(calls.includes('cluster.msg:maturity_ack'));
   assert.equal(bOut[0].type, 'maturity_ack');
 
-  await alice.submitContractInput(H.claimInput(channel, 2_500_000, aliceX.privateKey));
+  await alice.submitContractInput(H.claimInput(channel, 2_500_000, aliceX.privateKey, { peer: alice.publicKey }));
   await bob.submitContractInput(JSON.stringify({ t: 'settle_to', addr: 'rBobPayoutAddress1111111111111111' }));
   await cluster.runRound();
   assert.equal(aOut.at(-1).ok, true);
@@ -436,7 +436,7 @@ test('XahauBridge: a submission result that differs from node to node is voted, 
   mock.fund(aliceX.address, 20_000_000n);
   const channel = mock.createChannel({ account: aliceX.address, destination: MASTER, amount: 5_000_000n, publicKey: aliceX.publicKey });
   await cluster.runRound();
-  await alice.submitContractInput(H.claimInput(channel, 2_500_000, aliceX.privateKey));
+  await alice.submitContractInput(H.claimInput(channel, 2_500_000, aliceX.privateKey, { peer: alice.publicKey }));
   await cluster.runRound(); // the claim; the redemption is planned and submitted: node 0 hears tefPAST_SEQ, the others terQUEUED
   assert.ok(logs.some((l) => /outvoted/.test(l)), `node 0 was outvoted: ${logs.filter((l) => /results/.test(l)).join(' | ')}`);
   assert.equal(cluster.forked, false, 'every node applied the same result');

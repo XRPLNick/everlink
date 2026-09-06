@@ -9,8 +9,10 @@
 //   {"t":"ilp","id":"<peer-chosen id>","p":"<base64 ILP packet>"}
 //        Prepare: a new packet to route. Fulfill/Reject: reply to a Prepare the connector
 //        forwarded to this peer under that id.
-//   {"t":"claim","ch":"<64-hex channel id>","amt":"<cumulative drops>","sig":"<hex>"}
-//        Inbound settlement: a signed Xahau payment-channel claim (RFC "CLM\0" format).
+//   {"t":"claim","ch":"<64-hex channel id>","amt":"<cumulative drops>","sig":"<hex>","bind":"<hex>"}
+//        Inbound settlement: a signed Xahau payment-channel claim (RFC "CLM\0" format). `bind`,
+//        the channel key's signature over the presenter's key, is required on a channel's first
+//        claim and ignored after (claims.js).
 //   {"t":"settle_to","addr":"r...","tag":123}
 //        Where outbound payouts for this peer should go (Xahau classic address).
 //   {"t":"withdraw"}
@@ -75,7 +77,14 @@ function parseTyped(msg) {
       if (!HEX64_RE.test(msg.ch || '')) return { error: 'bad channel' };
       if (!isDrops(msg.amt)) return { error: 'bad amount' };
       if (typeof msg.sig !== 'string' || !HEX_RE.test(msg.sig) || msg.sig.length > 200) return { error: 'bad signature' };
-      return { msg: { t: 'claim', channel: msg.ch.toUpperCase(), amount: msg.amt, signature: msg.sig.toUpperCase() } };
+      const out = { t: 'claim', channel: msg.ch.toUpperCase(), amount: msg.amt, signature: msg.sig.toUpperCase() };
+      // Optional on any claim, required by the core on a channel's first: the channel key's
+      // signature over the presenter's key (claims.js, bindingData).
+      if (msg.bind !== undefined && msg.bind !== null) {
+        if (typeof msg.bind !== 'string' || !HEX_RE.test(msg.bind) || msg.bind.length > 200) return { error: 'bad binding' };
+        out.bind = msg.bind.toUpperCase();
+      }
+      return { msg: out };
     }
     case 'settle_to': {
       if (!XRPL_ADDR_RE.test(msg.addr || '')) return { error: 'bad address' };

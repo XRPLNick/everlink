@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { initialState, makeConfig, processRound, handleReadRequest } = require('../contract/src/core/connector');
 const { stableStringify } = require('../contract/src/core/state');
 const H = require('./helpers');
+const kp = require('ripple-keypairs');
 
 const CFG = makeConfig({ masterAddress: 'rMaster', feeBps: 100, minExpiryWindowMs: 1000, redeemThresholdDrops: '1000000000' });
 const T0 = 1_800_000_000_000;
@@ -124,26 +125,59 @@ test('rejections: unfunded, unknown peer, offline peer, too large, short expiry,
   assert.equal(s.peers[H.PEER_A].held, '10');
 });
 
-test('claims: monotonic, bounded by funding, signature-checked, bound to first presenter', () => {
+test('claims: monotonic, bounded by funding, signature-checked, bound to the peer that proves the channel key', () => {
   const s = initialState();
   const keys = H.channelKeys();
   const ch = 'C'.repeat(64);
   round(s, [], { facts: { channels: [H.channelFact(ch, { account: keys.address, publicKey: keys.publicKey, amount: 5_000_000 })], channelsComplete: true, masterBalance: '0', evrBalance: '0', ledgerIndex: 1 } });
-  let rc = round(s, [{ peer: H.PEER_A, raw: H.claimInput(ch, 2_000_000, keys.privateKey) }]);
+  // The first claim must carry the binding proof — a valid claim alone is what a node operator
+  // could copy on its way in and present first under a key of his own.
+  let rc = round(s, [{ peer: H.PEER_A, raw: H.claimInput(ch, 2_000_000, keys.privateKey, { bind: false }) }]);
+  assert.equal(H.outputsTo(rc, H.PEER_A)[0].reason, 'claim must prove the channel key');
+  assert.ok(!s.channels[ch].peer, 'a refused claim binds nothing');
+  // Mallory copies Alice's claim and its binding proof (made for Alice's key): the proof names
+  // the peer, so it does not transfer.
+  const alicesClaim = JSON.parse(H.claimInput(ch, 2_000_000, keys.privateKey));
+  rc = round(s, [{ peer: H.PEER_B, raw: JSON.stringify(alicesClaim) }]);
+  assert.equal(H.outputsTo(rc, H.PEER_B)[0].reason, 'bad binding');
+  assert.equal(s.peers[H.PEER_B].balance, '0');
+  rc = round(s, [{ peer: H.PEER_A, raw: JSON.stringify({ ...alicesClaim, bind: 'AB'.repeat(32) }) }]);
+  assert.equal(H.outputsTo(rc, H.PEER_A)[0].reason, 'bad binding');
+  assert.ok(!s.channels[ch].peer);
+  rc = round(s, [{ peer: H.PEER_A, raw: H.claimInput(ch, 2_000_000, keys.privateKey) }]);
   assert.deepEqual(H.outputsTo(rc, H.PEER_A)[0].credited, '2000000');
-  rc = round(s, [{ peer: H.PEER_A, raw: H.claimInput(ch, 1_500_000, keys.privateKey) }]);
+  assert.equal(s.channels[ch].peer, H.PEER_A);
+  // Bound: later claims need no proof, and the rest is as before.
+  rc = round(s, [{ peer: H.PEER_A, raw: H.claimInput(ch, 1_500_000, keys.privateKey, { bind: false }) }]);
   assert.equal(H.outputsTo(rc, H.PEER_A)[0].ok, false, 'must exceed previous');
-  rc = round(s, [{ peer: H.PEER_A, raw: H.claimInput(ch, 9_000_000, keys.privateKey) }]);
+  rc = round(s, [{ peer: H.PEER_A, raw: H.claimInput(ch, 9_000_000, keys.privateKey, { bind: false }) }]);
   assert.equal(H.outputsTo(rc, H.PEER_A)[0].reason, 'claim exceeds channel funding');
-  rc = round(s, [{ peer: H.PEER_B, raw: H.claimInput(ch, 3_000_000, keys.privateKey) }]);
+  rc = round(s, [{ peer: H.PEER_B, raw: H.claimInput(ch, 3_000_000, keys.privateKey, { peer: H.PEER_B }) }]);
   assert.equal(H.outputsTo(rc, H.PEER_B)[0].reason, 'channel is bound to another peer');
   const other = H.channelKeys();
   rc = round(s, [{ peer: H.PEER_A, raw: H.claimInput(ch, 3_000_000, other.privateKey) }]);
   assert.equal(H.outputsTo(rc, H.PEER_A)[0].reason, 'bad signature');
-  rc = round(s, [{ peer: H.PEER_A, raw: H.claimInput(ch, 3_000_000, keys.privateKey) }]);
+  rc = round(s, [{ peer: H.PEER_A, raw: H.claimInput(ch, 3_000_000, keys.privateKey, { bind: false }) }]);
   assert.equal(H.outputsTo(rc, H.PEER_A)[0].credited, '1000000');
   assert.equal(s.peers[H.PEER_A].balance, '3000000');
   assert.equal(s.channels[ch].lastClaimAmount, '3000000');
+});
+
+test('a channel whose key is the peer\'s own ed25519 key needs no binding proof; anyone else still does', () => {
+  const s = initialState();
+  const ch = 'E'.repeat(64);
+  // The channel's PublicKey is an ed25519 key ("ED" + 64 hex on the ledger) that is also the
+  // presenting peer's HotPocket identity ("ed" + the same hex): the form a cluster peer takes.
+  const pair = kp.deriveKeypair(kp.generateSeed({ algorithm: 'ed25519' }));
+  const self = `ed${pair.publicKey.slice(2).toLowerCase()}`;
+  round(s, [], { facts: { channels: [H.channelFact(ch, { account: kp.deriveAddress(pair.publicKey), publicKey: pair.publicKey, amount: 5_000_000 })], channelsComplete: true, masterBalance: '0', evrBalance: '0', ledgerIndex: 1 } });
+  const claim = H.claimInput(ch, 1_000_000, pair.privateKey, { bind: false });
+  // Someone else presenting that claim first is refused: the key that owns the channel is not theirs.
+  let rc = round(s, [{ peer: H.PEER_B, raw: claim }]);
+  assert.equal(H.outputsTo(rc, H.PEER_B)[0].reason, 'claim must prove the channel key');
+  rc = round(s, [{ peer: self, raw: claim }]);
+  assert.equal(H.outputsTo(rc, self)[0].credited, '1000000');
+  assert.equal(s.channels[ch].peer, self);
 });
 
 test('redemption intents: on threshold, and immediately when the owner starts closing', () => {

@@ -71,7 +71,7 @@ destination peer with the amount minus the fee, the same condition and data, and
 ### `claim` — fund your balance
 
 ```json
-{"t":"claim","ch":"<64 hex channel id>","amt":"<cumulative drops>","sig":"<hex signature>"}
+{"t":"claim","ch":"<64 hex channel id>","amt":"<cumulative drops>","sig":"<hex signature>","bind":"<hex signature>"}
 ```
 
 A Xahau payment-channel claim on a channel whose **destination** is the connector's account.
@@ -79,6 +79,14 @@ A Xahau payment-channel claim on a channel whose **destination** is the connecto
 the standard claim signing data (`CLM\0` + channel id + amount as uint64) made with the key
 whose public key is on the channel — what `ripple-binary-codec`'s `encodeForSigningClaim` plus
 `ripple-keypairs`' `sign` produce, and what `signClaim` in the plugin does.
+
+`bind` is the **binding proof**, required on the first claim you make on a channel and ignored
+after: the same channel key's signature over `EVLB` + channel id + your 32-byte HotPocket
+public key (`signBind` in the plugin; `bindingData` gives the bytes). It is what binds the
+channel to you. Without it a claim would bind the channel to whoever presented it first, and a
+claim crosses a node in the clear on its way in: the operator of that node could present it
+before you under a key of his own and be credited your money. A channel whose `PublicKey` is
+your own ed25519 HotPocket key needs no proof — the key that owns the channel is the identity.
 
 Answered with a `claim_ack` output. The checks, in order, and the `reason` you get if one
 fails:
@@ -88,12 +96,14 @@ fails:
 | `connector has handed over to its successor` | The connector has been [succeeded](money.md#succession-the-heir): fund the heir (`successor` is returned) instead; the channel to this account can be closed. |
 | `connector is winding down` | The connector's [last will](money.md#if-the-cluster-dies-the-last-will) is executing: it takes no new money; `deadline` (ms since the epoch) says when its hosting ends. |
 | `channel not (yet) observed on ledger` | The cluster has not seen the channel in its last ledger observation. It looks every `factsEvery` rounds; retry in ~10 s. Also what you get if the channel's destination is not the connector's account. |
-| `channel is bound to another peer` | A channel is bound to the first peer that presents a valid claim on it and cannot be used by another identity afterwards. |
+| `channel is bound to another peer` | A channel is bound to the peer that first proved the channel's key with a claim and cannot be used by another identity afterwards. |
 | `claim amount must exceed previous claim` | `amt` must be larger than the last accepted claim (`last` is returned). |
 | `claim exceeds channel funding` | `amt` is more than the channel holds (`funded` is returned). |
 | `channel is expired` | The channel's expiration has passed. |
 | `settle delay too short` | The channel's `SettleDelay` is below `minSettleDelaySec` (returned). |
 | `bad signature` | The signature does not verify against the channel's `PublicKey`. |
+| `claim must prove the channel key` | The first claim on this channel carried no `bind`. Sign `EVLB` + channel id + your HotPocket key with the channel key and send it as `bind`. |
+| `bad binding` | `bind` does not verify against the channel's `PublicKey` for *your* key — a proof made for another peer's key, or a copied one. |
 
 On success: `{"t":"claim_ack","ch":…,"amt":…,"ok":true,"credited":"<drops>","balance":"<drops>"}`
 — `credited` is `amt` minus the previous claim, and is added to your balance immediately.

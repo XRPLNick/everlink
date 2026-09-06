@@ -21,7 +21,7 @@
 const EventEmitter = require('events');
 const crypto = require('crypto');
 const IlpPacket = require('ilp-packet');
-const { signClaim } = require('./claims');
+const { signClaim, signBind } = require('./claims');
 
 const OUTPUT_EVENT = 'contract_output';
 const DEFAULT_TIMEOUT_GRACE_MS = 2000;
@@ -123,13 +123,20 @@ class HotPocketPlugin extends EventEmitter {
   // ---- settlement helpers --------------------------------------------------------------
 
   // Send a signed payment-channel claim (cumulative drops). Resolves with the claim_ack.
-  async sendClaim({ channel, amount, privateKey, signature }) {
+  // The first claim on a channel must also prove that we hold the channel's key (`bind`: the
+  // channel key's signature over our HotPocket key), or the connector refuses it — so that a
+  // claim seen on its way in cannot be presented first by someone else. With `privateKey` the
+  // plugin signs both; with a ready `signature`, pass a ready `bind` too (signBind) at least once.
+  async sendClaim({ channel, amount, privateKey, signature, bind }) {
     // What the connector would refuse at the door is refused here, so the ack always comes.
     if (!/^[0-9A-Fa-f]{64}$/.test(String(channel))) throw new Error('channel must be 64 hex characters');
     if (!/^[0-9]{1,20}$/.test(String(amount)) || BigInt(amount) > 0xffffffffffffffffn) throw new Error('amount must be a whole number of drops');
     const sig = signature || signClaim({ channel, amount: String(amount), privateKey });
+    const bindSig = bind || (privateKey && this.publicKey ? signBind({ channel, peerKey: this.publicKey, privateKey }) : undefined);
     const ack = new Promise((resolve) => this._acks.set(`${channel}:${amount}`, resolve));
-    await this._submit({ t: 'claim', ch: channel, amt: String(amount), sig });
+    const msg = { t: 'claim', ch: channel, amt: String(amount), sig };
+    if (bindSig) msg.bind = bindSig;
+    await this._submit(msg);
     return ack;
   }
   async setPayoutAddress(address, tag = null) {
@@ -276,4 +283,4 @@ function hotPocketClientFactory() {
   };
 }
 
-module.exports = { HotPocketPlugin, hotPocketClientFactory, signClaim };
+module.exports = { HotPocketPlugin, hotPocketClientFactory, signClaim, signBind };

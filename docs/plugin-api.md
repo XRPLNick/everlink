@@ -71,7 +71,7 @@ channel of packets.
 
 ## Settlement calls
 
-### `await plugin.sendClaim({ channel, amount, privateKey | signature }) → claim_ack`
+### `await plugin.sendClaim({ channel, amount, privateKey | signature, bind? }) → claim_ack`
 
 Funds your balance with a Xahau payment-channel claim.
 
@@ -80,8 +80,13 @@ Funds your balance with a Xahau payment-channel claim.
 - `amount`: the **cumulative** amount authorised, in drops (number or string). Each claim must
   exceed the previous one; the difference is credited.
 - `privateKey`: hex private key of the channel's `PublicKey` — the plugin signs for you with
-  `signClaim` — or `signature`: a ready hex signature if you sign elsewhere (hardware key,
-  another process).
+  `signClaim`, and signs the binding proof (below) too — or `signature`: a ready hex signature
+  if you sign elsewhere (hardware key, another process), with `bind` alongside it at least
+  once per channel.
+- `bind`: the binding proof — the channel key's signature over `EVLB` + channel id + your
+  HotPocket public key (`signBind`). The connector requires it on your first claim on a channel
+  and ignores it after; it is what binds the channel to your key rather than to whoever
+  presented the claim first. Made for you when `privateKey` is given.
 
 Resolves with the connector's answer: `{ ok: true, credited, balance }` or
 `{ ok: false, reason, … }` (reasons in [peer-protocol.md](peer-protocol.md#claim--fund-your-balance)).
@@ -166,6 +171,12 @@ Returns the `createClient` function for real nodes: `HotPocket.createClient(serv
 Signs a payment-channel claim (`ripple-binary-codec` `encodeForSigningClaim` + `ripple-keypairs`
 `sign`). Exposed so a payer can pre-sign claims offline and hand them to a process that only
 holds the HotPocket key.
+
+### `signBind({ channel, peerKey, privateKey }) → hex signature`
+
+Signs the binding proof for a channel: `EVLB` + channel id + the 32 bytes of `peerKey` (your
+HotPocket public key, with or without the `ed` prefix), with the channel's key. Pre-sign it with
+the claims when the channel key lives elsewhere; the connector wants it on the first claim.
 
 ## Behaviour worth knowing
 

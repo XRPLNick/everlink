@@ -24,4 +24,29 @@ function signClaim({ channel, amount, privateKey }) {
   return kp.sign(signingData(channel, amount), privateKey);
 }
 
-module.exports = { verifyClaim, signClaim, signingData };
+// Binding a channel to a peer. A channel's first claim must prove that the presenter holds the
+// channel's key, or anyone who sees the claim on its way in — the operator of the node it
+// crosses — could present it first under a key of their own and be credited. The proof is the
+// channel key's signature over "EVLB" || channelId || the peer's 32-byte HotPocket key: a
+// different prefix from a claim's "CLM\0", so neither can pass for the other.
+function peerKeyBytes(peerKey) {
+  const k = String(peerKey);
+  const hex = k.length === 66 && /^ed/i.test(k) ? k.slice(2) : k;
+  if (!/^[0-9A-Fa-f]{64}$/.test(hex)) throw new Error('peer key must be 32 bytes of hex (with or without the "ed" prefix)');
+  return Buffer.from(hex, 'hex');
+}
+function bindingData(channelId, peerKey) {
+  return Buffer.concat([Buffer.from('EVLB', 'ascii'), Buffer.from(channelId, 'hex'), peerKeyBytes(peerKey)]).toString('hex').toUpperCase();
+}
+function signBind({ channel, peerKey, privateKey }) {
+  return kp.sign(bindingData(channel, peerKey), privateKey);
+}
+function verifyBind({ channel, peerKey, signature, publicKey }) {
+  try {
+    return kp.verify(bindingData(channel, peerKey), signature, publicKey);
+  } catch (e) {
+    return false;
+  }
+}
+
+module.exports = { verifyClaim, signClaim, signingData, bindingData, signBind, verifyBind };

@@ -36,7 +36,7 @@ redeem a claim twice — so submission reports are now voted and never believed 
 Every mainnet transaction, with hashes and signers, is laid out for independent checking in
 [docs/proof.md](docs/proof.md), with a packet-level trace of a payment through the cluster
 ([docs/proof/stream-trace.txt](docs/proof/stream-trace.txt)); the deployment transcript is in
-[deploy/testnet/README.md](deploy/testnet/README.md). 45 tests (`npm test`) cover the core, the
+[deploy/testnet/README.md](deploy/testnet/README.md). 46 tests (`npm test`) cover the core, the
 simulator, the plugin with STREAM end-to-end and the production bridge; the local `hpdevkit`
 run is in `deploy/local/`.
 

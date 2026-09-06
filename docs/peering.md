@@ -67,13 +67,14 @@ With the key, the substitutions of the first draft collapse into the ordinary pe
    over the last claim is credited, and B redeems on the ledger at its threshold with the
    multisigned `PaymentChannelClaim` it uses for everyone. One rule changes for everyone: a
    channel is bound to the identity its `PublicKey` names when the channel fact first shows
-   it, and never to whoever presents its first claim. Today the first presenter binds a
-   channel and is credited, so a claim seen in passing — by the operator of the node it
-   crosses, in the clear — can be re-submitted under a smaller key in the same round and taken.
-   A cluster's claims travel inside entries signed by the key that owns the channel, which is
-   proof enough; an ordinary peer's first claim would carry the same proof, a signature by the
-   channel's key over the peer's HotPocket key. That fix belongs in the code before this
-   design does.
+   it, and never to whoever presents its first claim. Until this design's review the first
+   presenter bound a channel and was credited, so a claim seen in passing — by the operator of
+   the node it crosses, in the clear — could be re-submitted under a smaller key in the same
+   round and taken. That is fixed in the code now: a channel's first claim carries the channel
+   key's signature over the presenter's HotPocket key, and a channel whose `PublicKey` *is* the
+   presenter's ed25519 key needs none — which is exactly the form a cluster peer takes, so its
+   claims need no proof beyond the entries they travel in, signed by the key that owns the
+   channel.
 3. **Payout is to the account.** What B owes A beyond A's claims — the refunds of packets B
    rejected — is A's balance at B, paid out to A's account like any peer's to its address,
    which A names with the `settle_to` every peer sends and which is the source of its channel

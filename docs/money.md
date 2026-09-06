@@ -31,8 +31,11 @@ Everything else has to be prepaid.
    The contract verifies the signature against the channel's public key with pure
    cryptography — no node has to ask the ledger, so all nodes reach the same verdict — and
    credits the difference to the previous claim **immediately**.
-4. The channel is **bound** to the first identity that presents a valid claim on it; other
-   identities cannot claim on it afterwards, so nobody can spend a channel you funded.
+4. The channel is **bound** to the first identity that proves it holds the channel's key —
+   the first claim carries the channel key's signature over your HotPocket key — and other
+   identities cannot claim on it afterwards, so nobody can spend a channel you funded: not
+   another peer, and not the operator of the node your claim crossed, who sees it in the clear
+   and could otherwise have presented it first under a key of his own.
 
 Rules enforced on claims: strictly increasing amounts; never above the channel's funding;
 channel not expired; settle delay at least `minSettleDelaySec` (a channel that could be

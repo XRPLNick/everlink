@@ -46,6 +46,12 @@ channel further with `PaymentChannelFund` first.
 **`channel is bound to another peer`** — someone (perhaps you, under a different HotPocket key)
 already claimed on this channel. Use that key, or open a new channel.
 
+**`claim must prove the channel key`** / **`bad binding`** — the first claim on a channel must
+carry `bind`, the channel key's signature over your own HotPocket key. The plugin makes it when
+you give `sendClaim` the `privateKey`; if you sign claims elsewhere, sign the binding data too
+(`signBind`) and pass it as `bind` at least once. `bad binding` means the proof was made for a
+different key than the one you are connected with.
+
 **The claim was accepted but `getBalance()` still shows `0`** — you connected `getBalance()`
 with a different plugin/key than the one that sent the claim. Balances hang off the HotPocket
 key, not the Xahau account.

@@ -49,7 +49,7 @@ test('3-node cluster: claim, route, redeem, pay out, and keep the hosts paid', a
 
   // Round with facts first so the channel is observed, then Alice's claim.
   await sleepRounds(cluster, 1);
-  await submit(alice, H.claimInput(channel, 3_000_000, aliceKeys.privateKey));
+  await submit(alice, H.claimInput(channel, 3_000_000, aliceKeys.privateKey, { peer: alice.publicKey }));
   await sleepRounds(cluster, 2);
   const ack = find(aOut, (m) => m.t === 'claim_ack');
   assert.ok(ack && ack.ok, `claim accepted: ${JSON.stringify(ack)}`);
@@ -124,7 +124,7 @@ test('3-node cluster: when the hosts can no longer be paid, the last will pays e
   // Alice claims 3 XAH (redeemed on-ledger: above the 2 XAH threshold) and pays Bob 1 XAH; Bob's
   // 0.99 XAH stays below his payout threshold. Alice never registers a payout address.
   await sleepRounds(cluster, 1);
-  await submit(alice, H.claimInput(channel, 3_000_000, aliceKeys.privateKey));
+  await submit(alice, H.claimInput(channel, 3_000_000, aliceKeys.privateKey, { peer: alice.publicKey }));
   await submit(bob, { t: 'settle_to', addr: 'rBobPayoutAddress1111111111111111' });
   await sleepRounds(cluster, 2);
   const { fulfillment, condition } = H.condition();
@@ -153,7 +153,7 @@ test('3-node cluster: when the hosts can no longer be paid, the last will pays e
   const bobPaid = find(bOut, (m) => m.t === 'payout' && m.status === 'validated');
   assert.equal(bobPaid.lastWill, true);
   // No new money is taken while winding down.
-  await submit(alice, H.claimInput(channel, 3_500_000, aliceKeys.privateKey));
+  await submit(alice, H.claimInput(channel, 3_500_000, aliceKeys.privateKey, { peer: alice.publicKey }));
   await sleepRounds(cluster, 2);
   assert.equal(find(aOut, (m) => m.t === 'claim_ack' && m.amt === '3500000').reason, 'connector is winding down');
 
@@ -162,7 +162,7 @@ test('3-node cluster: when the hosts can no longer be paid, the last will pays e
   await waitFor(cluster, () => [...mock.leases.values()].every((l) => l.expiresAt > Date.now() + 3 * l.momentMs), 400);
   await waitFor(cluster, () => find(aOut, (m) => m.t === 'last_will' && m.active === false), 20);
   assert.equal(JSON.parse(await alice.submitContractReadRequest(JSON.stringify({ t: 'info' }))).winding, false);
-  await submit(alice, H.claimInput(channel, 3_500_000, aliceKeys.privateKey));
+  await submit(alice, H.claimInput(channel, 3_500_000, aliceKeys.privateKey, { peer: alice.publicKey }));
   await sleepRounds(cluster, 2);
   assert.equal(find(aOut, (m) => m.t === 'claim_ack' && m.amt === '3500000' && m.ok).credited, '500000');
 
@@ -289,7 +289,7 @@ test('3-node cluster hands over to its heir: balances follow the peers, the trea
   const aOut = collect(aliceA); const bOutA = collect(bobAtA); const bOutB = collect(bobAtB); const sOut = collect(stewardAtA);
   A.cluster.start(); B.cluster.start();
   await sleepRounds(A.cluster, 1);
-  await submit(aliceA, H.claimInput(channel, 3_000_000, aliceKeys.privateKey));
+  await submit(aliceA, H.claimInput(channel, 3_000_000, aliceKeys.privateKey, { peer: aliceA.publicKey }));
   await submit(bobAtA, { t: 'withdraw' }); // Bob makes himself known to A (and is told he has no address; he never sets one)
   await sleepRounds(A.cluster, 2);
   assert.ok(find(aOut, (m) => m.t === 'claim_ack' && m.ok), 'claim accepted');
@@ -388,7 +388,7 @@ test('3-node cluster: a liquidity provider buys into the pool, earns the fees, s
   cluster.start();
   await sleepRounds(cluster, 1);
   assert.equal((await alice.sendClaim({ channel: aliceChannel, amount: 6_000_000, privateKey: aliceKeys.privateKey })).ok, true);
-  await submit(carol, H.claimInput(carolChannel, 3_000_000, carolKeys.privateKey));
+  await submit(carol, H.claimInput(carolChannel, 3_000_000, carolKeys.privateKey, { peer: carol.publicKey }));
   await submit(bob, { t: 'settle_to', addr: 'rBobPayoutAddress1111111111111111' });
   await waitFor(cluster, () => mock.channels.get(aliceChannel).balance === 6_000_000n, 12);
   await sleepRounds(cluster, 2);
@@ -498,7 +498,7 @@ test('3-node cluster: a submission reported failed is not believed — a payout 
   bridge.submit = async (ctx, intents) => { for (const i of intents) if (i.kind !== 'extend') bridge.misreport.add(i.id); return origSubmit(ctx, intents); };
   cluster.start();
   await sleepRounds(cluster, 1);
-  await submit(alice, H.claimInput(channel, 3_000_000, aliceKeys.privateKey));
+  await submit(alice, H.claimInput(channel, 3_000_000, aliceKeys.privateKey, { peer: alice.publicKey }));
   await submit(bob, { t: 'settle_to', addr: 'rBobPayoutAddress1111111111111111' });
   await sleepRounds(cluster, 2);
   const { fulfillment, condition } = H.condition();

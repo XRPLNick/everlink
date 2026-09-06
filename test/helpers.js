@@ -3,7 +3,7 @@
 const crypto = require('crypto');
 const kp = require('ripple-keypairs');
 const IlpPacket = require('ilp-packet');
-const { signClaim } = require('../contract/src/core/claims');
+const { signClaim, signBind } = require('../contract/src/core/claims');
 const { peerAddress } = require('../contract/src/core/connector');
 
 const PEER_A = `ed${'a'.repeat(64)}`;
@@ -35,8 +35,12 @@ function channelKeys() {
   const pair = kp.deriveKeypair(seed);
   return { ...pair, address: kp.deriveAddress(pair.publicKey) };
 }
-function claimInput(channel, amount, privateKey) {
-  return JSON.stringify({ t: 'claim', ch: channel, amt: String(amount), sig: signClaim({ channel, amount: String(amount), privateKey }) });
+// A claim as the plugin sends it: signed, and with the binding proof for `peer` (PEER_A unless
+// told otherwise), which the core wants on a channel's first claim. `bind: false` leaves it out.
+function claimInput(channel, amount, privateKey, { peer = PEER_A, bind = true } = {}) {
+  const msg = { t: 'claim', ch: channel, amt: String(amount), sig: signClaim({ channel, amount: String(amount), privateKey }) };
+  if (bind) msg.bind = signBind({ channel, peerKey: peer, privateKey });
+  return JSON.stringify(msg);
 }
 
 function channelFact(id, { account, publicKey, amount, balance = 0, expiration = null }) {

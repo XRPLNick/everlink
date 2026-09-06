@@ -49,6 +49,12 @@ const codec = require('./codec');
 const claims = require('./claims');
 
 const STATE_VERSION = 1;
+// A channel whose PublicKey is the presenting peer's own ed25519 HotPocket key needs no binding
+// proof: the key that owns the channel is the identity itself (the form a cluster peer takes).
+function channelKeyIsPeer(publicKey, peer) {
+  const k = String(publicKey || '');
+  return k.length === 66 && /^ED/i.test(k) && `ed${k.slice(2).toLowerCase()}` === String(peer).toLowerCase();
+}
 const OFFER_BACKOFF_ROUNDS = 20;  // rounds to wait after a failed EVR top-up before retrying
 const REDEEM_RETRY_ROUNDS = 200;  // a redemption never confirmed is retried after this many rounds
 const PRUNE_EVERY_ROUNDS = 100;
@@ -723,7 +729,7 @@ class RoundContext {
     }
   }
 
-  handleClaim(peer, { channel, amount, signature }) {
+  handleClaim(peer, { channel, amount, signature, bind }) {
     const { state } = this;
     const ack = (ok, extra) => this.out(peer, { t: 'claim_ack', ch: channel, amt: amount, ok, ...extra });
     const succ = state.succession;
@@ -739,6 +745,13 @@ class RoundContext {
     if (ch.expiration && ch.expiration <= this.ts) return ack(false, { reason: 'channel is expired' });
     if (ch.settleDelay !== undefined && ch.settleDelay !== null && ch.settleDelay < this.config.minSettleDelaySec) return ack(false, { reason: 'settle delay too short', minSettleDelaySec: this.config.minSettleDelaySec });
     if (!claims.verifyClaim({ channel, amount, signature, publicKey: ch.publicKey })) return ack(false, { reason: 'bad signature' });
+    if (!ch.peer && !channelKeyIsPeer(ch.publicKey, peer)) {
+      // A channel is bound to the peer that proves it holds the channel's key, never to whoever
+      // presents its first claim: a claim crosses a node in the clear, and the operator of that
+      // node could otherwise present it first under a key of his own (claims.js, bindingData).
+      if (!bind) return ack(false, { reason: 'claim must prove the channel key', hint: 'sign "EVLB" + channel + your key with the channel key and send it as bind' });
+      if (!claims.verifyBind({ channel, peerKey: peer, signature: bind, publicKey: ch.publicKey })) return ack(false, { reason: 'bad binding' });
+    }
 
     const credit = amt - last;
     const p = state.peers[peer];
