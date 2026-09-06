@@ -29,9 +29,10 @@ class NplBus {
     if (!this.elections.has(name)) this.elections.set(name, { votes: [], waiters: [] });
     return this.elections.get(name);
   }
+  // `data` undefined: collect the election's votes without casting one (a listener).
   async vote(name, data, { expected, timeoutMs }) {
     const el = this.election(name);
-    await this.ctx.unl.send(JSON.stringify({ e: name, d: data }));
+    if (data !== undefined) await this.ctx.unl.send(JSON.stringify({ e: name, d: data }));
     await new Promise((resolve) => {
       const timer = setTimeout(done, timeoutMs);
       function done() { clearTimeout(timer); resolve(); }

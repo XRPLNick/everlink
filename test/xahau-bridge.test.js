@@ -54,9 +54,13 @@ function fakeEverpocket(mock, calls, forgotten = new Set(), { diverge = null } =
       const { e, d } = JSON.parse(msg.toString());
       const el = this.election(e); el.votes.push({ sender, data: d }); el.waiters.forEach((w) => w());
     }
+    async subscribe(name, elector) { return this._collect(this.election(name), elector); }
     async vote(name, votes, elector) {
       const el = this.election(name);
       await this.ctx.unl.send(JSON.stringify({ e: name, d: votes[0] }));
+      return this._collect(el, elector);
+    }
+    async _collect(el, elector) {
       await new Promise((resolve) => {
         const timer = setTimeout(resolve, elector.timeout);
         el.waiters.push(() => { if (el.votes.length >= elector.count) { clearTimeout(timer); resolve(); } });
@@ -160,6 +164,7 @@ test('XahauBridge drives the core through fake everpocket on a 3-node cluster', 
   const bridge = new XahauBridge({
     masterAddress: MASTER, network: 'testnet', evrIssuer: config.evrIssuer, factsEvery: 1, nomadEvery: 1,
     nomad: { targetNodeCount: 3, lifeIncrMomentMinLimit: 2 }, evp: fakeEverpocket(mock, calls, forgotten), cacheDir,
+    keyDir: (ctx) => path.join(cacheDir, ctx.publicKey.slice(0, 12)), // one bridge object serves three nodes here
   });
   const cluster = new SimCluster({ nodeCount: 3, roundTimeMs: 25, handler: (ctx) => runRound(ctx, { stateDir: ctx.sim.stateDir, config, bridge }) });
   t.after(() => cluster.stop());
@@ -204,6 +209,12 @@ test('XahauBridge drives the core through fake everpocket on a 3-node cluster', 
   assert.ok(calls.includes('nomad.init'), 'nomad housekeeping ran');
   assert.ok(calls.filter((c) => c === 'xrpl.deinit').length >= 3, 'contexts are torn down every round');
   assert.equal(cluster.forked, false);
+  // The threshold key was made through everpocket's elections (the fake here) and voted in;
+  // each node's share sits in its own directory outside the state.
+  const infoTk = await alice.submitContractReadRequest(JSON.stringify({ t: 'info' }));
+  const tk = JSON.parse(typeof infoTk === 'string' ? infoTk : infoTk.toString()).thresholdKey;
+  assert.ok(tk && /^ED[0-9A-F]{64}$/.test(tk.pub) && tk.threshold === 2 && tk.nodes === 3, JSON.stringify(tk));
+  for (const n of cluster.nodes) assert.equal(`ED${JSON.parse(fs.readFileSync(path.join(cacheDir, n.publicKey.slice(0, 12), 'everlink-key.json'), 'utf8')).pub.toUpperCase()}`, tk.pub);
 
   // The lease fact came through the vote: the Nomad phase cached Evernode's moment clock, a vote
   // carried it into the agreed state, and the deadline is the moment boundary the hosts will act
@@ -420,6 +431,7 @@ test('XahauBridge: a submission result that differs from node to node is voted, 
   const bridge = new XahauBridge({
     masterAddress: MASTER, network: 'testnet', evrIssuer: config.evrIssuer, factsEvery: 1, nomadEvery: 1,
     nomad: { targetNodeCount: 3, lifeIncrMomentMinLimit: 2 }, evp: fakeEverpocket(mock, calls, new Set(), { diverge }), cacheDir,
+    keyDir: (ctx) => path.join(cacheDir, ctx.publicKey.slice(0, 12)),
   });
   const logs = [];
   bridge.log = (...a) => logs.push(a.join(' '));

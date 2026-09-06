@@ -138,6 +138,14 @@ the mainnet cluster). evdevkit generates one signer key per node at cluster crea
 **Steward** — The one HotPocket user key allowed to name a cluster's heir, and to do nothing
 else; on the mainnet deployments the key the contract was uploaded with.
 
+**Threshold key** — The cluster's one Ed25519 key, held in shares by its nodes (FROST, RFC 9591):
+a signature needs a quorum of them, the same 2 of 3 that sign for the account, and verifies
+under any Ed25519 verifier — a Xahau payment channel's `PublicKey`, another cluster. The nodes
+generate it among themselves over NPL; the public half is voted into state (`info` reports it as
+`thresholdKey`); a fresh key is made whenever the set of nodes changes, since a share cannot be
+struck off the way a signer can. It is what lets the cluster sign channel claims of its own —
+the step towards outbound channels and [peering](peering.md).
+
 **STREAM** — The Interledger transport protocol (RFC 29) used by `ilp-protocol-stream`: connection
 set-up, rate probing, splitting a payment into packets, encrypted frames inside the ILP packet
 data. Works unmodified over Everlink.

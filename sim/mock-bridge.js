@@ -6,7 +6,9 @@
 // Submissions are voted on the same way, so a node that saw a different result cannot
 // diverge in state. Lease renewals are the core's "extend" intents, as in production.
 
+const path = require('path');
 const { busFor, majority } = require('../contract/src/adapters/npl-vote');
+const { ThresholdKey } = require('../contract/src/adapters/threshold-key');
 const { inheritedPeerFromMemos } = require('../contract/src/core/connector');
 
 const MOCK_LEDGERS_UNTIL_LOST = 6; // ledgers (rounds here) before an unseen submission counts as never made
@@ -24,6 +26,22 @@ class MockBridge {
     this.misreport = new Set();
     // Test hook: intents (by id) whose submission never reaches the ledger and is reported failed.
     this.drop = new Set();
+    // The cluster's threshold key, one holder per node (the bridge object is shared by the
+    // simulator's nodes; the key file lives in each node's own directory, outside its state).
+    this.keys = new Map(); // node public key -> ThresholdKey
+    this.thresholdKeyEnabled = true;
+  }
+
+  _keyFor(ctx) {
+    if (!this.keys.has(ctx.publicKey)) this.keys.set(ctx.publicKey, new ThresholdKey({ dir: path.join(ctx.sim.stateDir, '..'), log: () => {} }));
+    return this.keys.get(ctx.publicKey);
+  }
+  _voter(ctx) { return (name, data, opts) => busFor(ctx).vote(name, data, opts); }
+
+  // Signatures under the cluster's key (threshold-key.js): { id: hex } for what a quorum signed.
+  async signWithKey(ctx, state, messages) {
+    if (!state.thresholdKey) return {};
+    return this._keyFor(ctx).sign(ctx, state.thresholdKey, messages, this._voter(ctx));
   }
 
   // Intents whose submission was never recorded or was reported failed: found on the ledger by
@@ -82,6 +100,10 @@ class MockBridge {
         .sort((a, b) => (a.hash < b.hash ? -1 : 1));
       local.inheritedScannedTo = m.ledgerIndex;
     }
+    if (this.thresholdKeyEnabled) {
+      const tk = await this._keyFor(ctx).ensure(ctx, state, this._voter(ctx));
+      if (tk) local.thresholdKey = tk;
+    }
     const votes = await busFor(ctx).vote(`facts:${ctx.lclSeqNo}`, local, { expected: ctx.unl.count(), timeoutMs: this.voteTimeoutMs });
     return majority(votes);
   }
@@ -117,9 +139,16 @@ class MockBridge {
     return majority(votes) || local;
   }
 
-  // The ledger closes once per round (guard: N nodes call this).
-  async afterRound(ctx) {
+  // The ledger closes once per round (guard: N nodes call this). Test hook: `signRequests`
+  // ([{ id, msg }]) are signed with the cluster's key by every node in this phase, and what each
+  // node arrived at is kept in `signatures` (node public key -> { id: hex }).
+  async afterRound(ctx, state) {
     if (this._closedForRound !== ctx.lclSeqNo) { this._closedForRound = ctx.lclSeqNo; this.mock.close(); }
+    if (this.signRequests && this.signRequests.length && state && state.thresholdKey) {
+      const sigs = await this.signWithKey(ctx, state, this.signRequests);
+      if (!this.signatures) this.signatures = new Map();
+      this.signatures.set(ctx.publicKey, sigs);
+    }
   }
 }
 

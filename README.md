@@ -36,7 +36,7 @@ redeem a claim twice — so submission reports are now voted and never believed 
 Every mainnet transaction, with hashes and signers, is laid out for independent checking in
 [docs/proof.md](docs/proof.md), with a packet-level trace of a payment through the cluster
 ([docs/proof/stream-trace.txt](docs/proof/stream-trace.txt)); the deployment transcript is in
-[deploy/testnet/README.md](deploy/testnet/README.md). 46 tests (`npm test`) cover the core, the
+[deploy/testnet/README.md](deploy/testnet/README.md). 52 tests (`npm test`) cover the core, the
 simulator, the plugin with STREAM end-to-end and the production bridge; the local `hpdevkit`
 run is in `deploy/local/`.
 
@@ -108,6 +108,12 @@ down in [docs/peering.md](docs/peering.md) and §12 of the design note; nothing 
   last, all at one price. No parameter, no vote, no voice in who inherits. One round trip on
   mainnet (a 1 XAH deposit, sold back and paid out, 6 September); the rest proven in the
   simulator ([docs/money.md](docs/money.md#liquidity-providers-shares-of-the-pool)).
+* **One key, held in shares.** The nodes generate a threshold Ed25519 key among themselves
+  (FROST, RFC 9591 — the `@noble/curves` implementation the contract already bundles), two of
+  three to sign, the public half voted into state and reported by `info`, a fresh key whenever
+  the set of nodes changes. Its signatures verify as any Ed25519 signature does, so the cluster
+  can sign a Xahau payment-channel claim of its own — the first stage of
+  [peering](docs/peering.md); channels out and clusters as peers follow. Simulator only so far.
 
 ## Layout
 

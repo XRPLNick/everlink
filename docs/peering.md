@@ -53,6 +53,16 @@ verifier: HotPocket, Xahau's payment channels, another cluster's core.
   **messages** to its neighbours; and, each round, the **mailbox** it keeps for each
   neighbour. A host that reads its node's share holds one of three; two hosts that collude
   are the cluster, on the ledger as here.
+- *Built, 7 September 2026* (`contract/src/adapters/threshold-key.js`): the FROST
+  implementation is `@noble/curves`', which the contract already bundled; the key generation
+  is its Pedersen-style DKG, three exchanges over NPL in one round, round-two shares encrypted
+  to ephemeral X25519 keys announced in round one; every facts round the nodes poll whether
+  each holds the key for the current set of nodes, and make a fresh one when any does not
+  (generation needs every node; a failed attempt is retried on an agreed schedule, every
+  twentieth ledger, so the nodes never fall out of step); signing is the two exchanges with
+  nonces never written down, the signers being the quorum with the lowest identifiers among
+  the nodes that committed. The simulator's clusters make their key in their first round and
+  sign claims with it; the mainnet proof comes with the next cluster.
 
 With the key, the substitutions of the first draft collapse into the ordinary peer model:
 
