@@ -11,33 +11,26 @@ leases in EVR from that account.
 
 **Status: running on Evernode mainnet, paying for its own hosting.**
 
-*3 September 2026.* Three mainnet hosts, one cluster: Alice opened a 5 XAH channel to the
-cluster's account, streamed a 3 XAH claim and paid Bob 1 XAH with the unmodified
-`ilp-protocol-stream`; the cluster redeemed her channel, paid Bob out and closed the channel on
-her request, every transaction signed 2-of-3 under consensus. A second cluster that evening
-bought itself nineteen more hours of hosting without anyone asking, and with that proven its
-master key was retired: nobody ran the connector, nobody controlled its account.
+*3 September 2026.* Alice paid Bob 1 XAH through a three-host cluster with the unmodified
+`ilp-protocol-stream`; the cluster redeemed her channel, paid Bob out and closed the channel,
+every transaction signed 2-of-3 under consensus. A second cluster bought itself nineteen more
+hours of hosting unasked, and its master key was retired: nobody controlled its account.
 
-*4 September.* That cluster renewed one lease and not the other two; its hosts reclaimed the
-nodes and the account is frozen for good — nobody's money, no peer had a balance
-([why](docs/proof.md#day-two-how-the-second-cluster-died)). The renewal loop was rebuilt so that
-one host cannot hold up the others, and the same evening a new cluster on a fresh account
-renewed all three of its leases in its second minute
-([hashes](docs/proof.md#day-two-evening-a-new-cluster-renews-its-own-leases-in-its-second-minute)).
+*4 September.* That cluster renewed one lease and not the other two, and died with its account
+frozen — nobody's money ([why](docs/proof.md#day-two-how-the-second-cluster-died)). The renewal
+loop was rebuilt so one host cannot hold up the others; a new cluster renewed all three of its
+leases in its second minute ([hashes](docs/proof.md#day-two-evening-a-new-cluster-renews-its-own-leases-in-its-second-minute)).
 
-*5 September.* The new cluster renewed all three again with nobody watching — the first here to
-do so ([hashes](docs/proof.md#day-three-the-cluster-renews-itself-with-nobody-watching)).
+*5 and 6 September.* It renewed all three again on each day, with nobody watching
+([day three](docs/proof.md#day-three-the-cluster-renews-itself-with-nobody-watching),
+[day four](docs/proof.md#day-four-and-again)). Its master key stays in a person's hands for now.
 
-*6 September.* And again, unattended ([hashes](docs/proof.md#day-four-and-again)): three
-renewal rounds in three days. Its master key stays in a person's hands for now; that is his
-decision, and nothing in the code depends on it. That evening a fourth cluster went up with the
-code that has a steward and a pool, renewed its leases in its first minute, took a
-provider's 1 XAH into its pool and paid her out again at the pool's value — the pool's first
-round trip with real money — and carried a 1 XAH STREAM payment whose fee was the pool's first
-income ([hashes](docs/proof.md#day-four-evening-the-twelfth-cluster-and-the-pool-with-real-money)).
-That payment also caught a bug: the nodes were told a redemption had failed to submit, believed
-it, and planned it again while the ledger validated the first — so the code now votes the
-nodes' submission reports and believes none of them over the ledger
+*6 September, evening.* A fourth cluster went up with the code that has a steward and a pool,
+renewed its leases in its first minute, took a provider's 1 XAH into the pool and paid her out
+at the pool's value, and carried a 1 XAH STREAM payment whose fee was the pool's first income
+([hashes](docs/proof.md#day-four-evening-the-twelfth-cluster-and-the-pool-with-real-money)).
+That payment caught a bug — the nodes believed a false "failed to submit" report and tried to
+redeem a claim twice — so submission reports are now voted and never believed over the ledger
 ([money.md](docs/money.md#paying-out)); the cluster running tonight predates the fix.
 
 Every mainnet transaction, with hashes and signers, is laid out for independent checking in
