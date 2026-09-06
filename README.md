@@ -48,6 +48,9 @@ npm run demo                       # narrated run: pay, settle, pay the hosts
 
 **Documentation** for developers connecting a peer — getting started, the peer protocol, the
 plugin API, the money model, configuration, troubleshooting — is in [docs/](docs/README.md).
+The design for the next shape — clusters as each other's peers, a network instead of a hub,
+each cluster signing as one key and funding the other through a payment channel — is written
+down in [docs/peering.md](docs/peering.md) and §12 of the design note; nothing of it is built.
 
 ## What it does
 

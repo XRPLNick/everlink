@@ -16,6 +16,7 @@ the reasoning behind the design is in the [design note](design.html).
 | [Configuration](configuration.md) | Every key in `everlink.config.json`, its default and its effect — the numbers a peer sees in the `info` read request. |
 | [Troubleshooting](troubleshooting.md) | The errors and rejections you will meet, what they mean and what to do. |
 | [Glossary](glossary.md) | HotPocket, Evernode, ILP and Xahau terms used throughout. |
+| [Peering](peering.md) | A design, not yet built: how two clusters become each other's peers — a cluster as an ordinary peer once its nodes hold one threshold key, funded by a payment channel in each direction with claims riding on the packets, linked by signed inputs one way and a signed mailbox voted in as facts the other — what it exposes (a capped balance at a neighbour, nothing else), and what it does to the control posture. |
 | [Verify the mainnet run](proof.md) | The on-ledger evidence of the 3–6 September 2026 runs — the payment, the self-funding, the death of the second cluster and the third cluster's own renewals, three days running — and a decoded packet trace. |
 
 ## The model in one paragraph

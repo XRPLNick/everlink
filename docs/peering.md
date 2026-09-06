@@ -1,0 +1,391 @@
+# Peering: from a hub to a network
+
+*A design, not yet built. Written on 6–7 September 2026, while the fourth mainnet cluster
+waited for its unattended renewals, and revised twice as it was written: once after a review
+of the first draft found that its money model lent, and again after a review of the second
+found four ways in which the remaining exposure was larger than it claimed. Nothing here is in the code; everything
+here is meant to be built on top of the code as it is, changing as little as possible of what
+peers already do.*
+
+## Why
+
+Everlink today is a hub: one cluster, its peers, its account. Ryan Fugger's Ripple (2004) was
+the opposite shape — value moving along chains of bilateral relationships, nobody holding the
+whole thing — and Interledger kept that shape when it generalised it: connectors settle with
+each other bilaterally, packets cross many of them, each hop knows only its neighbours. A hub
+is where a network starts, not where it stops. The question is how two Everlink clusters — on
+different hosts, with different accounts, nobody holding a key to either — become each other's
+peers, so that Alice, who peers with cluster A, can pay Bob, who peers with cluster B, and A and
+B settle between themselves on Xahau by the same rules everything else already follows.
+
+The answer is short: **a cluster is just another peer, once it can sign as one key.** The
+design is one new primitive — a key held in shares by the nodes — one new mechanism between
+contracts — the link — and a payment channel where the first draft had a Payment.
+
+## A cluster as a peer: one key
+
+A peer today is an ed25519 key with a balance. It funds itself with claims on a payment
+channel it opened to the cluster's account, and it is paid out to a Xahau address. The one
+thing a cluster lacks in order to be exactly that is the key. The design note (§5) says why:
+the cluster deliberately has no single key, which is why its payouts are multisigned Payments
+rather than channel claims — and why the first draft of this design funded a cluster's
+balance at its neighbour with a Payment too. A Payment to another machine is a loan to it,
+though, and the section on settlement says why no rule can make it otherwise. So the design
+takes the step the note already named: **threshold Ed25519** — FROST, RFC 9591 — one public
+key whose signatures need a quorum of the nodes' shares, and verify under any Ed25519
+verifier: HotPocket, Xahau's payment channels, another cluster's core.
+
+- The shares live where each node's signer key already lives: on the node, outside consensus
+  state, never on the ledger. The nodes generate them among themselves (a distributed key
+  generation over NPL, each share encrypted to its node's signer key), and vote the public
+  key into state as a fact. Two of three nodes sign; one cannot, exactly as one cannot sign
+  for the account. Two nodes lost at once lose the key — and the account, which is the same
+  event.
+- The key is **replaced, not re-dealt, whenever a node leaves.** Shares cannot be revoked the
+  way a signer is struck from the signer list on the ledger: a host that once held a share
+  holds it for ever, and two hosts that held shares of one key at any time — one of them long
+  since replaced by Nomad — would be a quorum of that key for as long as it was accepted. So
+  every replacement makes a new key by a fresh generation, and what was signed with the old
+  one is retired with it (its channels close; below). The identity a neighbour keeps is the
+  cluster's *account*; the key is whatever the account's newest channel names, and a departed
+  host's share is a share of a key nobody accepts any more.
+- One key signs three things: **claims** on the channels the cluster opens to its neighbours;
+  **messages** to its neighbours; and, each round, the **mailbox** it keeps for each
+  neighbour. A host that reads its node's share holds one of three; two hosts that collude
+  are the cluster, on the ledger as here.
+
+With the key, the substitutions of the first draft collapse into the ordinary peer model:
+
+1. **Identity is the account, signing with the key.** Cluster A is a peer of cluster B under
+   A's current threshold key — one peer record like any other, kept by B under A's account
+   across the key's replacements, and the same at every neighbour.
+2. **Funding is a channel and its claims.** A opens a payment channel from its account to
+   B's — a multisigned `PaymentChannelCreate`, its `PublicKey` A's threshold key — and pays
+   for each packet with a claim signed by the key, cumulative, riding in the same message as
+   the Prepare. B's core credits it as it credits Alice's: the channel is in the channel fact
+   B already votes, the claim is verified against the channel's `PublicKey`, the difference
+   over the last claim is credited, and B redeems on the ledger at its threshold with the
+   multisigned `PaymentChannelClaim` it uses for everyone. One rule changes for everyone: a
+   channel is bound to the identity its `PublicKey` names when the channel fact first shows
+   it, and never to whoever presents its first claim. Today the first presenter binds a
+   channel and is credited, so a claim seen in passing — by the operator of the node it
+   crosses, in the clear — can be re-submitted under a smaller key in the same round and taken.
+   A cluster's claims travel inside entries signed by the key that owns the channel, which is
+   proof enough; an ordinary peer's first claim would carry the same proof, a signature by the
+   channel's key over the peer's HotPocket key. That fix belongs in the code before this
+   design does.
+3. **Payout is to the account.** What B owes A beyond A's claims — the refunds of packets B
+   rejected — is A's balance at B, paid out to A's account like any peer's to its address,
+   which A names with the `settle_to` every peer sends and which is the source of its channel
+   in any case. A cluster's withdrawal is paid whatever its size above the fee: a neighbour's
+   `minPayoutDrops` is a rule for people, and a cap set below it would otherwise wait for ever.
+
+Everything else is untouched: balances and holds, the fee, the payout threshold, pruning (a
+peer with money is never pruned), the last will (A's balance at B comes back to A's account),
+the hand-over (it goes to B's heir under A's key, which the heir's `everlink/inherit` scan
+accepts as it stands, a key being a key), the pool. Four things are not untouched: presence,
+the two limits meant for strangers, the booking of a neighbour's payout when it lands, and the
+timing of a wind-down — each is listed where it arises below.
+
+## The link between two contracts
+
+The one genuinely new mechanism is how a message gets from one contract to another. A
+HotPocket contract cannot deterministically open a connection; only users can talk to it. And
+a contract does not stay up between rounds: HotPocket starts the contract process for each
+round and ends it after, which is why the bridge connects to Xahau afresh every round (about
+350 ms) rather than keeping a socket — and why a node cannot sit on a connection waiting for
+another cluster's outputs. So the link is built from the primitives the design already trusts
+— **inputs from users**, **read requests answered from state**, **facts voted by nodes** —
+and from the key.
+
+- **A → B: an outbox, signed by the key, carried by anyone.** A's core puts each outgoing
+  message for B — a Prepare with its claim, an acknowledgement, a `withdraw` — into an
+  outbox in its state, numbered per neighbour. After every round A's bridge signs the
+  entries not yet acknowledged with the key, over B's account, the number and the body. Then
+  every node of A connects to a node of B as a HotPocket user under a throwaway key, submits
+  them, and disconnects. The carrier is transport: B's core checks the entry's own signature,
+  takes it as A's if it verifies under A's key and the number is new, processes it once, and
+  ignores who delivered it — no peer record, no nonce to coordinate, as everpocket's cluster
+  messages are kept out of the peer table today. An entry is retransmitted every round until
+  B's mailbox acknowledges its number, so a node of B being unreachable for a round costs a
+  round, not the packet.
+- **B → A: a mailbox, signed each round, read as a fact.** B keeps a mailbox for A in its
+  state — the Fulfill or Reject for each of A's packets, the numbers it has received, its
+  totals for A over the packets both sides have acknowledged (claimed, spent, refunded) with
+  B's round number, a `successor` notice — bounded, each entry living as long as the packet it
+  answers. After every round B's bridge signs the mailbox's digest with B's key, and any node
+  of B answers a read request with the mailbox and that signature. Every round, A's nodes
+  read it — each from a different node of B, by rotation — verify the signature, and vote what
+  they read into A's next round as a fact, the newest validly signed round winning, by the
+  same door the account balance and the lease fact use. A node of B can serve a stale
+  mailbox; it cannot invent one. A acknowledges what it has taken in its next message, and B
+  prunes by that and by expiry.
+
+What leaves a cluster is an agreed, signed output; what enters is a signed input at one end
+and a signed, voted fact at the other. No node of either cluster can invent a message;
+forging one takes a quorum of the other cluster, which is to say the other cluster. That is
+the property the whole design is built around, and it costs one round of latency per direction
+per cluster.
+
+Signing has its own rules, because the process dies every round. A FROST signature takes two
+exchanges among the signers — commitments, then shares — or one, when each node has sent
+commitments for later use a round ahead, which is how the batch of a round is signed in one.
+A commitment's nonce is used once or the share leaks, so each node marks a nonce spent on its
+own disk before the commitment leaves it. The signatures themselves are kept beside the
+shares, outside consensus state: a node that missed an exchange carries nothing that round and
+forks nothing, and a node of B serves its mailbox's signature from its own files, as the
+diagnostics are served today. The vote on what A's nodes read is reduced per field, in a fixed
+order, from the votes received, under the timeout rule of the facts vote — a node that misses
+the vote takes nothing that round, as today.
+
+Two books, and no drift. A's own record of its money at B — claimed, spent, refunded — is A's,
+kept by A's core as it forwards and as B's answers arrive; every message between the two is
+numbered and acknowledged, so over the packets both have acknowledged the two records are
+equal or one of them is lying. B's totals, read with the mailbox, carry B's round, are applied
+only when newer than the last, and **never change A's record**: they corroborate it or they
+do not. Any difference is a mismatch, and on a mismatch A stops routing through B, asks for
+its balance back (below), and closes the channel; the ledger then says who was right. There is
+no such thing as a lower balance that A accepts as drift, because that acceptance is exactly
+what a lying neighbour would farm.
+
+## Addresses
+
+A cluster's ILP prefix becomes `g.everlink.<account>` — its master account, unique and
+verifiable on the ledger — and its peers' addresses `g.everlink.<account>.<key>`. ILDCP tells
+every peer its own address, so clients adapt without being told. Routing is by prefix: a
+packet for `g.everlink.<X>.…` goes to our own peer with that key if X is us, to cluster peer X
+if we have a channel to it, and is rejected `F02` otherwise.
+
+## Settlement: a channel per neighbour, a claim with every packet
+
+A can forward to B only what A has paid for at B, the rule every peer lives under, and it
+pays the way every peer pays: by claim. The channel A opens to B holds A's **float** —
+`peerFloatDrops`, 2 XAH say — on the ledger, in A's channel, in A's name. Each Prepare A
+forwards carries a claim for as much of the channel as A has spent so far; the money reaches
+B's account only when B redeems, and only up to what A's key signed. A tops the channel up
+with a multisigned `PaymentChannelFund` when less than half of it is unclaimed, and opens it
+in the first place only when it first has a packet for B — an intent like a lease renewal,
+voted and co-signed, paid from the pool's liquid value and never below the operating reserve.
+A neighbour nobody sends anything through costs nothing, not even a channel.
+
+What this does to the risk is the point of the revision. Money in a channel is not at the
+neighbour's mercy: B can take what A's claims say and nothing more, and when A closes the
+channel — on a wind-down, a hand-over, an idle eviction, a mismatch — the unclaimed remainder
+returns to A's account after the settle delay by the ledger's rule, whether B is alive, dead
+or lying. A neighbour that dies fast, the one case the first draft could not cover, takes
+nothing of the float. What remains exposed is smaller, and named:
+
+- **What A has signed for and B has not yet answered.** A claim is money the moment it is
+  signed: a lying B can deliver a packet, keep the claim that paid for it, and show A a Reject,
+  so that A refunds Alice and believes B still holds the money as A's balance. Every such lie
+  is bounded by what A had signed for and not yet seen answered, and A bounds that *before*
+  signing: the claims it has made beyond the totals B last corroborated never exceed
+  `neighbourBalanceCapDrops` (a quarter of the float, say). The cap is at once the most a
+  neighbour's lie can be worth and the most that can be in flight to it — the cap every
+  three rounds or so, which is the throughput ceiling of a neighbour, and the operator's to
+  set.
+- **A's balance at B** — the refunds of packets B rejected, which B holds against A's next
+  claim. In honest operation the next packet spends it and it stays near zero; only lies make
+  it grow. Past the cap A asks B to pay it out — a `withdraw` in the outbox, B's ordinary
+  payout to A's account, an observed fact when it lands, which A's bridge books by scanning
+  its own account's incoming Payments from the few accounts it has channels to, as the heir
+  books its predecessor's hand-over today — and routes nothing more through B until it has.
+  A payout B refuses, or totals B cannot corroborate, end the peering: A closes the channel,
+  its remainder comes home, and the loss is at most the cap, once. The honest-quorum
+  assumption that peers make about a cluster's nodes, a cluster now makes about its
+  neighbour's nodes, to that amount.
+- **B's unredeemed claims** — the mirror image, B's exposure to A, bounded by B's
+  `redeemThresholdDrops` and backed by the channel: an owner closing a channel must wait the
+  settle delay, and B accepts claims only from channels with `minSettleDelaySec` or more, as
+  from anyone.
+
+The pool's accounting gains two lines, shown by `pool` and `info`: the channels' unclaimed
+remainders, taken from the channel fact — money on the ledger, as hard as the account's — and
+the balances at neighbours, at A's own record, capped, the soft part. Neither counts as
+liquid, so the limit on what providers may sell at once is untouched. The intents that open,
+fund and close channels carry the intent memo and are reconciled like payouts, with the
+channel fact as the final word on whether they landed; they move an asset and settle no
+liability, and are excluded from the liabilities as a bequest is. The money page would gain
+one paragraph: floats are paid from the liquid value, never from peers' money; the pool's
+assets include the channels at the ledger's word and the balances at neighbours at the
+cluster's own, up to the cap; and the providers' new risk is a neighbour that lies, at most
+the cap per neighbour, at most `maxClusterPeers` neighbours.
+
+There is no reciprocity and no bond. B's channel to A is B's own affair, opened when B first
+has a packet for A, and the two directions do not depend on each other. A cluster that wants
+no exposure at all sets `maxClusterPeers` to `0`: it opens no channels, keeps no balance
+anywhere, and still delivers for any cluster that opens a channel to it — riskless, since the
+money is in the channel and the claims are signed.
+
+**Why not a Payment.** The first draft prepaid a float by Payment and made floats reciprocal,
+so that a neighbour who vanished with ours left its own behind. That cannot be made to work,
+and the reason is worth a sentence: money at a neighbour that the neighbour may spend is a
+loan to the neighbour, however it is labelled, and the only money of theirs that covers our
+loan is money of theirs we forbid them to spend — so if both sides are to be covered, neither
+can spend, and if either can spend, the other lends. Collateral, netting and lazy reciprocity
+move the loan around; only the ledger holding the money removes it, and a channel is the
+ledger holding it. The price is the key.
+
+## Peering: declared by the channel, nobody's permission
+
+Two clusters become peers with one transaction and no person. A's channel to B is A's
+declaration: its `Account` is A's account, and so A's identity, A's prefix and A's home; its
+`PublicKey` is the key A signs with. The endpoints of A's nodes are in A's account's `Domain` field — set by a
+multisigned `AccountSet` when the cluster starts and again when Nomad replaces a node, a
+cluster's phone book, readable by anyone from `account_info`. B sees the new channel in the
+channel fact it already votes, reads the source's account once, and, finding a `Domain` that
+names Everlink endpoints, records the channel's owner as a cluster peer with the channel's
+`PublicKey` for its key — a later channel from the same account with a new key replaces the
+key, not the peer. From then on A's messages reach B's core under A's key, and B's
+answers wait in a mailbox for A. B opens no channel in return; it opens one when it has
+something to send. A declaration from an account is as authentic as the account, and a
+cluster's channel is as authentic as its signers. A neighbour that finds an endpoint dead reads
+the cluster's `info`, which lists them, from any endpoint still alive, and the `Domain` when
+it changes.
+
+**Presence.** Three places in the core equate a peer with a HotPocket user connection, and a
+cluster peer is never connected: it submits and leaves. So a cluster peer is *present* while
+its channel is open and its mailbox was read within a few rounds — a voted fact — and is
+exempt from the sweep that refunds a disconnected peer's packets; its outputs go to its
+mailbox instead of a connection; and the limits meant for a stranger who is one person —
+`maxPendingPerPeer`, the probe credit — do not apply to a neighbour, which has prepaid by
+claim and carries the packets of many. A neighbour's limit is its channel.
+
+**Admission.** Anyone may open a channel to a cluster and be its neighbour inbound. That costs
+the cluster a peer record, bounded by `maxPeers` and pruned by idleness like any other, and
+nothing else, since inbound traffic is paid for by claim. Outbound — the cluster's own money —
+is opened only on demand, at most `maxClusterPeers` channels, and the idlest is closed when a
+new neighbour is wanted and the slots are full, its remainder coming home after the settle
+delay. A wallet with a WebSocket server can pretend to be a cluster and gains from it nothing
+but a slot: the channel to it stays the cluster's, and what such a fake could take is the cap,
+once, by lying about packets that the cluster's own peers sent to the fake's. A
+cluster that wants more than that before it opens a channel can ask the ledger for what a
+wallet cannot fake cheaply — a signer list of three or more, Evernode lease tokens owned by the
+account — and the rule is worth adding the day a stranger asks.
+
+The steward is not involved; the steward's one message stays the heir. Closing a peering is an
+act of the rule — idleness, a mismatch, a wind-down — not of a person, and no defensive
+`unpeer` message is needed, since a cluster's channel is closed by the cluster and its
+neighbour's balance is capped. Nobody chooses a cluster's neighbours; demand does, on both
+sides.
+
+A neighbour's succession carries over by itself. B's `successor` notice arrives in the mailbox
+and enters as a fact with the heir's account; A's balance at B goes to the heir under A's key
+by the hand-over that exists; A closes its channel to B — the heir is not its destination — and
+opens one to the heir when it next has a packet for it. A's own succession does the reverse in
+the notice period: A closes its channels, their remainders come home, and A's bequest carries
+them to its heir with the rest. The heir has its own key and its own account and declares
+itself afresh, as it does to every peer through ILDCP.
+
+Closing a channel has a clock, and the clock is the fourth thing that changes. The owner of a
+channel cannot take its money back at once: its close sets an expiry one settle delay out —
+an hour, the neighbour's `minSettleDelaySec`, since a shorter delay would not be accepted —
+and the money returns to the owner's account when the expired channel is closed after that,
+by anyone. An honest neighbour does not make us wait: told of our wind-down or hand-over in
+the outbox, its rule closes the channel from the destination's side at once, for 60 drops,
+and the remainder is home in a round. The delay is for the other kind of neighbour, and it
+means a cluster with open channels must begin a wind-down at least a settle delay and a
+margin before its hosting ends — `lastWillSec` rises from half an hour to ninety minutes when
+any channel is open, taking an hour from the renewals' window of attempts — and closes its
+channels as the first intents of a wind-down, before anything is paid out, so that a
+remainder never comes home to an account that can no longer sign. The notice period of a
+hand-over is already an hour, and needs the same margin. A key's replacement closes channels
+the same way, and opens the new ones from the pool as the old remainders return: a node's
+replacement costs a neighbour pair an hour of double float, or an hour without the route,
+whichever the pool can afford.
+
+## A payment across two clusters
+
+Alice peers with A, Bob with B, and A has a channel to B.
+
+| Round | Where | What happens |
+|---|---|---|
+| *n* | A | Alice's Prepare arrives. A holds her funds, takes its fee, and puts a smaller Prepare with an earlier expiry in the outbox for B, with a claim covering it. A's nodes sign the batch and submit it. |
+| *n+1* | B | The message is in. B credits the claim, deducts the packet from A's balance, takes its fee, and forwards to Bob. |
+| *n+2* | B | Bob's Fulfill arrives. B credits Bob and puts the Fulfill in A's mailbox; B's nodes sign the mailbox. |
+| *n+3* | A | A's nodes have read the mailbox; the Fulfill enters as a voted fact. A releases Alice's hold, keeps its fee, and answers Alice. |
+
+Four rounds — about twelve seconds at three-second rounds, per packet — against two inside one
+cluster. The expiry a cluster shaves off a packet bound for a neighbour must cover the mailbox:
+not one window but a window plus two rounds and an allowance for the two clusters' clocks,
+which are two consensus clocks and agree only roughly — `clusterHopWindowMs`, twelve seconds
+say, in place of `minExpiryWindowMs`. B stops honouring Bob's Fulfill at the expiry A gave it,
+by B's clock; A honours the mailbox's Fulfill until Alice's expiry, by A's; the shave makes the
+second later than the first, so a Fulfill B accepted always reaches A in time, and is never
+both charged to A's float and refunded to Alice. STREAM's default thirty-second packet timeout
+holds two clusters and no more; clients that expect to cross more should send sixty-second
+packets, the longest the connector holds anything (`maxHoldMs`). A STREAM payment is many
+packets, so a payment across two clusters takes minutes, not seconds; each cluster keeps its
+own fee, and the amount shrinks at every hop, as Interledger intends.
+
+## Beyond neighbours (later)
+
+The first version routes only to direct neighbours: two-cluster paths, Alice → A → B → Bob.
+Longer paths need B to tell A what lies beyond B — route announcements — and announcements are
+cheap to fake. The damage is bounded (a false route cannot fulfil, since the fulfilment needs
+the receiver's preimage; it can only swallow packets until they expire, a denial of service),
+but it is damage. The honest bond is the channel: B may announce C to A only while B keeps an
+open channel to C, and A believes the announcement only as far as the ledger shows that channel
+— a route exists exactly where money already does, along the whole path, and anyone can ask
+the ledger whether it does. That is Fugger's picture, and it falls out of the same rule.
+
+## What it does to the control posture
+
+Nothing anyone would have to explain to a regulator changes. No party can move a user's
+funds; the clusters move only their own money, and even that only into channels in their own
+name, spent by claims and returned by the ledger. Nobody lends: not the connector to a peer,
+not a cluster to a cluster. The one exposure is the capped balance at a neighbour, and it
+belongs in the money page next to the probe credit as the second bounded amount the connector
+can be made to lose. Nobody chooses a cluster's neighbours. The providers of a pool bear one
+new risk — a neighbour that lies, capped per neighbour and in number, visible in the
+configuration and in `pool`. One correction to §8 of the design note came out of reviewing
+this and is not about peering: its table said there is no admin message in the protocol, and
+there is one, the steward's naming of an heir; the note now says so.
+
+## Costs and open questions
+
+- The key: threshold Ed25519 among the nodes — generation, signing with nonces that survive a
+  process that dies every round, a fresh key on every replacement, tests against RFC 9591's
+  vectors — is a thousand lines of careful cryptography and as many of tests, and the largest
+  single piece of work in this design. It pays twice: the same key signs claims on channels to
+  ordinary peers, making their payouts instant and fee-free (the note's open item on outbound
+  channels), and it is what makes a cluster an ordinary peer rather than a special case. Five
+  nodes and a threshold of three would raise the price of collusion; the key's rules are the
+  same.
+- Latency: two rounds per cluster per direction; a packet across *k* clusters takes 2*k*
+  rounds each way, and each cluster hop shaves twelve seconds off its expiry.
+- Resources: every round, every node submits to one node of each neighbour and reads one
+  mailbox — at most `maxClusterPeers` connections, in parallel with each other and with the
+  ledger, under their own budget, so a neighbour that does not answer costs that neighbour's
+  facts for the round and never the ledger's. A vote carries the mailbox's bodies (one
+  neighbour's Fulfills and Rejects for a round, kilobytes), bounded per neighbour per round;
+  what does not fit waits a round. Signing is one exchange over NPL per round for the round's
+  batch.
+- Liveness: a neighbour that cannot be reached gets its packets rejected (`T01`); its channel
+  waits. A cluster with one node down still speaks and signs (2 of 3); with two down it can do
+  neither, which is consistent.
+- Discovery: the ledger is the registry — a cluster is an account whose `Domain` names
+  Everlink endpoints, its neighbours are the channels to and from that account, and a client
+  that wants to know which clusters peer with which can read them; a cluster's `info` lists
+  its neighbours and their endpoints.
+- Assets: floats are XAH; a neighbour on another asset is the multi-asset question, not this
+  one.
+- Fees and reserve: a channel costs 60 drops to open, to fund and to close, holds 0.2 XAH of
+  the account's reserve while it is open, and the neighbour's redemptions cost it 60 drops at
+  its threshold; a busy neighbour pair costs each side a few hundredths of a XAH a day, paid
+  from the pool like every transaction of the cluster's own. Claims are free. A neighbour can
+  close our channel to it whenever it likes, for 60 drops, and our remainder comes home at
+  once — a cheap way to drop our route, which a neighbour that keeps doing it earns for good:
+  we stop opening channels to it.
+- The prefix change (`g.everlink.<account>.<key>`) is the only thing existing peers would
+  notice, and ILDCP hands it to them.
+- Open: whether a mailbox should carry packet data at all, or only preimages and codes with
+  the data fetched by the side that acknowledges; and how much of a neighbour's `info` to
+  believe before its channel is on the ledger (nothing that moves money).
+
+What would prove it: threshold signing in the simulator first, then a mainnet cluster paying
+an ordinary peer through an outbound channel, which is worth having on its own; then two
+clusters on one mock ledger in the simulator (the succession test already has that), Alice at
+one paying Bob at the other, a channel opening on demand, claims riding with packets, the
+balance cap forcing a payout, and the channel coming home through a last will; then on
+mainnet between two clusters that both run it — the heir of the present one and one more.
