@@ -160,32 +160,26 @@ Outputs: `ilp`, `claim_ack`, `payout {submitted|validated|failed}`, `last_will`,
 
 ## Known gaps
 
-* Liquidity providers have made one round trip on mainnet and the rest in the simulator, and
-  the pool is capped at 20 XAH on the mainnet deployments: the bargain — fee income against a
-  machine's costs and bugs — is unaudited, and a share is worth exactly what the pool is,
-  nothing guaranteed.
-* Single asset (XAH). Multi-asset routing needs per-asset ledgers and a rate source.
-* One channel per peer direction is assumed; channel key rotation is not handled.
-* everpocket's own bookkeeping (`transactions.json`) is written from unvoted ledger queries.
-* A cluster that dies fast takes the account with it. With the master key retired, nothing but
-  the nodes' signer keys can move funds. The last will covers the slow death — leases that cannot
-  be renewed — by paying everyone out while a quorum can still sign; it cannot cover all nodes
-  lost inside one half hour, or a bug that stalls consensus. Succession is the upgrade path —
-  a newer cluster inherits the balances, the treasury and the homeless — but the cluster
-  running on mainnet today predates it and cannot be succeeded; only the next one can, and
-  succession itself has run only in the simulator. An heir that runs bad code is not something
-  the predecessor can detect, which is why an heir is meant to have lived for days before it is
-  named and why its build hash travels with the name.
-* Staying alive is not yet proven. Two mainnet clusters renewed leases on their own and both
-  died at a later renewal; the second one's failure is diagnosed only by inference, because
-  its diagnostics kept a minute of history. The rebuilt loop (one node per round, most urgent
-  first, per-node backoff, full history) has renewed a mainnet cluster's three leases three
-  times: at start-up with a person watching, and on each of the next two days with nobody
-  watching. Two unattended renewals are two days, not yet a habit.
-* Deployment is not reliable: the tenth mainnet deployment — the ninth's procedure on the
-  hour's best-ranked hosts — never formed a mesh, for reasons the tooling cannot see, while the
-  eleventh, on the ninth's hosts, came up at once ([deploy/testnet/README.md](deploy/testnet/README.md#tenth-deployment-1730-utc-4-september-the-mesh-never-formed)).
-* Peers' HotPocket identities are their account at the connector: lose the key, lose the credit.
+* **Staying alive is two days old.** Two earlier mainnet clusters died at a renewal; the rebuilt
+  loop has renewed a cluster's three leases three days running, twice with nobody watching. Not
+  yet a habit.
+* **Succession has run only in the simulator.** It is the upgrade path — the heir inherits the
+  balances, the treasury and the homeless — but it has not been exercised on mainnet, and the
+  predecessor cannot tell good code from bad: an heir is named by build hash after living on its
+  own for days. The third mainnet cluster predates succession and can only end by its last will;
+  the fourth has a steward.
+* **A fast death is not covered.** The last will pays everyone out while a quorum can still sign,
+  which handles leases that cannot be renewed; it cannot handle every node lost inside a half
+  hour, or a bug that stalls consensus. With the master key retired, nothing else can move funds.
+* **The pool is unaudited and small.** One round trip on mainnet, the rest in the simulator;
+  capped at 20 XAH. A share is worth exactly what the pool is, nothing guaranteed.
+* **Deployment is not reliable.** One deployment on the hour's best-ranked hosts never formed a
+  mesh, for reasons the tooling cannot see; the same procedure on known hosts came up at once
+  ([why](deploy/testnet/README.md#tenth-deployment-1730-utc-4-september-the-mesh-never-formed)).
+* **Single asset, single channel.** XAH only (multi-asset needs per-asset ledgers and a rate
+  source); one channel per peer direction, no channel key rotation.
+* **everpocket's own bookkeeping** (`transactions.json`) is written from unvoted ledger queries.
+* **Your key is your account.** Lose the HotPocket key, lose the credit; there is no one to ask.
 
 ## License
 
