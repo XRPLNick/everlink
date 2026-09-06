@@ -25,7 +25,10 @@
     "lastWillReserveDrops": "3000000",
     "lastWillGraceRounds": 100,
     "leaseExtendAheadMoments": 2,
-    "leaseExtendMoments": 24
+    "leaseExtendMoments": 24,
+    "stewardKey": null,
+    "successionNoticeSec": 604800,
+    "predecessorAddress": null
   },
   "xahau": {
     "enabled": true,

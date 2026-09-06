@@ -346,3 +346,98 @@ test('leaseDeadline: when the signer quorum loses its hosting — never later th
   // A node that left the SignerList is not counted, and does not make the record incomplete.
   assert.equal(lease({ nodes: [...nodes, { pubkey: 'edZ', signerAddress: 'rZ' }], signerList: list(2, { rA: 1, rB: 1, rC: 1 }), baseIdx: base }).lease.deadlineMs, at(5));
 });
+
+test('inheritance scan: only the predecessor\'s successful XAH payments to us that carry a peer key, from a little before the last agreed point', async () => {
+  const { MockXahau } = require('../sim/mock-xahau');
+  const { inheritMemo, bequestMemo } = (() => { const c = require('../contract/src/core/connector'); return { inheritMemo: (id, peer) => [{ Memo: { MemoType: c.MEMO_TYPE, MemoData: Buffer.from(id).toString('hex') } }, { Memo: { MemoType: c.INHERIT_MEMO_TYPE, MemoData: Buffer.from(peer).toString('hex') } }], bequestMemo: (id) => [{ Memo: { MemoType: c.MEMO_TYPE, MemoData: Buffer.from(id).toString('hex') } }, { Memo: { MemoType: c.BEQUEST_MEMO_TYPE, MemoData: Buffer.from('treasury').toString('hex') } }] }; })();
+  const mock = new MockXahau();
+  const PRED = 'rPredecessorAccount11111111111111'; const ME = 'rHeirAccount1111111111111111111111'; const OTHER = 'rSomeoneEse111111111111111111111';
+  const PEER = `ed${'a'.repeat(64)}`;
+  mock.fund(PRED, 100_000_000n); mock.fund(OTHER, 10_000_000n); mock.fundEvr(PRED, 5);
+  const pay = (from, amount, memos, key) => mock.submitMultisigned({ TransactionType: 'Payment', Account: from, Destination: ME, Amount: amount, Fee: '12', Memos: memos }, key);
+  const t1 = pay(PRED, '400000', inheritMemo('p1', PEER), 'k1');           // counts
+  mock.close();
+  pay(OTHER, '400000', inheritMemo('p2', PEER), 'k2');                       // someone else: no
+  pay(PRED, '5000', bequestMemo('b1'), 'k3');                                // a bequest: no peer
+  pay(PRED, { currency: 'EVR', issuer: mock.evrIssuer, value: '5' }, inheritMemo('p3', PEER), 'k4'); // not XAH: no
+  pay(PRED, '1000', inheritMemo('p4', 'not-a-key'), 'k5');                   // no valid key: no
+  mock.close();
+  const t2 = pay(PRED, '600000', inheritMemo('p5', PEER), 'k6');           // counts
+  mock.close();
+  const failed = mock.submitMultisigned({ TransactionType: 'Payment', Account: PRED, Destination: ME, Amount: '999999999999', Fee: '12', Memos: inheritMemo('p6', PEER) }, 'k7'); // tecUNFUNDED: no
+  mock.close();
+  assert.notEqual(failed.resultCode, 'tesSUCCESS');
+  const xrpl = {
+    xrplApi: { ledgerIndex: mock.ledgerIndex },
+    xrplAcc: { getAccountTrx: async (minLedger) => mock.accountTx(ME, minLedger === -1 ? 0 : minLedger) },
+  };
+  const bridge = new XahauBridge({ masterAddress: ME, evrIssuer: mock.evrIssuer, predecessorAddress: PRED, evp: {} });
+  const first = await bridge._inherited(xrpl, { inheritance: { scannedTo: 0, credited: {} } });
+  assert.deepEqual(first.inherited.map((i) => [i.peer, i.amount, i.hash]).sort(), [[PEER, '400000', t1.hash], [PEER, '600000', t2.hash]].sort());
+  assert.equal(first.scannedTo, mock.ledgerIndex);
+  // From a later point: only what falls inside the rescan window before it.
+  const later = await bridge._inherited(xrpl, { inheritance: { scannedTo: mock.ledgerIndex + 100, credited: {} } });
+  assert.deepEqual(later.inherited, []);
+  const mid = await bridge._inherited(xrpl, { inheritance: { scannedTo: 12, credited: {} } }); // 12 - 10 = 2: the first payment (ledger 2) still in the window
+  assert.deepEqual(mid.inherited.map((i) => i.hash).sort(), [t1.hash, t2.hash].sort());
+});
+
+test('reconciliation ignores memos that are not live payouts (redemptions, closes, settled payouts, strangers) instead of choking on them', async () => {
+  const { MockXahau } = require('../sim/mock-xahau');
+  const { intentMemo } = require('../contract/src/core/connector');
+  const mock = new MockXahau();
+  const ME = 'rHeirAccount1111111111111111111111'; const PEER_ADDR = 'rPeerAddress111111111111111111111'; const STRANGER = 'rStranger1111111111111111111111111';
+  mock.fund(ME, 100_000_000n); mock.fund(STRANGER, 10_000_000n);
+  const state = { payouts: { p9: { peer: 'edX', amount: '400000', destination: PEER_ADDR, tag: null, status: 'planned', txHash: null, lcl: 1, plannedLedger: 1 } } };
+  mock.submitMultisigned({ TransactionType: 'Payment', Account: ME, Destination: PEER_ADDR, Amount: '1', Fee: '12', Memos: intentMemo('p1') }, 'k1'); // a payout long settled and gone from state
+  mock.submitMultisigned({ TransactionType: 'Payment', Account: STRANGER, Destination: ME, Amount: '1', Fee: '12', Memos: intentMemo('p9') }, 'k2'); // a stranger writing our memo
+  mock.submitMultisigned({ TransactionType: 'Payment', Account: ME, Destination: PEER_ADDR, Amount: '400000', Fee: '12', Memos: intentMemo('r3') }, 'k3'); // a memo of another kind
+  const real = mock.submitMultisigned({ TransactionType: 'Payment', Account: ME, Destination: PEER_ADDR, Amount: '400000', Fee: '12', Memos: intentMemo('p9') }, 'k4');
+  mock.close();
+  const xrpl = { xrplApi: { ledgerIndex: mock.ledgerIndex }, xrplAcc: { getAccountTrx: async (minLedger) => mock.accountTx(ME, minLedger === -1 ? 0 : minLedger) } };
+  const bridge = new XahauBridge({ masterAddress: ME, evrIssuer: mock.evrIssuer, evp: {} });
+  const out = await bridge._reconcile({ lclSeqNo: 5 }, xrpl, state);
+  assert.deepEqual(out, [{ id: 'p9', hash: real.hash, resultCode: 'tesSUCCESS' }]);
+});
+
+test('inheritance scan under a dust flood: a page-filling ledger is read whole and the scan moves on, so a later hand-over payment is still found', async () => {
+  const { MockXahau } = require('../sim/mock-xahau');
+  const c = require('../contract/src/core/connector');
+  const inheritMemo = (id, peer) => [{ Memo: { MemoType: c.MEMO_TYPE, MemoData: Buffer.from(id).toString('hex') } }, { Memo: { MemoType: c.INHERIT_MEMO_TYPE, MemoData: Buffer.from(peer).toString('hex') } }];
+  const mock = new MockXahau();
+  const PRED = 'rPredecessorAccount11111111111111'; const ME = 'rHeirAccount1111111111111111111111'; const FLOOD = 'rFooder111111111111111111111111111';
+  const PEER = `ed${'b'.repeat(64)}`;
+  mock.fund(PRED, 100_000_000n); mock.fund(FLOOD, 100_000_000n);
+  mock.close(); mock.close(); // ledger 3
+  for (let i = 0; i < 1200; i++) mock.submitMultisigned({ TransactionType: 'Payment', Account: FLOOD, Destination: ME, Amount: '1', Fee: '12' }, `dust${i}`);
+  mock.close(); // the flood validates in ledger 4
+  const real = mock.submitMultisigned({ TransactionType: 'Payment', Account: PRED, Destination: ME, Amount: '700000', Fee: '12', Memos: inheritMemo('p1', PEER) }, 'real');
+  mock.close(); // ledger 5
+  mock.close(); mock.close(); // 7
+  const calls = [];
+  const xrpl = {
+    xrplApi: {
+      ledgerIndex: mock.ledgerIndex,
+      getAccountTrx: async (address, o) => {
+        calls.push({ min: o.ledger_index_min, max: o.ledger_index_max, limit: o.limit });
+        const all = mock.accountTx(address, o.ledger_index_min === -1 ? 0 : o.ledger_index_min).filter((t) => o.ledger_index_max === -1 || t.ledger_index <= o.ledger_index_max);
+        return o.limit ? all.slice(0, o.limit) : all;
+      },
+    },
+    xrplAcc: { getAccountTrx: async () => { throw new Error('not used when the api pages'); } },
+  };
+  const bridge = new XahauBridge({ masterAddress: ME, evrIssuer: mock.evrIssuer, predecessorAddress: PRED, evp: {} });
+  const st = { inheritance: { scannedTo: 0, credited: {} } };
+  const s1 = await bridge._inherited(xrpl, st);
+  assert.deepEqual(s1.inherited, [], 'the first page is all flood');
+  assert.equal(s1.scannedTo, 4, 'the flooded ledger was read whole and is done with');
+  assert.equal(calls[calls.length - 1].limit, undefined, 'read whole');
+  st.inheritance.scannedTo = s1.scannedTo;
+  const s2 = await bridge._inherited(xrpl, st);
+  assert.deepEqual(s2.inherited.map((i) => [i.peer, i.amount, i.hash]), [[PEER, '700000', real.hash]], 'the real payment behind the flood is found');
+  assert.equal(s2.scannedTo, 5, 'one ledger at a time while the flood keeps filling the page from the rescan window');
+  st.inheritance.scannedTo = s2.scannedTo;
+  const s3 = await bridge._inherited(xrpl, st);
+  assert.equal(s3.scannedTo, 6);
+  assert.deepEqual(s3.inherited, []);
+});

@@ -98,6 +98,9 @@ a round, in the same order on every node.
 The mainnet run's payout: 0.996499 XAH to Bob, 3 signers, fee 60 drops, ledger 25,528,756 —
 see [proof.md](proof.md).
 
+A withdrawal that the ledger rejects (a wrong address, an account below its reserve) is refunded
+and tried again after the backoff without a new `withdraw`; a new `settle_to` resets the backoff.
+
 ## Closing a channel
 
 Ask Xahau to close (`PaymentChannelClaim` with `tfClose` from your side). The connector, as the
@@ -188,6 +191,76 @@ where to send; it cannot pay out more than is on the ledger (a shortfall is defe
 with the cluster if nothing arrives); and it cannot run if the cluster dies faster than its clock
 can see. Set a payout address early — it is where your money goes when the connector cannot ask
 you.
+
+## Succession: the heir
+
+A running cluster cannot be upgraded — there is no admin key, and the code every node executes
+is the code it was deployed with. What it can do is be **succeeded**: hand everything it holds
+to a newer cluster, in a way that never puts a peer's money anywhere a person chose. The whole
+mechanism is one message, from one key, and its effect is deferred by a notice period.
+
+The **steward** is a HotPocket user key named in the cluster's configuration (`stewardKey`; on
+the mainnet deployments, the key the deployer uploaded the contract with). It can send the
+cluster exactly one thing: `succeed`, naming the **heir** — the heir's Xahau account, the
+endpoints of its nodes, and the SHA-256 of the code it runs (which the heir reports itself in
+its `info`). Nothing else the steward sends is any different from any other peer's message: it
+cannot move money, change a parameter, or shorten what follows. Without a `stewardKey` the
+cluster cannot be succeeded at all, and its end is the last will.
+
+1. **Notice.** The cluster tells every connected peer (`successor … phase: "announced"`), shows
+   the heir in `info`, and carries on exactly as before for at least `successionNoticeSec`
+   (seven days by default; the steward may ask for longer, never for less). Anyone who does not
+   want to follow withdraws (`settle_to` + `withdraw`) in that time; anyone who does need do
+   nothing. The steward may take the name back (`succeed … cancel: true`) or name a different
+   heir, which starts the notice again. Naming is refused while the last will is running: the
+   notice has to be given while all is well.
+2. **Hand-over.** When the notice has been served, the cluster stops taking money in (Prepares
+   get `F02 connector has handed over to its successor at …`, claims `claim_ack … reason:
+   connector has handed over`), redeems every channel whatever the amount, and then pays:
+   - every peer's balance above `lastWillMinDrops` **to the heir's account**, as a Payment
+     carrying that peer's public key in an `everlink/inherit` memo — the heir credits it to the
+     same key, so a peer keeps its balance without lifting a finger (see below);
+   - a peer that asked to `withdraw` and named an address, **to that address**, as it asked
+     (four transactions per round, peers in key order; payouts made this way say `inherit: true`
+     and `to`);
+   - a peer the heir keeps refusing (three rejected payments in a row) is tried at its own
+     payout address or channel owner instead, and the heir again after that; none of these
+     failures counts against the address's ordinary payout record.
+   Then the treasury follows, in three payments tagged `everlink/bequest`: the EVR, less a few
+   moments of hosting for every node (the renewals keep running until the XAH is through), the
+   XAH down to the ledger's own reserve for the account and the fee, and finally the EVR that
+   was held back. Should the ledger want more kept than the configured reserve, the XAH is sent
+   for a little less each attempt (0.1 XAH) rather than for ever; should the heir be unable to
+   receive EVR (no trust line), it is left behind after five tries. Then the hand-over is
+   **done**: nothing more is renewed, the leases run out, and the cluster answers `info` with
+   the heir's address until its hosts reclaim it. Money that arrives after that — a channel
+   pushed on-ledger, a late payment — is handed over the same way, the fee coming out of it.
+   While nothing has yet reached the heir, the steward can still take the name back, and the
+   cluster returns to normal with the balances refunded; once a single payment has, it cannot.
+3. **If the last will fires first** — the hosting lapsing while an heir is named — the
+   hand-over starts at once rather than at the end of the notice, but with the last will's
+   promise kept: a peer with a payout address or a channel owner is paid **there**, as the last
+   will would have; only a peer with neither, whose money the last will could not have
+   delivered, goes to the heir, and it is given a hundred rounds after the notice to name an
+   address first. The steward gains nothing on this path that the peers would otherwise have
+   kept.
+
+On the heir's side, the configuration names the **predecessor** (`predecessorAddress`). Every
+observation of the ledger looks for that account's successful XAH Payments to the heir that
+carry an `everlink/inherit` memo, votes them as facts like everything else, and credits each
+transaction hash exactly once to the key in its memo — whether or not that peer has ever
+connected. The peer hears `inherited` when it is online, `balance` lists what it inherited,
+and `info` counts the payments. Payments from anyone else, payments without a valid key, and
+the treasury's own bequests are not credits. The scan is bounded (a thousand transactions per
+observation, one ledger read whole when that fills a page) so that a flood of dust to the
+heir's account slows it down but never stops it.
+
+What succession does not do: it does not move state — no channel bookkeeping, no payout
+addresses, no fee history — only balances, which is why a peer that wants payouts from the heir
+sends it a `settle_to` of its own; it does not let the steward choose where any peer's money
+goes, only where the cluster's fees end up; and it does not protect the treasury against an
+heir that runs bad code, which is why an heir is meant to have run for days on its own account
+before it is named, and why its build hash travels with the name.
 
 ## Where the fees go
 

@@ -120,6 +120,17 @@ funded from; if you have neither, set a payout address now — it is honoured wi
 as long as the cluster can still sign. `getInfo()` shows `winding`, the `lease` deadline and, once
 it is over, `winding: false`.
 
+**A `successor` event / `F02 connector has handed over to its successor at r…` / `claim_ack …
+connector has handed over to its successor`** — the cluster has an [heir](money.md#succession-the-heir).
+While the event says `announced`, nothing changes yet: you have until `deadline` to withdraw if
+you do not want to follow; do nothing to follow. Once it says `handing-over` or `done`, this
+connector takes no more money, your balance is on its way to the heir's account under your own
+key (or to your address, if you had asked to withdraw), and you reconnect to one of the heir's
+`nodes` with the same keys — `getInfo()` there shows `predecessorAddress`, `getBalance()` lists
+what you `inherited`. Channels to the old account can be closed; the heir needs a channel of its
+own and a `settle_to` of its own. If you missed the event, `getInfo()` on the old cluster shows
+`successor` for as long as its hosts keep it alive.
+
 **`plugin is disconnected` / `plugin not connected` right after a payment** — `ilp-protocol-stream`
 disconnects the plugin when the connection ends (`conn.end()`) or the server closes. Call
 `plugin.connect()` again; nothing was lost.
@@ -155,6 +166,15 @@ can push the bundle to them afterwards (their user keys are discarded). Run
 found so far is to deploy again — `run-mainnet-2h-known-hosts.cmd` puts hosts known to have
 formed a mesh first. Do not read much into HotPocket's `peers` count in the status line: a
 node in consensus with the other two has reported `peers 0`.
+
+**Naming an heir** (`run-mainnet-succeed.cmd`, `deploy/testnet/succeed.js`) refuses to send
+anything when the heir does not answer for the expected account, reports no build hash (code
+from before succession), expects a different predecessor (`EVERLINK_PREDECESSOR` was wrong at
+its deployment — redeploy it, nothing can be undone on the heir's side later), or when the
+predecessor's steward is not this machine's user key. `not the steward` from the cluster means
+the same. `too late: payments to the heir are in flight` on a cancel: wait a round or two and
+try again; `too late: N payment(s) have reached the heir` means the hand-over is past undoing.
+The status script prints each cluster's build, steward, heir and predecessor.
 
 The contract keeps per-node diagnostics outside consensus state and answers a read request
 `{"t":"diag","probe":true,"layers":true}` with the last rounds' timings and phases, crash

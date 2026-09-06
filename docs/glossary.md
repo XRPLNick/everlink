@@ -1,5 +1,12 @@
 # Glossary
 
+**Bequest** — The last act of a hand-over: the predecessor's own treasury (its EVR and its XAH
+above the ledger reserve) sent to the heir's account with an `everlink/bequest` memo, after every
+peer's balance has gone. Nobody's money but the cluster's.
+
+**Build hash** — The SHA-256 of the contract code a node runs, reported in `info` as `build`;
+what a steward names an heir by and what a peer compares with a published release.
+
 **Claim (payment-channel claim)** — A signature by a Xahau payment channel's owner authorising the
 channel's destination to draw a cumulative amount. Off-ledger until redeemed. Everlink peers fund
 their balance by sending claims to the connector; the connector redeems them with
@@ -35,6 +42,9 @@ of it and buys more on the Xahau DEX from fees when it runs low.
 channels, EVR balance, transaction results. Each node observes them, the cluster votes, and only
 the agreed values enter the deterministic core.
 
+**Heir (successor)** — The cluster a running cluster hands everything to when its steward names
+it: peers' balances under their own keys, then the treasury. See [money.md](money.md#succession-the-heir).
+
 **HotPocket** — Evernode's consensus engine for smart contracts written in ordinary languages
 (here Node.js). Contracts run per round on agreed inputs; users connect over WebSocket
 ("user channel") and are identified by ed25519 keys.
@@ -53,6 +63,9 @@ the answers.
 
 **ILP address** — Hierarchical name of an ILP node, e.g. `g.everlink.<public key>`. The connector's
 prefix plus the peer's HotPocket public key; anything after a further dot is passed through.
+
+**Inheritance** — A hand-over payment: XAH from the predecessor's account to the heir's carrying a
+peer's public key in an `everlink/inherit` memo, which the heir credits to that key once.
 
 **Intent** — A transaction the connector's core wants signed (a redemption, a payout, a close, an
 EVR top-up). The bridge has the cluster multisign and submit it; the result comes back as a fact.
@@ -91,6 +104,9 @@ made when the peer's balance reaches the payout threshold or on `withdraw`.
 
 **Peer** — Anyone connected to the connector with a HotPocket key: payer, receiver or both.
 
+**Predecessor** — The cluster an heir inherits from, named in its configuration; only that
+account's tagged payments credit peers.
+
 **Probe credit** — 0.01 XAH the connector extends to every peer beyond its balance so receivers
 that never funded anything can answer STREAM's rate probes.
 
@@ -103,6 +119,9 @@ round (`info`, `balance`, `channels`, `diag`).
 **Signer list / quorum** — Xahau's native multisig: the master account lists the nodes' signer
 keys with weights and a quorum; a transaction is valid when enough signers sign it (2 of 3 on
 the mainnet cluster). evdevkit generates one signer key per node at cluster creation.
+
+**Steward** — The one HotPocket user key allowed to name a cluster's heir, and to do nothing
+else; on the mainnet deployments the key the contract was uploaded with.
 
 **STREAM** — The Interledger transport protocol (RFC 29) used by `ilp-protocol-stream`: connection
 set-up, rate probing, splitting a payment into packets, encrypted frames inside the ILP packet

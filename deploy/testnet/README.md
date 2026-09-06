@@ -23,6 +23,10 @@ scripts only ever spend from the tenant account when *you* launch the deploy or 
 | `run-mainnet-2h.cmd` | `run-mainnet.cmd` with `EVERLINK_MOMENTS=2`: two-moment leases, so the contract's own renewals (`leaseExtendAheadMoments` 2) fall due the moment it starts — the self-funding test | lease EVR + what the cluster then spends on renewals (0.000024 EVR per host: 24 moments) |
 | `run-mainnet-2h-known-hosts.cmd` | the same, with `EVERLINK_PREFER_HOSTS` set to the three hosts of the 3 September cluster, which are put first in `hosts.mainnet.txt` if they are active with a free slot (the ranked list follows) — used after the tenth deployment's hosts never formed a mesh | as above |
 | `run-mainnet-probe.cmd` | from this machine: TCP and WebSocket probes of every node's peer port and user port (`out/probe-peers.log`) — the first thing to run when the nodes report no peers | nothing (read-only) |
+| `run-mainnet-heir-prepare.cmd` | [succession](../../docs/money.md#succession-the-heir), step one: sets the running cluster aside as the predecessor (`cluster.json` → `predecessor.cluster.json`, `tenant.mainnet.json` → `tenant.predecessor.json`, the old address → `predecessor.address.txt`; moved, never deleted) and generates the heir's tenant key pair, printing the address to fund | nothing |
+| *you* | send **10 XAH**, then (after the trust line) **1 EVR** to the heir's tenant | as for any cluster |
+| `run-mainnet-heir.cmd` | step two: `run-mainnet-2h.cmd` with `EVERLINK_PREDECESSOR` read from `predecessor.address.txt`, so the heir credits the predecessor's hand-over payments to the same peer keys; the heir's steward is this machine's user key | lease EVR + fees |
+| `run-mainnet-succeed.cmd` | step three, once the heir has lived on its own: connects to the predecessor as its steward, checks the heir is alive, runs code with a build hash and expects this very predecessor, and names it — the notice (7 days, or `EVERLINK_NOTICE_SEC` if longer) starts; `EVERLINK_CANCEL=1` takes the name back | one round of the predecessor's time; the hand-over itself later costs a fee per peer and three for the treasury |
 | `run-mainnet-retire.cmd` | **irreversible**: disables the tenant's master key (`AccountSet asfDisableMaster`) so the cluster's signer list is the only control of the account; refuses unless the ledger's signer list is the running cluster's and a quorum of nodes answers | one fee; the account's balance is the connector's from then on |
 | `run-mainnet-status.cmd` | asks every node for its ledger height, UNL, contract counters and diagnostics (`out/status.log`) | nothing (read-only) |
 | `run-mainnet-withdraw.cmd` | a saved demo peer names its payout address and asks for its unspent connector credit back (`EVERLINK_PEER`, default alice) | nothing beyond the cluster's own fee |
@@ -208,6 +212,26 @@ before inviting a peer. Still to check
 on the first day with money: that the first redemption and payout — every one of the
 contract's own transactions carries an `everlink/intent` memo — are accepted at the usual
 multisig fee (a `telINSUF_FEE_P` in the diagnostics would mean `baseFeeDrops` needs raising).
+
+### Succession: replacing a running cluster without a key to it
+
+Clusters from the twelfth on carry a [steward](../../docs/money.md#succession-the-heir): the
+HotPocket user key this machine deploys with (`user.mainnet.keys.json`, patched in by
+`patch-config.js` as `stewardKey`; `EVERLINK_STEWARD=none` leaves it out). The eleventh cluster
+runs code from before it existed and has no steward, so it cannot be succeeded — its end is its
+last will, or the retired-key question above; it still serves as the test of staying alive.
+
+To replace a cluster that has a steward: `run-mainnet-heir-prepare.cmd` (the old cluster's files
+move aside, the heir's tenant is generated), fund the new tenant, `run-mainnet-heir.cmd` (the
+heir deploys, told which account it inherits from), let the heir live on its own for at least the
+two unattended renewals the ninth run taught, then `run-mainnet-succeed.cmd`. The predecessor
+announces the heir to every peer, carries on for the notice period (seven days by default), then
+redeems every channel, sends each peer's balance to the heir under the peer's own key, bequeaths
+its treasury and stops renewing; the heir credits the balances as they arrive. Nothing in this
+touches a key of the predecessor's account, whose master key may be retired long before.
+`run-mainnet-status.cmd` shows each cluster's build hash, steward, heir and predecessor; a
+cancelled succession leaves the `predecessor.*` files in place for a retry — remove them by hand
+to start over with a different cluster.
 
 Testnet (`wss://hooks-testnet-v3.xrpl-labs.com`) is blocked at `no-evr`: the foundation's
 `giftBetaEvr` requests are answered by hand. Devnet is not live.

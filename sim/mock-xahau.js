@@ -161,6 +161,20 @@ class MockXahau {
     return res;
   }
 
+  // account_tx, as far as the bridges need it: validated transactions touching `address`
+  // (as sender or destination) from `fromLedger` on, oldest first.
+  accountTx(address, fromLedger = -1) {
+    const out = [];
+    for (const v of this.validated) {
+      const rec = this.txByHash.get(v.hash);
+      if (!rec || v.ledgerIndex < fromLedger) continue;
+      const tx = rec.tx;
+      if (tx.Account !== address && tx.Destination !== address) continue;
+      out.push({ tx: { ...tx, hash: v.hash }, meta: { TransactionResult: v.resultCode, delivered_amount: typeof tx.Amount === 'string' ? tx.Amount : undefined }, validated: true, ledger_index: v.ledgerIndex });
+    }
+    return out;
+  }
+
   close() {
     this.ledgerIndex += 1;
     for (const v of this.pendingValidation.splice(0)) this.validated.push({ ...v, ledgerIndex: this.ledgerIndex });

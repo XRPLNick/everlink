@@ -7,13 +7,15 @@
 // diverge in state. Lease renewals are the core's "extend" intents, as in production.
 
 const { busFor, majority } = require('../contract/src/adapters/npl-vote');
+const { inheritedPeerFromMemos } = require('../contract/src/core/connector');
 
 class MockBridge {
-  constructor(mock, { masterAddress, factsEvery = 1, voteTimeoutMs = 25 }) {
+  constructor(mock, { masterAddress, factsEvery = 1, voteTimeoutMs = 25, predecessorAddress = null }) {
     this.mock = mock;
     this.master = masterAddress;
     this.factsEvery = factsEvery;
     this.voteTimeoutMs = voteTimeoutMs;
+    this.predecessor = predecessorAddress;
     this._closedForRound = 0;
   }
 
@@ -23,7 +25,8 @@ class MockBridge {
     return Object.keys(state.payouts).length > 0
       || Object.values(state.channels).some((c) => c.redeemPending)
       || Object.values(state.leases || {}).some((l) => l && (l.pending || (l.extendedLcl && lcl - l.extendedLcl <= 2)))
-      || !!state.treasury.offerPending;
+      || !!state.treasury.offerPending
+      || !!(state.succession && state.succession.phase === 'handing-over');
   }
 
   async observe(ctx, state) {
@@ -41,6 +44,16 @@ class MockBridge {
       failedTxs: seen.filter((v) => v.resultCode !== 'tesSUCCESS').map((v) => ({ hash: v.hash, resultCode: v.resultCode })),
       lease: this._lease(ctx),
     };
+    // The predecessor's hand-over payments, as the production bridge scans account_tx for them.
+    if (this.predecessor) {
+      const scannedTo = (state.inheritance && state.inheritance.scannedTo) || 0;
+      local.inherited = m.accountTx(this.master, Math.max(1, scannedTo - 5))
+        .filter((t) => t.tx.TransactionType === 'Payment' && t.tx.Account === this.predecessor && t.meta.TransactionResult === 'tesSUCCESS' && typeof t.tx.Amount === 'string')
+        .map((t) => ({ hash: t.tx.hash, peer: inheritedPeerFromMemos(t.tx.Memos), amount: t.tx.Amount, ledger: t.ledger_index }))
+        .filter((t) => t.peer)
+        .sort((a, b) => (a.hash < b.hash ? -1 : 1));
+      local.inheritedScannedTo = m.ledgerIndex;
+    }
     const votes = await busFor(ctx).vote(`facts:${ctx.lclSeqNo}`, local, { expected: ctx.unl.count(), timeoutMs: this.voteTimeoutMs });
     return majority(votes);
   }
@@ -49,7 +62,9 @@ class MockBridge {
   // every node with the time its hosting is paid until, and when the hosting of a signing
   // quorum (a majority of the nodes here) runs out.
   _lease(ctx) {
-    const leases = [...this.mock.leases.entries()];
+    // Only this cluster's own nodes (two clusters can share the mock ledger).
+    const mine = new Set(ctx.unl.list().map((n) => n.publicKey));
+    const leases = [...this.mock.leases.entries()].filter(([id]) => mine.has(id));
     if (!leases.length) return null;
     const nodes = leases.map(([id, l]) => ({ id, expiresAt: l.expiresAt, signer: true, nomadPending: false, maxReached: false, life: 0, maxLife: 0, leaseAmount: l.evrPerMoment })).sort((a, b) => a.expiresAt - b.expiresAt || (a.id < b.id ? -1 : 1));
     const expiries = nodes.map((n) => n.expiresAt).sort((a, b) => b - a);
@@ -61,9 +76,11 @@ class MockBridge {
     const local = intents.map((i) => {
       // A lease renewal: the EVR payment to the node's host (everpocket's extend flow, in
       // production). Keyed per round so every node's call is the same one submission.
+      // everpocket charges the base fee times signers + 2 for a multisigned transaction.
+      const tx = i.tx && i.tx.Fee !== undefined ? { ...i.tx, Fee: String(BigInt(i.tx.Fee) * BigInt(ctx.unl.count() + 2)) } : i.tx;
       const r = i.kind === 'extend'
         ? this.mock.extendLease(this.master, i.node, i.moments, `extend:${i.node}:${ctx.lclSeqNo}`)
-        : this.mock.submitMultisigned(i.tx, i.id); // idempotent per intent across nodes
+        : this.mock.submitMultisigned(tx, i.id); // idempotent per intent across nodes
       return { id: i.id, ok: r.resultCode === 'tesSUCCESS', hash: r.hash, resultCode: r.resultCode };
     });
     const votes = await busFor(ctx).vote(`submit:${ctx.lclSeqNo}`, local, { expected: ctx.unl.count(), timeoutMs: this.voteTimeoutMs });

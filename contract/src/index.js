@@ -24,6 +24,10 @@ const { makeConfig } = require('./core/connector');
 const CONFIG_FILE = 'everlink.config.json';
 const ROUND_WATCHDOG_MS = 240000; // under HotPocket's 5-minute execution limit; a lease renewal or a node acquisition can take a minute or two
 
+function buildHash() {
+  try { return require('crypto').createHash('sha256').update(fs.readFileSync(__filename)).digest('hex'); } catch (e) { return null; }
+}
+
 function loadConfig() {
   // Look next to the binary first (deployed alongside index.js), then in the state dir.
   const candidates = [path.join(__dirname, CONFIG_FILE), path.join(process.cwd(), '..', CONFIG_FILE), path.join(process.cwd(), CONFIG_FILE)];
@@ -38,7 +42,9 @@ async function main() {
   const xahauEnabled = !!(file.xahau && file.xahau.enabled !== false);
   // Without a ledger there is nothing to settle on: a null masterAddress makes the core skip
   // settlement planning entirely (packets still route; balances still track).
-  const config = makeConfig({ ...(file.connector || {}), ...(xahauEnabled ? {} : { masterAddress: null }) });
+  // `build` is the SHA-256 of this very file, reported by the info read request: a peer (or a
+  // predecessor's steward) can check that a cluster runs the code it claims to.
+  const config = makeConfig({ ...(file.connector || {}), ...(xahauEnabled ? {} : { masterAddress: null }), build: buildHash() });
   if (xahauEnabled && !config.masterAddress) throw new Error('connector.masterAddress (the cluster multisig account) is required when xahau is enabled');
 
   // Per-node diagnostics live next to the signer key, outside the consensus state directory.
@@ -58,6 +64,7 @@ async function main() {
       nomad: file.nomad || null,
       momentSec: file.xahau.momentSec || 3600,
       cacheDir: path.dirname(diagFile), // per node, outside consensus state
+      predecessorAddress: config.predecessorAddress || null,
       logger,
     });
   }

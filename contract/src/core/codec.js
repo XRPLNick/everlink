@@ -15,6 +15,9 @@
 //        Where outbound payouts for this peer should go (Xahau classic address).
 //   {"t":"withdraw"}
 //        Ask for the whole available balance to be paid out now.
+//   {"t":"succeed","addr":"r...","nodes":[{"domain":"host","userPort":26203,"contractId":"..."}],"build":"<sha256>","noticeSec":604800}
+//        From the steward key only: name the cluster that inherits this one (money.md, "Succession").
+//        {"t":"succeed","cancel":true} withdraws the name while the notice is still running.
 //
 // Peer -> connector (read requests, served in readonly mode, no state change):
 //   {"t":"info"}  {"t":"balance"}  {"t":"channels"}
@@ -24,6 +27,8 @@
 //   {"t":"claim_ack","ch":..,"amt":..,"ok":true|false,"reason":..,"credited":..}
 //   {"t":"payout","status":"submitted"|"validated"|"failed","amt":..,"tx":..}
 //   {"t":"last_will","active":true|false,"deadline":..,"balance":..,"payoutTo":..}  winding down / recovered
+//   {"t":"successor","phase":"announced"|"handing-over"|"done"|"none","addr":..,"nodes":[..],"build":..,"deadline":..}
+//   {"t":"inherited","amt":..,"tx":..,"from":..}   a balance that arrived from the predecessor cluster
 //   {"t":"err","reason":..,"ref":..}
 
 const MAX_INPUT_BYTES = 64 * 1024;
@@ -32,6 +37,9 @@ const HEX64_RE = /^[0-9A-Fa-f]{64}$/;
 const HEX_RE = /^[0-9A-Fa-f]+$/;
 const DROPS_RE = /^[0-9]{1,20}$/;
 const XRPL_ADDR_RE = /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/;
+const HOSTNAME_RE = /^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
+const MAX_SUCCESSOR_NODES = 16;
+const MAX_NOTICE_SEC = 10 * 366 * 86400;
 
 function parseInput(buf) {
   if (!Buffer.isBuffer(buf)) buf = Buffer.from(String(buf));
@@ -65,6 +73,33 @@ function parseInput(buf) {
     }
     case 'withdraw':
       return { msg: { t: 'withdraw' } };
+    case 'succeed': {
+      if (msg.cancel === true) return { msg: { t: 'succeed', cancel: true } };
+      if (!XRPL_ADDR_RE.test(msg.addr || '')) return { error: 'bad address' };
+      if (!Array.isArray(msg.nodes) || msg.nodes.length < 1 || msg.nodes.length > MAX_SUCCESSOR_NODES) return { error: 'bad nodes' };
+      const nodes = [];
+      for (const n of msg.nodes) {
+        if (!n || typeof n !== 'object' || !HOSTNAME_RE.test(n.domain || '')) return { error: 'bad nodes' };
+        if (!Number.isInteger(n.userPort) || n.userPort < 1 || n.userPort > 65535) return { error: 'bad nodes' };
+        const node = { domain: n.domain, userPort: n.userPort };
+        if (n.contractId !== undefined && n.contractId !== null) {
+          if (typeof n.contractId !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(n.contractId)) return { error: 'bad nodes' };
+          node.contractId = n.contractId;
+        }
+        nodes.push(node);
+      }
+      let build = null;
+      if (msg.build !== undefined && msg.build !== null) {
+        if (!HEX64_RE.test(msg.build)) return { error: 'bad build' };
+        build = msg.build.toLowerCase();
+      }
+      let noticeSec = null;
+      if (msg.noticeSec !== undefined && msg.noticeSec !== null) {
+        if (!Number.isInteger(msg.noticeSec) || msg.noticeSec < 0 || msg.noticeSec > MAX_NOTICE_SEC) return { error: 'bad notice' };
+        noticeSec = msg.noticeSec;
+      }
+      return { msg: { t: 'succeed', address: msg.addr, nodes, build, noticeSec } };
+    }
     case 'info': case 'balance': case 'channels':
       return { msg: { t: msg.t } };
     default:

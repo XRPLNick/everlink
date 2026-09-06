@@ -23,3 +23,4 @@ Thumbs.db
 deploy/testnet/hosts-raw.txt
 contract/*.key
 evdevkit-cluster/
+deploy/testnet/predecessor.*

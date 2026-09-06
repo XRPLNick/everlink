@@ -547,3 +547,324 @@ test('a packet whose next hop disconnects is rejected T01 and refunded, unless i
   assert.equal(s.peers[H.PEER_B].balance, '990');
   assert.equal(String(outId).startsWith('n'), true);
 });
+
+test('succession: only the steward names an heir; notice, then every balance handed over, the treasury follows, renewals stop', () => {
+  const STEWARD = `ed${'5'.repeat(64)}`;
+  const HEIR = 'rHeirAccount1111111111111111111111';
+  const cfg = makeConfig({ masterAddress: 'rMaster', stewardKey: STEWARD, successionNoticeSec: 3600, reserveDrops: '20000000', lastWillReserveDrops: '3000000', redeemThresholdDrops: '1000000000', baseFeeDrops: '600', leaseExtendAheadMoments: 2, leaseExtendMoments: 24, evrReserve: '0' });
+  const s = initialState();
+  s.rounds = 500;
+  const M = 3600_000;
+  const keys = H.channelKeys();
+  const ch = 'C'.repeat(64);
+  const nodes = [{ id: 'edN1', expiresAt: T0 + 30 * M, signer: true, nomadPending: false, maxReached: false, leaseAmount: 0.000001, life: 26, maxLife: 0 }];
+  const facts = (extra = {}) => ({ ledgerIndex: 50, masterBalance: '30000000', evrBalance: '0.9999', channelsComplete: true, channels: [H.channelFact(ch, { account: keys.address, publicKey: keys.publicKey, amount: 5_000_000 })], lease: { deadlineMs: T0 + 30 * M, quorum: 2, signers: 3, momentMs: M, nodes }, ...extra });
+  const run = (lcl, ts, inputs = [], f = null, connected = [H.PEER_A, H.PEER_B, STEWARD]) => processRound(s, cfg, { timestamp: ts, lclSeqNo: lcl, connected: new Set(connected), inputs, facts: f });
+  run(1, T0, [], facts());
+  // Alice funds 1 XAH; Bob has 0.5 XAH and a payout address; Carol 0.2 XAH and nothing else.
+  run(2, T0, [{ peer: H.PEER_A, raw: H.claimInput(ch, 1_000_000, keys.privateKey) }, { peer: H.PEER_B, raw: JSON.stringify({ t: 'settle_to', addr: 'rBobPayoutAddress1111111111111111' }) }]);
+  const CAROL = `ed${'7'.repeat(64)}`;
+  s.peers[H.PEER_B].balance = '500000';
+  s.peers[CAROL] = { ...s.peers[H.PEER_B], balance: '200000', payoutAddress: null, payoutTag: null, channelOwner: undefined };
+  const heir = { t: 'succeed', addr: HEIR, nodes: [{ domain: 'heir.example.org', userPort: 26203, contractId: 'abc-123' }], build: 'ab'.repeat(32), noticeSec: 60 };
+
+  // Not the steward: refused. No steward configured: refused.
+  let rc = run(3, T0, [{ peer: H.PEER_A, raw: JSON.stringify(heir) }]);
+  assert.deepEqual(H.outputsTo(rc, H.PEER_A)[0], { t: 'err', reason: 'not the steward' });
+  assert.equal(s.succession, null);
+  const noSteward = processRound(initialState(), makeConfig({ masterAddress: 'rMaster' }), { timestamp: T0, lclSeqNo: 1, connected: new Set([STEWARD]), inputs: [{ peer: STEWARD, raw: JSON.stringify(heir) }], facts: null });
+  assert.match(H.outputsTo(noSteward, STEWARD)[0].reason, /no steward/);
+
+  // The steward names the heir with a 60 s notice: the configured hour wins. Everyone connected hears.
+  rc = run(4, T0, [{ peer: STEWARD, raw: JSON.stringify(heir) }]);
+  assert.equal(s.succession.phase, 'announced');
+  assert.equal(s.succession.deadlineTs, T0 + 3600_000, 'notice clamped up to the configured minimum');
+  assert.deepEqual(H.outputsTo(rc, H.PEER_A)[0], { t: 'successor', phase: 'announced', addr: HEIR, nodes: heir.nodes, build: heir.build, deadline: T0 + 3600_000, announced: T0 });
+  assert.equal(H.outputsTo(rc, STEWARD).find((m) => m.t === 'ack').of, 'succeed');
+  const info = handleReadRequest(s, cfg, H.PEER_A, JSON.stringify({ t: 'info' }));
+  assert.equal(info.successor.address, HEIR);
+  assert.equal(info.successor.phase, 'announced');
+  assert.equal(info.stewardKey, STEWARD);
+  // Normal operation during the notice: a payment still routes; a withdrawal is paid to the peer.
+  const { fulfillment, condition } = H.condition();
+  rc = run(5, T0 + 1000, [{ peer: H.PEER_A, raw: H.prepareInput('p1', { amount: 100_000, destination: `${H.peerAddress(cfg, H.PEER_B)}.x`, expiresAt: T0 + 60_000, condition }) }]);
+  assert.equal(H.decodeOut(H.outputsTo(rc, H.PEER_B)[0]).type, 12, 'still routing');
+  rc = run(6, T0 + 2000, [{ peer: H.PEER_B, raw: H.fulfillInput(rc.outputs.find((o) => o.peer === H.PEER_B).msg.id, fulfillment) }]);
+  assert.equal(s.peers[H.PEER_B].balance, '599900');
+  // The steward can take the name back and give it again while the notice runs.
+  rc = run(7, T0 + 3000, [{ peer: STEWARD, raw: JSON.stringify({ t: 'succeed', cancel: true }) }]);
+  assert.equal(s.succession, null);
+  assert.deepEqual(H.outputsTo(rc, H.PEER_A)[0], { t: 'successor', phase: 'none' });
+  run(8, T0 + 4000, [{ peer: STEWARD, raw: JSON.stringify(heir) }]);
+  assert.equal(s.succession.deadlineTs, T0 + 4000 + 3600_000);
+
+  // Bob asks to withdraw just before the deadline; the deadline passes: hand-over. New packets
+  // and claims are refused, the channel (1 XAH claimed, nothing redeemed) is redeemed whatever
+  // the threshold, Bob is paid to his own address as he asked, Alice and Carol go to the heir.
+  run(9, T0 + 5000, [{ peer: H.PEER_B, raw: JSON.stringify({ t: 'withdraw' }) }]);
+  const tDue = T0 + 4000 + 3600_000;
+  rc = run(10, tDue, [{ peer: H.PEER_A, raw: H.prepareInput('p2', { amount: 1000, destination: `${H.peerAddress(cfg, H.PEER_B)}.x`, expiresAt: tDue + 60_000, condition }) }, { peer: H.PEER_A, raw: H.claimInput(ch, 1_500_000, keys.privateKey) }], facts({ masterBalance: '30000000' }));
+  assert.equal(s.succession.phase, 'handing-over');
+  assert.equal(s.succession.reason, 'notice served');
+  const outsA = H.outputsTo(rc, H.PEER_A);
+  assert.equal(outsA.find((m) => m.t === 'successor').phase, 'handing-over');
+  assert.match(H.decodeOut(outsA.find((m) => m.t === 'ilp')).data.message, /handed over to its successor at rHeir/);
+  assert.equal(outsA.find((m) => m.t === 'claim_ack').ok, false);
+  const redeem = rc.intents.find((i) => i.kind === 'redeem');
+  assert.ok(redeem && redeem.tx.Balance === '1000000', 'claim redeemed regardless of threshold');
+  const payouts = rc.intents.filter((i) => i.kind === 'payout');
+  const toBob = payouts.find((i) => i.peer === H.PEER_B);
+  assert.equal(toBob.tx.Destination, 'rBobPayoutAddress1111111111111111', 'a withdrawal with an address is honoured');
+  assert.equal(toBob.tx.Amount, '599900');
+  assert.equal(toBob.tx.Memos.length, 1);
+  const toHeir = payouts.filter((i) => i.tx.Destination === HEIR);
+  assert.deepEqual(toHeir.map((i) => [i.peer, i.tx.Amount]).sort(), [[H.PEER_A, '900000'], [CAROL, '200000']].sort());
+  for (const i of toHeir) {
+    assert.equal(i.tx.Memos.length, 2);
+    assert.equal(Buffer.from(i.tx.Memos[1].Memo.MemoData, 'hex').toString(), i.peer, 'the payment carries the peer key the heir credits');
+    assert.equal(s.payouts[i.id].inherit, true);
+  }
+  assert.ok(rc.intents.every((i) => i.kind !== 'bequest'), 'the treasury waits for the peers');
+  assert.equal(s.peers[H.PEER_A].balance, '0');
+
+  // Payouts submitted and validated, the redemption too: the treasury follows — EVR first, then
+  // the XAH down to the ledger reserve less two fees — and the hand-over is done.
+  rc.applyIntentResults(rc.intents.map((i) => ({ id: i.id, ok: true, hash: `H${i.id}` })));
+  assert.deepEqual(H.outputsTo(rc, H.PEER_A).filter((m) => m.t === 'payout').map((m) => [m.status, m.inherit, m.to]), [['submitted', true, HEIR]]);
+  rc = run(11, tDue + 3000, [], facts({ masterBalance: '31000000', validatedTxs: rc.intents.map((i) => ({ hash: `H${i.id}`, resultCode: 'tesSUCCESS' })), channels: [H.channelFact(ch, { account: keys.address, publicKey: keys.publicKey, amount: 5_000_000, balance: 1_000_000 })] }));
+  assert.equal(Object.values(s.payouts).filter((p) => !p.bequest).length, 0, 'peers settled');
+  const evrBequest = rc.intents.find((i) => i.kind === 'bequest');
+  assert.ok(evrBequest, 'EVR bequest planned');
+  assert.deepEqual(evrBequest.tx.Amount, { currency: 'EVR', issuer: cfg.evrIssuer, value: '0.999897' }, 'all the EVR but three moments of every node (leaseExtendAheadMoments + 1)');
+  assert.equal(rc.intents.length, 1, 'the XAH waits for the EVR');
+  rc.applyIntentResults([{ id: evrBequest.id, ok: true, hash: 'HEVR' }]);
+  rc = run(12, tDue + 6000, [], facts({ masterBalance: '31000000', evrBalance: '0', validatedTxs: [{ hash: 'HEVR', resultCode: 'tesSUCCESS' }], channels: [H.channelFact(ch, { account: keys.address, publicKey: keys.publicKey, amount: 5_000_000, balance: 1_000_000 })] }));
+  const xahBequest = rc.intents.find((i) => i.kind === 'bequest');
+  assert.ok(xahBequest, 'XAH bequest planned once the EVR is through');
+  assert.equal(xahBequest.tx.Amount, String(31_000_000 - 3_000_000 - 600 * 5), 'down to the ledger reserve less the real fee: base x (3 signers + 2)');
+  assert.equal(Buffer.from(xahBequest.tx.Memos[1].Memo.MemoType, 'hex').toString(), 'everlink/bequest');
+  assert.equal(s.succession.phase, 'handing-over', 'not done while the XAH is on its way');
+  // The ledger rejects it once: backoff, then again.
+  rc.applyIntentResults([{ id: xahBequest.id, ok: false, resultCode: 'tecUNFUNDED_PAYMENT' }]);
+  assert.equal(s.succession.bequest.xah.status, 'failed');
+  assert.equal(s.succession.bequest.xah.attempts, 1);
+  rc = run(13, tDue + 9000, [], null);
+  assert.equal(rc.intents.length, 0, 'waiting out the backoff');
+  rc = run(13 + 20, tDue + 12000, [], facts({ masterBalance: '31000000', evrBalance: '0', channels: [H.channelFact(ch, { account: keys.address, publicKey: keys.publicKey, amount: 5_000_000, balance: 1_000_000 })] }));
+  const again = rc.intents.find((i) => i.kind === 'bequest');
+  assert.ok(again, 'retried');
+  assert.equal(again.tx.Amount, String(31_000_000 - 3_000_000 - 600 * 5 - 100_000), 'a little less each time the ledger says no');
+  rc.applyIntentResults([{ id: again.id, ok: true, hash: 'HXAH' }]);
+  rc = run(34, tDue + 15000, [], facts({ masterBalance: '3000000', evrBalance: '0.000003', validatedTxs: [{ hash: 'HXAH', resultCode: 'tesSUCCESS' }], channels: [H.channelFact(ch, { account: keys.address, publicKey: keys.publicKey, amount: 5_000_000, balance: 1_000_000 })] }));
+  const evrRest = rc.intents.find((i) => i.kind === 'bequest');
+  assert.deepEqual(evrRest && evrRest.tx.Amount, { currency: 'EVR', issuer: cfg.evrIssuer, value: '0.000003' }, 'the EVR held back follows once the XAH is through');
+  assert.equal(s.succession.phase, 'handing-over');
+  rc.applyIntentResults([{ id: evrRest.id, ok: true, hash: 'HEVR2' }]);
+  rc = run(35, tDue + 16000, [], facts({ masterBalance: '3000000', evrBalance: '0', validatedTxs: [{ hash: 'HEVR2', resultCode: 'tesSUCCESS' }], channels: [] }));
+  assert.equal(s.succession.phase, 'done');
+  assert.equal(H.outputsTo(rc, H.PEER_A).find((m) => m.t === 'successor').phase, 'done');
+  // Nothing is renewed any more, whatever the leases say; the last will stays quiet too.
+  nodes[0].expiresAt = tDue + 60 * 60_000;
+  // (the ledger insisted on keeping a little more than the configured reserve: 3.1 XAH stay)
+  rc = run(36, tDue + 18000, [], facts({ masterBalance: '3100000', evrBalance: '0', lease: { deadlineMs: tDue + 60 * 60_000, quorum: 2, signers: 3, momentMs: M, nodes }, channels: [] }));
+  assert.equal(rc.intents.length, 0, 'no renewal, no wind-down payouts: everything is with the heir');
+  assert.equal(s.lastWill, null);
+  assert.match(H.outputsTo(run(37, tDue + 19000, [{ peer: STEWARD, raw: JSON.stringify(heir) }]), STEWARD)[0].reason, /too late: 5 payment\(s\) have reached the heir/);
+  run(38, tDue + 19500, [], facts({ ledgerIndex: 60, masterBalance: '3100000', evrBalance: '0', channels: [] }));
+  assert.equal(s.succession.phase, 'done', 'a residual the ledger kept is not handed over again and again');
+  assert.equal(s.succession.settledBalance, '3100000');
+  // Money that turns up afterwards (a channel pushed on-ledger, say) is handed over as well.
+  s.peers[CAROL].balance = '50000';
+  rc = run(39, tDue + 20000, [], facts({ ledgerIndex: 61, masterBalance: '3150000', evrBalance: '0', channels: [] }));
+  assert.equal(s.succession.phase, 'handing-over');
+  assert.equal(s.succession.reentries, 1);
+  assert.equal(s.succession.reason, 'notice served', 'the original reason stands');
+  assert.equal(rc.intents.find((i) => i.kind === 'payout').tx.Destination, HEIR);
+});
+
+test('succession: the last will keeps its promise to peers with a home; a refusing heir, a failed withdrawal and a withdrawn hand-over', () => {
+  const STEWARD = `ed${'5'.repeat(64)}`;
+  const HEIR = 'rHeirAccount1111111111111111111111';
+  const M = 3600_000;
+  const cfg = makeConfig({ masterAddress: 'rMaster', stewardKey: STEWARD, successionNoticeSec: 60, lastWillGraceRounds: 0, lastWillReserveDrops: '3000000', redeemThresholdDrops: '1000000000', evrReserve: '100', evrTopUpXahDrops: '1000000' });
+  const blank = { held: '0', payoutTag: null, withdrawRequested: false, inflight: {}, pendingPayout: null, firstSeenLcl: 1, lastSeenLcl: 1 };
+  const fresh = () => { const s = initialState(); s.peers[H.PEER_A] = { ...blank, balance: '400000', payoutAddress: 'rAicePayoutAddress11111111111111111'.slice(0, 33) }; s.peers[H.PEER_B] = { ...blank, balance: '300000', payoutAddress: null }; return s; };
+  const facts = (deadlineMs, extra = {}) => ({ ledgerIndex: 5, masterBalance: '50000000', evrBalance: '1', channels: [], channelsComplete: true, lease: { deadlineMs, quorum: 2, signers: 3, momentMs: M, nodes: [] }, ...extra });
+  const name = { t: 'succeed', addr: HEIR, nodes: [{ domain: 'heir.example.org', userPort: 26203 }] };
+  const go = (s, lcl, ts, inputs, f) => processRound(s, cfg, { timestamp: ts, lclSeqNo: lcl, connected: new Set([H.PEER_A, H.PEER_B, STEWARD]), inputs, facts: f });
+
+  // 1. No naming once the last will runs: the notice must have been given while all was well.
+  let s = fresh();
+  let rc = go(s, 1, T0, [], facts(T0 + 20 * 60_000));
+  assert.ok(s.lastWill);
+  rc = go(s, 2, T0 + 1000, [{ peer: STEWARD, raw: JSON.stringify(name) }], null);
+  assert.match(H.outputsTo(rc, STEWARD)[0].reason, /last will is running/);
+  assert.equal(s.succession, null);
+
+  // 2. Heir named while all is well; the hosting lapses before the notice is served: Alice,
+  //    who has a payout address, is paid there as the last will promised; only homeless Bob
+  //    goes to the heir. No EVR top-up is planned for a cluster that is handing over.
+  s = fresh();
+  go(s, 1, T0, [{ peer: STEWARD, raw: JSON.stringify(name) }], facts(T0 + 30 * M));
+  rc = go(s, 2, T0 + 1000, [], facts(T0 + 20 * 60_000));
+  assert.equal(s.succession.phase, 'handing-over');
+  assert.equal(s.succession.reason, 'last will');
+  let byPeer = Object.fromEntries(rc.intents.filter((i) => i.kind === 'payout').map((i) => [i.peer, i.tx]));
+  assert.equal(byPeer[H.PEER_A].Destination, s.peers[H.PEER_A].payoutAddress);
+  assert.equal(byPeer[H.PEER_B], undefined, 'homeless Bob is given time to name an address first');
+  assert.ok(!rc.intents.some((i) => i.kind === 'evr-topup'), 'no buying while handing over');
+  const notice = H.outputsTo(rc, H.PEER_B).find((m) => m.t === 'last_will');
+  assert.equal(notice.heir, HEIR);
+  assert.match(notice.hint, /goes to the heir/);
+  rc.applyIntentResults(rc.intents.map((i) => ({ id: i.id, ok: true, hash: `H${i.id}` })));
+  rc = go(s, 102, T0 + 400_000, [], null);
+  byPeer = Object.fromEntries(rc.intents.filter((i) => i.kind === 'payout').map((i) => [i.peer, i.tx]));
+  assert.equal(byPeer[H.PEER_B].Destination, HEIR, 'then to the heir');
+
+  // 3. The notice is served; the heir refuses Alice's balance three times over: from then on
+  //    her own address is tried. Bob has none and keeps waiting on the heir, with backoff.
+  s = fresh();
+  go(s, 1, T0, [{ peer: STEWARD, raw: JSON.stringify(name) }], facts(T0 + 30 * M));
+  let lcl = 2; let ts = T0 + 61_000;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    rc = go(s, lcl, ts, [], null);
+    const a = rc.intents.find((i) => i.peer === H.PEER_A);
+    assert.equal(a.tx.Destination, HEIR, `attempt ${attempt} goes to the heir`);
+    rc.applyIntentResults(rc.intents.map((i) => ({ id: i.id, ok: false, resultCode: 'tecDST_TAG_NEEDED' })));
+    assert.equal(s.peers[H.PEER_A].balance, '400000', 'refunded');
+    lcl += s.peers[H.PEER_A].payoutBackoffUntilLcl - lcl + 1; ts += 1000;
+  }
+  rc = go(s, lcl, ts, [], null);
+  assert.equal(rc.intents.find((i) => i.peer === H.PEER_A).tx.Destination, s.peers[H.PEER_A].payoutAddress, 'after three refusals, home');
+  assert.equal(rc.intents.find((i) => i.peer === H.PEER_B).tx.Destination, HEIR, 'Bob has nowhere else');
+  assert.equal(s.succession.delivered, 0);
+  const planned = rc.intents;
+
+  // 4. Nothing has reached that heir: the steward can still take the name back — but not while
+  //    a payment to it is in flight; once the heir has refused again, yes. The cluster goes back
+  //    to normal: balances refunded, backoffs forgotten, packets accepted again.
+  rc = go(s, lcl + 1, ts + 1000, [{ peer: STEWARD, raw: JSON.stringify({ t: 'succeed', cancel: true }) }], null);
+  assert.match(H.outputsTo(rc, STEWARD)[0].reason, /in flight/);
+  // Alice's payment home goes through; the heir refuses Bob's once more.
+  rc.applyIntentResults(planned.map((i) => ({ id: i.id, ok: !s.payouts[i.id].inherit, hash: `H${i.id}`, resultCode: s.payouts[i.id].inherit ? 'tecDST_TAG_NEEDED' : 'tesSUCCESS' })));
+  rc = go(s, lcl + 2, ts + 2000, [{ peer: STEWARD, raw: JSON.stringify({ t: 'succeed', cancel: true }) }], { ledgerIndex: 6, masterBalance: '50000000', evrBalance: '1', channels: [], channelsComplete: true, validatedTxs: planned.filter((i) => s.payouts[i.id]).map((i) => ({ hash: `H${i.id}`, resultCode: 'tesSUCCESS' })) });
+  assert.equal(s.succession, null);
+  assert.equal(s.peers[H.PEER_B].balance, '300000', 'refunded');
+  assert.equal(s.peers[H.PEER_B].inheritFailures, 0);
+  assert.equal(s.peers[H.PEER_B].payoutBackoffUntilLcl, 0);
+  assert.deepEqual(H.outputsTo(rc, H.PEER_B).find((m) => m.t === 'successor'), { t: 'successor', phase: 'none' });
+
+  // 5. A withdrawal that fails during a hand-over is still a withdrawal on the retry.
+  s = fresh();
+  s.peers[H.PEER_A].withdrawRequested = true;
+  go(s, 1, T0, [{ peer: STEWARD, raw: JSON.stringify(name) }], facts(T0 + 30 * M));
+  rc = go(s, 2, T0 + 61_000, [], null);
+  const w = rc.intents.find((i) => i.peer === H.PEER_A);
+  assert.equal(w.tx.Destination, s.peers[H.PEER_A].payoutAddress);
+  rc.applyIntentResults([{ id: w.id, ok: false, error: 'Could not consider as a valid submission' }]);
+  assert.equal(s.peers[H.PEER_A].withdrawRequested, true, 'the request survives the failure');
+  rc = go(s, 2 + s.peers[H.PEER_A].payoutBackoffUntilLcl, T0 + 62_000, [], null);
+  assert.equal(rc.intents.find((i) => i.peer === H.PEER_A).tx.Destination, s.peers[H.PEER_A].payoutAddress, 'retried to her address, not the heir');
+});
+
+test('succession: an heir named while the hosting lapses is handed everything at once; the heir credits inherited balances once', () => {
+  const STEWARD = `ed${'5'.repeat(64)}`;
+  const HEIR = 'rHeirAccount1111111111111111111111';
+  const cfg = makeConfig({ masterAddress: 'rMaster', stewardKey: STEWARD, successionNoticeSec: 604800, lastWillGraceRounds: 0, lastWillReserveDrops: '3000000', redeemThresholdDrops: '1000000000' });
+  const s = initialState();
+  const M = 3600_000;
+  s.peers[H.PEER_A] = { balance: '400000', held: '0', payoutAddress: null, payoutTag: null, withdrawRequested: false, inflight: {}, pendingPayout: null, firstSeenLcl: 1, lastSeenLcl: 1 };
+  const facts = (deadlineMs) => ({ ledgerIndex: 5, masterBalance: '10000000', evrBalance: '1', channels: [], channelsComplete: true, lease: { deadlineMs, quorum: 2, signers: 3, momentMs: M, nodes: [] } });
+  // Hosting fine, heir named with a week's notice.
+  let rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 1, connected: new Set([H.PEER_A, STEWARD]), inputs: [{ peer: STEWARD, raw: JSON.stringify({ t: 'succeed', addr: HEIR, nodes: [{ domain: 'heir.example.org', userPort: 26203 }] }) }], facts: facts(T0 + 30 * M) });
+  assert.equal(s.succession.phase, 'announced');
+  // The hosting lapses (renewals failed): the last will would pay Alice out — but she has no
+  // address, so under the last will alone her 0.4 XAH would be stuck. With an heir, it goes there.
+  rc = processRound(s, cfg, { timestamp: T0 + 60_000, lclSeqNo: 2, connected: new Set([H.PEER_A]), inputs: [], facts: facts(T0 + 20 * 60_000) });
+  assert.ok(s.lastWill, 'last will active');
+  assert.equal(s.succession.phase, 'handing-over');
+  assert.equal(s.succession.reason, 'last will');
+  assert.equal(rc.intents.find((i) => i.kind === 'payout'), undefined, 'Alice was just told she can still name an address: she gets a hundred rounds');
+  rc = processRound(s, cfg, { timestamp: T0 + 400_000, lclSeqNo: 102, connected: new Set([H.PEER_A]), inputs: [], facts: null });
+  const inherit = rc.intents.find((i) => i.kind === 'payout');
+  assert.equal(inherit.tx.Destination, HEIR);
+  assert.equal(inherit.tx.Amount, '400000');
+
+  // The heir's side: a Payment from the predecessor carrying Alice's key credits her — once,
+  // even if the fact repeats; a payment carrying no key, or from anyone else, is not a fact.
+  const heirCfg = makeConfig({ masterAddress: HEIR, predecessorAddress: 'rMaster' });
+  const h = initialState();
+  const inherited = [{ hash: 'HI1', peer: H.PEER_A, amount: '400000', ledger: 9 }];
+  rc = processRound(h, heirCfg, { timestamp: T0, lclSeqNo: 1, connected: new Set([H.PEER_A]), inputs: [], facts: { ledgerIndex: 10, masterBalance: '10400000', evrBalance: '0', channels: [], channelsComplete: true, inherited, inheritedScannedTo: 10 } });
+  assert.equal(h.peers[H.PEER_A].balance, '400000');
+  assert.deepEqual(H.outputsTo(rc, H.PEER_A)[0], { t: 'inherited', amt: '400000', tx: 'HI1', from: 'rMaster', balance: '400000' });
+  processRound(h, heirCfg, { timestamp: T0, lclSeqNo: 2, connected: new Set(), inputs: [], facts: { ledgerIndex: 11, masterBalance: '10400000', evrBalance: '0', channels: [], channelsComplete: true, inherited, inheritedScannedTo: 11 } });
+  assert.equal(h.peers[H.PEER_A].balance, '400000', 'credited once');
+  assert.equal(h.inheritance.scannedTo, 11);
+  processRound(h, heirCfg, { timestamp: T0, lclSeqNo: 3, connected: new Set(), inputs: [], facts: { ledgerIndex: 12, masterBalance: '10400000', evrBalance: '0', channels: [], channelsComplete: true, inherited: [{ hash: 'HI2', peer: 'not-a-key', amount: '5' }, { hash: 'HI3', peer: H.PEER_A, amount: '0' }], inheritedScannedTo: 12 } });
+  assert.equal(h.peers[H.PEER_A].balance, '400000');
+  const bal = handleReadRequest(h, heirCfg, H.PEER_A, JSON.stringify({ t: 'balance' }));
+  assert.deepEqual(bal.inherited, [{ tx: 'HI1', amt: '400000' }]);
+  assert.equal(handleReadRequest(h, heirCfg, H.PEER_A, JSON.stringify({ t: 'info' })).predecessorAddress, 'rMaster');
+});
+
+test('succession: the hosting kept while the XAH travels is shared by all nodes, no EVR leaves beside a renewal, and late money pays its own fee', () => {
+  const STEWARD = `ed${'5'.repeat(64)}`;
+  const HEIR = 'rHeirAccount1111111111111111111111';
+  const M = 3600_000;
+  const cfg = makeConfig({ masterAddress: 'rMaster', stewardKey: STEWARD, successionNoticeSec: 60, lastWillReserveDrops: '3000000', redeemThresholdDrops: '1000000000', baseFeeDrops: '12', leaseExtendAheadMoments: 2, leaseExtendMoments: 24, evrReserve: '0' });
+  const s = initialState();
+  s.rounds = 500;
+  const node = (id, hoursLeft) => ({ id, expiresAt: T0 + hoursLeft * M, signer: true, nomadPending: false, maxReached: false, leaseAmount: 1, life: 10, maxLife: 0 });
+  const facts = (extra = {}) => ({ ledgerIndex: 50, masterBalance: '30000000', evrBalance: '30', channels: [], channelsComplete: true, lease: { deadlineMs: T0 + 30 * M, quorum: 2, signers: 3, signerCount: 3, momentMs: M, nodes: [node('edA', 30), node('edB', 30), node('edC', 30)] }, ...extra });
+  const go = (lcl, ts, inputs = [], f = null) => processRound(s, cfg, { timestamp: ts, lclSeqNo: lcl, connected: new Set([STEWARD]), inputs, facts: f });
+  go(1, T0, [{ peer: STEWARD, raw: JSON.stringify({ t: 'succeed', addr: HEIR, nodes: [{ domain: 'heir.example.org', userPort: 26203 }] }) }], facts());
+  // No peers, no claims: the hand-over is only the treasury. The EVR goes first, less three
+  // moments (2 ahead + 1) for each of the three nodes: 30 - 9 = 21.
+  let rc = go(2, T0 + 61_000, [], facts());
+  assert.equal(s.succession.phase, 'handing-over');
+  const evr = rc.intents.find((i) => i.kind === 'bequest');
+  assert.equal(evr.tx.Amount.value, '21');
+  rc.applyIntentResults([{ id: evr.id, ok: true, hash: 'HE' }]);
+  // Now every node comes due at once. Each is renewed by three moments at most (its share of
+  // what was kept), one per round, and the XAH bequest — which does not spend EVR — goes out
+  // beside the first renewal; nothing else does.
+  const due = facts({ evrBalance: '9', validatedTxs: [{ hash: 'HE', resultCode: 'tesSUCCESS' }], lease: { deadlineMs: T0 + 1.5 * M, quorum: 2, signers: 3, signerCount: 3, momentMs: M, nodes: [node('edA', 1.5), node('edB', 1.5), node('edC', 1.5)] } });
+  rc = go(3, T0 + 62_000, [], due);
+  const extend = rc.intents.find((i) => i.kind === 'extend');
+  assert.ok(extend && extend.moments === 3, `three moments, not twenty-four: ${JSON.stringify(rc.intents)}`);
+  const xah = rc.intents.find((i) => i.kind === 'bequest');
+  assert.ok(xah && typeof xah.tx.Amount === 'string', 'the XAH can go beside a renewal');
+  assert.equal(xah.tx.Amount, String(30_000_000 - 3_000_000 - 2 * 60), 'reserve, its own fee and the fee of the EVR sweep to come');
+  rc.applyIntentResults([{ id: extend.id, ok: true, hash: 'HX1' }, { id: xah.id, ok: true, hash: 'HXAH' }]);
+  // The XAH is through: no more renewals, whatever is due — and the EVR sweep waits for a
+  // round without a renewal, which is now every round.
+  rc = go(4, T0 + 63_000, [], facts({ masterBalance: '3000060', evrBalance: '6', validatedTxs: [{ hash: 'HXAH', resultCode: 'tesSUCCESS' }], lease: due.lease }));
+  assert.ok(!rc.intents.some((i) => i.kind === 'extend'), 'nothing renewed once the XAH is through');
+  const sweep = rc.intents.find((i) => i.kind === 'bequest');
+  assert.equal(sweep.tx.Amount.value, '6', 'the EVR left is swept');
+  rc.applyIntentResults([{ id: sweep.id, ok: true, hash: 'HE2' }]);
+  rc = go(5, T0 + 64_000, [], facts({ ledgerIndex: 51, masterBalance: '3000000', evrBalance: '0', validatedTxs: [{ hash: 'HE2', resultCode: 'tesSUCCESS' }], lease: due.lease }));
+  assert.equal(s.succession.phase, 'done');
+  // A peer's money arrives late (0.5 XAH pushed on-ledger): handed over in full, the fee
+  // dipping the account just under its floor, as the ledger allows.
+  go(6, T0 + 65_000, [], facts({ ledgerIndex: 52, masterBalance: '3000000', evrBalance: '0', lease: due.lease }));
+  s.peers[H.PEER_A] = { balance: '500000', held: '0', payoutAddress: null, payoutTag: null, withdrawRequested: false, inflight: {}, pendingPayout: null, firstSeenLcl: 6, lastSeenLcl: 6 };
+  rc = go(7, T0 + 66_000, [], facts({ ledgerIndex: 53, masterBalance: '3500000', evrBalance: '0', lease: due.lease }));
+  assert.equal(s.succession.phase, 'handing-over');
+  const late = rc.intents.find((i) => i.kind === 'payout');
+  assert.equal(late.tx.Destination, HEIR);
+  assert.equal(late.tx.Amount, '500000');
+  rc.applyIntentResults([{ id: late.id, ok: true, hash: 'HL' }]);
+  rc = go(8, T0 + 67_000, [], facts({ ledgerIndex: 54, masterBalance: '2999940', evrBalance: '0', validatedTxs: [{ hash: 'HL', resultCode: 'tesSUCCESS' }], lease: due.lease }));
+  assert.equal(s.succession.phase, 'done', 'the XAH bequest measures against what the ledger kept: nothing to send, done again');
+  // The next late arrival finds the account under its floor: the fee comes out of the money
+  // itself and the peer keeps 60 drops of dust.
+  go(9, T0 + 68_000, [], facts({ ledgerIndex: 55, masterBalance: '2999940', evrBalance: '0', lease: due.lease }));
+  s.peers[H.PEER_A].balance = '200000';
+  rc = go(10, T0 + 69_000, [], facts({ ledgerIndex: 56, masterBalance: '3199940', evrBalance: '0', lease: due.lease }));
+  const late2 = rc.intents.find((i) => i.kind === 'payout');
+  assert.ok(late2, 'not deferred for ever');
+  assert.equal(late2.tx.Amount, String(200_000 - 60));
+  assert.equal(s.peers[H.PEER_A].balance, '60', 'the fee, as dust');
+});

@@ -85,6 +85,7 @@ fails:
 
 | reason | meaning |
 |---|---|
+| `connector has handed over to its successor` | The connector has been [succeeded](money.md#succession-the-heir): fund the heir (`successor` is returned) instead; the channel to this account can be closed. |
 | `connector is winding down` | The connector's [last will](money.md#if-the-cluster-dies-the-last-will) is executing: it takes no new money; `deadline` (ms since the epoch) says when its hosting ends. |
 | `channel not (yet) observed on ledger` | The cluster has not seen the channel in its last ledger observation. It looks every `factsEvery` rounds; retry in ~10 s. Also what you get if the channel's destination is not the connector's account. |
 | `channel is bound to another peer` | A channel is bound to the first peer that presents a valid claim on it and cannot be used by another identity afterwards. |
@@ -120,6 +121,24 @@ Marks your balance for payout in the next planning step if it is at least `minPa
 and the account has the funds on-ledger. Requires a payout address (`err` otherwise). Answered
 with `{"t":"ack","of":"withdraw"}`; the payout itself is reported by `payout` outputs.
 
+### `succeed` — name the heir (the steward only)
+
+```json
+{"t":"succeed","addr":"rHeir…","nodes":[{"domain":"host.example","userPort":26203,"contractId":"…"}],"build":"<sha256 hex>","noticeSec":604800}
+{"t":"succeed","cancel":true}
+```
+
+Accepted only from the HotPocket key configured as `stewardKey` (`err: not the steward`
+otherwise; `err: no steward: this connector cannot be succeeded` when none is configured).
+Names the cluster that inherits this one — its Xahau account, one to sixteen node endpoints
+(`domain`, `userPort`, optional `contractId`), the SHA-256 of its code (optional, 64 hex) — and
+asks for a notice of `noticeSec` seconds, which is raised to the configured minimum when
+shorter. Answered with `{"t":"ack","of":"succeed","addr":…,"deadline":…,"noticeSec":…}` and
+a `successor` output to every connected peer. `cancel` withdraws the name (`ack … cancelled:
+true`). Refused (`err: too late: …`) once a payment has reached the heir or is on its way, and
+(`err: the last will is running …`) while the last will executes. What follows is described in
+[money.md](money.md#succession-the-heir).
+
 ## Read requests (peer → node, answered immediately)
 
 Sent with the HotPocket client's read-request call, not as inputs. Sending one as an input
@@ -127,8 +146,8 @@ returns `err: read-only request sent as input`.
 
 | request | answer |
 |---|---|
-| `{"t":"info"}` | `ilpAddress` (yours), `connectorAddress` (the prefix), `assetCode`, `assetScale`, `feeBps`, `feeFlat`, `maxPacketAmount`, `minExpiryWindowMs`, `masterAddress` (the account to open channels to), `redeemThresholdDrops`, `payoutThresholdDrops`, `minPayoutDrops`, `lastWillSec`, `rounds` (rounds the contract has run), `stats` (`prepares`, `fulfills`, `rejects`, `expiries`, `claims`), `winding` (`true` while the last will executes), `lastWill` (`{ sinceLcl, sinceTs, deadlineMs }` or `null`), `lease` (the latest lease fact: `deadlineMs` when the signer quorum's hosting ends, `quorum`, `signers`, `momentMs`, `expiries` per signer node, latest first; `null` until observed), `leaseNote` (why the fact is missing or partial, e.g. a signer node without lease data; `null` when all is well), `leases` (per node, the renewal bookkeeping: `pending` intent, `attempts`, `backoffUntilLcl`, `extendedLcl`, `lastHash`) |
-| `{"t":"balance"}` | `balance` (drops available), `held` (drops in flight), `payoutAddress`, `pendingPayout` (the payout record in progress, or `null`), `lastWillTo` (`{ address, tag, source: "settle_to" \| "channel" }` — where the last will would pay you — or `null`) |
+| `{"t":"info"}` | `ilpAddress` (yours), `connectorAddress` (the prefix), `assetCode`, `assetScale`, `feeBps`, `feeFlat`, `maxPacketAmount`, `minExpiryWindowMs`, `masterAddress` (the account to open channels to), `redeemThresholdDrops`, `payoutThresholdDrops`, `minPayoutDrops`, `lastWillSec`, `rounds` (rounds the contract has run), `stats` (`prepares`, `fulfills`, `rejects`, `expiries`, `claims`), `winding` (`true` while the last will executes), `lastWill` (`{ sinceLcl, sinceTs, deadlineMs }` or `null`), `lease` (the latest lease fact: `deadlineMs` when the signer quorum's hosting ends, `quorum`, `signers`, `momentMs`, `expiries` per signer node, latest first; `null` until observed), `leaseNote` (why the fact is missing or partial, e.g. a signer node without lease data; `null` when all is well), `leases` (per node, the renewal bookkeeping: `pending` intent, `attempts`, `backoffUntilLcl`, `extendedLcl`, `lastHash`), `stewardKey` (the key that may name an heir, or `null`), `successionNoticeSec`, `successor` (`null`, or the heir: `address`, `nodes`, `build`, `phase` `announced` / `handing-over` / `done`, `deadline` (ms) when the hand-over starts, `announced`, `bequest` (the treasury's three payments and their status)), `predecessorAddress` (the cluster this one inherits from, or `null`), `inherited` (how many hand-over payments it has credited), `build` (the SHA-256 of the code this node runs) |
+| `{"t":"balance"}` | `balance` (drops available), `held` (drops in flight), `payoutAddress`, `pendingPayout` (the payout record in progress, or `null`), `lastWillTo` (`{ address, tag, source: "settle_to" \| "channel" }` — where the last will would pay you — or `null`), `inherited` (the hand-over payments from the predecessor credited to you: `tx`, `amt`) |
 | `{"t":"channels"}` | the channels bound to you — `id`, `owner`, `publicKey`, `fundedAmount`, `ledgerBalance` (already redeemed on-ledger), `lastClaimAmount`, `expiration`, `settleDelay`, `redeemPending`, `closePending` |
 
 Amounts are decimal strings of drops throughout. `balance` can dip below zero by at most the
@@ -146,8 +165,10 @@ prepaid.
 | `{"t":"payout","status":"failed","amt":…,"tx":…,"reason":…,"retryAfterRounds":…}` | It was rejected, never validated, or (`reason: submission lost`) planned by a round that died before submitting it; the amount is back in your balance and will be tried again after `retryAfterRounds` rounds (20, doubling per failure, at most 2 000; 0 for a lost submission, which is nobody's fault). |
 | `{"t":"last_will","active":true,"deadline":…,"balance":…,"payoutTo":…,"payoutSource":…}` | The connector is winding down: its hosting ends at `deadline` (ms since the epoch) and your `balance` is being paid to `payoutTo` (`payoutSource` `settle_to` or `channel`). With no known home, `payoutTo` is `null` and a `hint` asks for a `settle_to`. Payouts made this way carry `"lastWill":true`. Sent to every connected peer when the wind-down starts. |
 | `{"t":"last_will","active":false,"deadline":…}` | The hosting was extended after all; normal operation has resumed. |
-| `{"t":"ack","of":"settle_to"\|"withdraw",…}` | Acknowledgement of a setting. |
-| `{"t":"err","reason":…,"ref":…}` | Something malformed or impossible: `not json`, `missing type`, `bad id`, `bad packet`, `bad channel`, `bad amount`, `bad signature`, `bad address`, `bad tag`, `unknown type`, `bad size`, `connector is full`, `undecodable ILP packet`, `no such pending packet`, `fulfillment does not match condition`, `set a payout address first (settle_to)`, `read-only request sent as input`. |
+| `{"t":"successor","phase":"announced"\|"handing-over"\|"done"\|"none","addr":…,"nodes":[…],"build":…,"deadline":…,"announced":…}` | The steward named an heir (`announced`: normal operation continues until `deadline`, ms since the epoch; withdraw before then if you do not want to follow), the hand-over has begun (`handing-over`: nothing more is accepted; your balance is on its way to the heir's account under your key, or to your address if you asked to withdraw), it is complete (`done`), or the name was taken back (`none`). Reconnect to one of `nodes` with the same key: the heir credits what it receives to it. Payouts made to the heir carry `"inherit":true` and `"to"`. Sent to every connected peer at each change; `info` shows the current state to anyone. |
+| `{"t":"inherited","amt":…,"tx":…,"from":…,"balance":…}` | This connector inherited a balance for your key from its predecessor `from` (the Payment `tx`); `balance` is your new balance here. |
+| `{"t":"ack","of":"settle_to"\|"withdraw"\|"succeed",…}` | Acknowledgement of a setting. |
+| `{"t":"err","reason":…,"ref":…}` | Something malformed or impossible: `not json`, `missing type`, `bad id`, `bad packet`, `bad channel`, `bad amount`, `bad signature`, `bad address`, `bad tag`, `unknown type`, `bad size`, `connector is full`, `undecodable ILP packet`, `no such pending packet`, `fulfillment does not match condition`, `set a payout address first (settle_to)`, `read-only request sent as input`, `bad nodes`, `bad build`, `bad notice`, `not the steward`, `no steward: …`, `no heir is named`, `too late: …`, `the last will is running: …`, `the heir cannot be this cluster`. |
 
 ## ILP rejection codes the connector emits
 
@@ -156,6 +177,7 @@ prepaid.
 | `F00` | `duplicate packet id` / `invalid destination address` / `invalid amount` | Malformed or repeated Prepare. |
 | `F02` | `destination not reachable through this connector` / `unknown peer` / `cannot route to self` | The destination is not one of the connector's peers. |
 | `F02` | `connector is winding down: its hosting ends soon and balances are being paid out` | The connector's last will is executing; it routes nothing any more. Final, so STREAM stops rather than retrying; your balance is on its way to your payout address. |
+| `F02` | `connector has handed over to its successor at r…: reconnect there (see the info read request)` | This connector has been succeeded ([money.md](money.md#succession-the-heir)); your balance is with the heir under the same key. `info` has its address and node endpoints. |
 | `F08` | `packet exceeds maximum amount` | Amount above `maxPacketAmount`; the data field carries the received and maximum amounts (RFC 27 F08 format), which STREAM uses to size its packets. |
 | `R00` | `transfer timed out` | The forwarded packet expired without a reply. |
 | `R02` | `insufficient timeout` | Your `expiresAt` leaves less than two expiry windows. |

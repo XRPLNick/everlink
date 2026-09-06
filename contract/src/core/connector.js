@@ -27,6 +27,12 @@
 //     when the nodes' hosting is about to lapse and has not been extended, the connector stops
 //     taking money, redeems every claim and pays every peer out to where its money belongs —
 //     while it can still sign. Driven by the same lease fact.
+//   * Succession: the only change a person can make to a running cluster is to tell it which
+//     cluster inherits it. The steward key names an heir; peers get notice, during which
+//     anything can be withdrawn; then every balance is handed to the heir as a payment tagged
+//     with its peer's key (the heir credits the same identity), the treasury follows, and this
+//     cluster stops renewing its leases and dies with them. The steward never touches a
+//     peer's money.
 
 const { toBig, str, toSigned, sstr, bpsOf, min: bigMin } = require('./amounts');
 const ilp = require('./ilp');
@@ -47,19 +53,33 @@ const LEASE_FACT_LAG_ROUNDS = 100; // after a renewal, wait this long for the fa
 const DEFAULT_MOMENT_MS = 3600000;
 const TF_CLOSE = 0x00020000;      // PaymentChannelClaim flag: close the channel (immediate for the destination)
 const MEMO_TYPE = Buffer.from('everlink/intent').toString('hex').toUpperCase();
+const INHERIT_MEMO_TYPE = Buffer.from('everlink/inherit').toString('hex').toUpperCase();
+const BEQUEST_MEMO_TYPE = Buffer.from('everlink/bequest').toString('hex').toUpperCase();
+const PEER_KEY_RE = /^ed[0-9a-f]{64}$/;
+const BEQUEST_BACKOFF_ROUNDS = 20;  // a bequest the ledger rejected is tried again after this, doubling, up to PAYOUT_BACKOFF_MAX_ROUNDS
+const BEQUEST_EVR_ATTEMPTS = 5;     // ... the EVR only this many times; the XAH shrinks by BEQUEST_SHRINK_DROPS per rejection until it goes through or is not worth sending
+const BEQUEST_SHRINK_DROPS = 100000n;
+const INHERIT_FALLBACK_FAILURES = 3; // an heir that keeps refusing a peer's balance: the peer's own home is tried instead (and the heir again after that fails)
+const LAST_WILL_HEIR_GRACE_ROUNDS = 100; // a hand-over forced by the last will: homeless peers get this long after the notice to name an address before their balance goes to the heir
+const DEFAULT_SIGNERS = 3;
 
 // Every transaction the cluster submits names the intent it fulfils in a memo, so a round that
 // died between submitting and recording can be reconciled against the ledger afterwards.
-function intentMemo(id) {
-  return [{ Memo: { MemoType: MEMO_TYPE, MemoData: Buffer.from(id).toString('hex').toUpperCase() } }];
-}
-function intentIdFromMemos(memos) {
+function memo(type, data) { return { Memo: { MemoType: type, MemoData: Buffer.from(data).toString('hex').toUpperCase() } }; }
+function intentMemo(id) { return [memo(MEMO_TYPE, id)]; }
+// A hand-over payment: the intent memo, and the key of the peer whose balance it carries, which
+// the successor credits to the same key. A bequest carries the treasury and no peer.
+function inheritMemo(id, peer) { return [memo(MEMO_TYPE, id), memo(INHERIT_MEMO_TYPE, peer)]; }
+function bequestMemo(id) { return [memo(MEMO_TYPE, id), memo(BEQUEST_MEMO_TYPE, 'treasury')]; }
+function memoData(memos, type) {
   for (const m of memos || []) {
     const memo = m && m.Memo;
-    if (memo && String(memo.MemoType || '').toUpperCase() === MEMO_TYPE && memo.MemoData) return Buffer.from(memo.MemoData, 'hex').toString('utf8');
+    if (memo && String(memo.MemoType || '').toUpperCase() === type && memo.MemoData) return Buffer.from(memo.MemoData, 'hex').toString('utf8');
   }
   return null;
 }
+function intentIdFromMemos(memos) { return memoData(memos, MEMO_TYPE); }
+function inheritedPeerFromMemos(memos) { const k = memoData(memos, INHERIT_MEMO_TYPE); return k && PEER_KEY_RE.test(k) ? k : null; }
 
 const DEFAULT_CONFIG = Object.freeze({
   // ILP
@@ -101,6 +121,15 @@ const DEFAULT_CONFIG = Object.freeze({
   // most urgent node first, one per round. 0 for leaseExtendAheadMoments disables renewals.
   leaseExtendAheadMoments: 2,
   leaseExtendMoments: 24,
+  // Succession (see money.md). The steward — one HotPocket user key, the deployer's own — can do
+  // exactly one thing: name the cluster that inherits this one. Peers get at least this much
+  // notice, during which anything can be withdrawn; then every balance is handed to the heir as
+  // a payment the heir credits to the same peer key, and the treasury follows. null: no steward,
+  // and this cluster cannot be succeeded.
+  stewardKey: null,
+  successionNoticeSec: 604800,
+  // The cluster this one inherited from: its `everlink/inherit` payments credit peers here.
+  predecessorAddress: null,
 });
 
 function makeConfig(overrides = {}) {
@@ -123,9 +152,12 @@ function initialState() {
       lease: null,          // latest voted lease fact: { deadlineMs, quorum, signers, momentMs, ... }
       leaseNote: null,      // why the bridge could not (fully) tell, when it could not
       clock: null,          // Evernode's moment clock once a vote carried it: { momentSec, baseIdx }
+      accountReserve: null, // the ledger's own reserve for the account (base + owner count x increment), when the bridge can tell
     },
     lastWill: null,         // set while winding down: { sinceLcl, sinceTs, deadlineMs }
     leases: {},             // node pubkey -> renewal bookkeeping: { pending, attempts, backoffUntilLcl, lastLcl, extendedLcl, moments }
+    succession: null,       // the heir, once named: { to: { address, nodes, build }, phase, deadlineTs, ... }
+    inheritance: { scannedTo: 0, credited: {} }, // hand-over payments from the predecessor, credited once each (by hash)
     stats: { prepares: 0, fulfills: 0, rejects: 0, expiries: 0, claims: 0 },
   };
 }
@@ -213,6 +245,7 @@ class RoundContext {
     // Evernode's moment clock, once any vote carried it: from then on every node derives the
     // lease fact from this agreed value rather than from what it cached itself.
     if (facts.clock && facts.clock.momentSec > 0 && Number.isFinite(facts.clock.baseIdx)) t.clock = { momentSec: facts.clock.momentSec, baseIdx: facts.clock.baseIdx };
+    if (facts.accountReserve !== undefined && facts.accountReserve !== null) { try { t.accountReserve = str(facts.accountReserve); } catch (e) { /* not a number: ignored */ } }
 
     // Payouts planned in a round that never got to record its submissions (the process died
     // between submitting and saving): the bridge looked for them on the ledger by their memo.
@@ -221,9 +254,8 @@ class RoundContext {
       if (!po || po.status !== 'planned') continue;
       if (r.hash) {
         po.status = 'submitted'; po.txHash = r.hash;
-        const msg = { t: 'payout', status: 'submitted', amt: po.amount, tx: r.hash };
-        if (po.lastWill) msg.lastWill = true;
-        this.out(po.peer, msg);
+        if (po.bequest) { const b = state.succession && state.succession.bequest && state.succession.bequest[po.bequest]; if (b) { b.status = 'submitted'; b.hash = r.hash; } }
+        else this.out(po.peer, this.payoutMsg(po, { status: 'submitted', tx: r.hash }));
         this.note(`payout ${r.id} recovered from the ledger as ${r.hash}`);
         if (r.resultCode) this.settleTx(r.hash, r.resultCode === 'tesSUCCESS', r.resultCode);
       } else if (r.lost) {
@@ -232,6 +264,25 @@ class RoundContext {
       }
     }
     if (facts.leaseNote !== undefined) t.leaseNote = facts.leaseNote || null;
+
+    // Balances handed over by the predecessor cluster: a Payment from its account carrying a
+    // peer's key credits that key here, once per transaction hash, whoever's fact carried it.
+    if (facts.inherited || facts.inheritedScannedTo !== undefined) {
+      if (!state.inheritance) state.inheritance = { scannedTo: 0, credited: {} };
+      const inh = state.inheritance;
+      for (const h of facts.inherited || []) {
+        if (!h || !h.hash || inh.credited[h.hash] || !PEER_KEY_RE.test(String(h.peer || ''))) continue;
+        let amount;
+        try { amount = toBig(h.amount); } catch (e) { continue; }
+        if (amount <= 0n) continue;
+        const p = ensurePeer(state, h.peer, this.lcl, this.config);
+        p.balance = sstr(toSigned(p.balance) + amount);
+        inh.credited[h.hash] = { peer: h.peer, amount: str(amount), lcl: this.lcl };
+        this.note(`inherited ${amount} drops for ${h.peer.slice(0, 10)} from ${this.config.predecessorAddress} (${h.hash})`);
+        this.out(h.peer, { t: 'inherited', amt: str(amount), tx: h.hash, from: this.config.predecessorAddress, balance: p.balance });
+      }
+      if (Number(facts.inheritedScannedTo) > (inh.scannedTo || 0)) inh.scannedTo = Number(facts.inheritedScannedTo);
+    }
 
     // Channels paying into the connector.
     const seen = new Set();
@@ -286,6 +337,7 @@ class RoundContext {
     const { state, config } = this;
     const lease = state.treasury.lease;
     const peersConnected = () => [...this.connected].filter((pub) => state.peers[pub]).sort();
+    if (state.succession && state.succession.phase === 'done') return; // everything has gone to the heir
     if (!config.lastWillSec) {
       if (state.lastWill) { state.lastWill = null; this.note('last will disabled by configuration; back to normal operation'); }
       return;
@@ -309,16 +361,102 @@ class RoundContext {
     }
   }
 
+  // Succession, phase two. The notice has been served — or the hosting is lapsing anyway and
+  // the last will would otherwise pay everyone out to their own accounts: with an heir named,
+  // the balances go there instead, which also serves the peers who never gave an address.
+  handOver() {
+    const { state, config } = this;
+    const s = state.succession;
+    if (!s) return;
+    if (s.phase === 'done') {
+      // Money that turns up after everything went to the heir (a late inheritance from an older
+      // predecessor, a channel pushed on-ledger, a late payment) is handed over too — measured
+      // against the lowest balance seen since, so what the ledger insisted on keeping is not
+      // mistaken for new money and sent again and again.
+      const balance = toBig(state.treasury.masterBalance);
+      // (only balances observed after the bequest can say what was left)
+      if ((state.treasury.ledgerIndex || 0) > (s.doneLedger || 0) && (s.settledBalance === undefined || s.settledBalance === null || balance < toBig(s.settledBalance))) s.settledBalance = str(balance);
+      const peerMoney = Object.values(state.peers).some((p) => toSigned(p.balance) >= toBig(config.lastWillMinDrops));
+      const fresh = s.settledBalance !== undefined && s.settledBalance !== null ? balance - toBig(s.settledBalance) : 0n;
+      if (!peerMoney && fresh < toBig(config.lastWillMinDrops) + this.txFee()) return;
+      s.phase = 'handing-over'; s.sinceLcl = this.lcl; s.sinceTs = this.ts; s.reentries = (s.reentries || 0) + 1;
+      if (s.bequest) { s.bequest.xah = { status: 'pending', attempts: 0, backoffUntilLcl: 0, hash: null }; s.bequest.evr2 = { status: 'pending', attempts: 0, backoffUntilLcl: 0, hash: null }; }
+      this.note(`succession: money arrived after the hand-over; handing it over to ${s.to.address}`);
+      this.broadcastSuccessor();
+      return;
+    }
+    if (s.phase !== 'announced') return;
+    const byNotice = this.ts >= s.deadlineTs;
+    if (!byNotice && !state.lastWill) return;
+    s.phase = 'handing-over'; s.sinceLcl = this.lcl; s.sinceTs = this.ts; s.reason = byNotice ? 'notice served' : 'last will';
+    this.note(`succession: handing over to ${s.to.address} (${s.reason})`);
+    this.broadcastSuccessor();
+  }
+
+  successorNotice() {
+    const s = this.state.succession;
+    if (!s) return { t: 'successor', phase: 'none' };
+    return { t: 'successor', phase: s.phase, addr: s.to.address, nodes: s.to.nodes, build: s.to.build, deadline: s.deadlineTs, announced: s.announcedTs };
+  }
+  broadcastSuccessor() {
+    const msg = this.successorNotice();
+    for (const pub of [...this.connected].filter((p) => this.state.peers[p]).sort()) this.out(pub, msg);
+  }
+
   lastWillNotice(pub) {
     const p = this.state.peers[pub];
     const home = payoutHome(this.state, pub);
     const msg = { t: 'last_will', active: true, deadline: this.state.lastWill.deadlineMs, balance: p ? p.balance : '0', payoutTo: home ? home.address : null, payoutSource: home ? home.source : null };
-    if (!home) msg.hint = 'no payout address and no channel of yours is known: send settle_to to be paid out';
+    const heir = this.state.succession && this.state.succession.to.address;
+    if (heir) msg.heir = heir;
+    if (!home) msg.hint = heir ? `no payout address and no channel of yours is known: your balance goes to the heir ${heir}` : 'no payout address and no channel of yours is known: send settle_to to be paid out';
     return msg;
+  }
+
+  // What a multisigned transaction really costs: everpocket submits with the base fee times
+  // the number of signers plus two. The signer count comes from the lease fact.
+  txFee() {
+    const lease = this.state.treasury.lease;
+    const signers = lease && Number(lease.signerCount) > 0 ? Number(lease.signerCount) : (lease && Number(lease.signers) > 0 ? Number(lease.signers) : DEFAULT_SIGNERS);
+    return toBig(this.config.baseFeeDrops) * BigInt(signers + 2);
+  }
+
+  // What must stay in the account: the operating reserve normally; while winding down or
+  // handing over, only the ledger's own reserve — the configured figure, or the observed one
+  // when the bridge could tell and it is higher (owner count grows with every lease token).
+  reserveFloor(winding) {
+    const { config, state } = this;
+    let floor = winding ? bigMin(toBig(config.reserveDrops), toBig(config.lastWillReserveDrops)) : toBig(config.reserveDrops);
+    if (state.treasury.accountReserve) { const seen = toBig(state.treasury.accountReserve); if (seen > floor) floor = seen; }
+    return floor;
+  }
+
+  payoutMsg(po, fields) {
+    const msg = { t: 'payout', amt: po.amount, ...fields };
+    if (po.lastWill) msg.lastWill = true;
+    if (po.inherit) { msg.inherit = true; msg.to = po.destination; }
+    return msg;
+  }
+
+  // A bequest (the treasury's own hand-over) has no peer to refund or tell; its record is kept
+  // on the succession so the next attempt waits out a backoff.
+  bequestResult(po, ok, hash, reason, countsAsFailure = true) {
+    const s = this.state.succession;
+    const b = s && s.bequest && s.bequest[po.bequest];
+    if (!b) return;
+    if (ok) { b.status = 'validated'; b.hash = hash || b.hash; if (po.destination === s.to.address) s.delivered = (s.delivered || 0) + 1; this.note(`succession: ${po.bequest} bequest validated (${b.hash})`); return; }
+    if (!countsAsFailure) { b.status = 'pending'; b.hash = null; this.note(`succession: ${po.bequest} bequest was never submitted; again`); return; }
+    b.status = 'failed'; b.attempts = (b.attempts || 0) + 1; b.lastError = String(reason || 'unknown').slice(0, 120);
+    // The XAH is sent for a little less each time, so there is nothing to wait for (and a real
+    // submission reports no tec code, only that it was not accepted). The EVR, which cannot
+    // change, backs off like a payout.
+    b.backoffUntilLcl = this.lcl + (po.bequest === 'xah' ? BEQUEST_BACKOFF_ROUNDS : Math.min(BEQUEST_BACKOFF_ROUNDS * 2 ** Math.max(0, b.attempts - 1), PAYOUT_BACKOFF_MAX_ROUNDS));
+    this.note(`succession: ${po.bequest} bequest failed (${b.lastError}); attempt ${b.attempts}, next in ${b.backoffUntilLcl - this.lcl} rounds`);
   }
 
   payoutFailed(id, po, reason, hash, { countsAsFailure = true } = {}) {
     const { state } = this;
+    if (po.bequest) { delete state.payouts[id]; this.bequestResult(po, false, hash, reason, countsAsFailure); return; }
     const peer = state.peers[po.peer];
     if (peer) {
       // Money never left: give it back, and do not try again every round (fees are charged even
@@ -326,16 +464,22 @@ class RoundContext {
       // A submission that never happened cost nothing and is not the address's fault.
       peer.balance = sstr(toSigned(peer.balance) + toBig(po.amount));
       if (peer.pendingPayout === id) peer.pendingPayout = null;
-      if (countsAsFailure) {
+      if (po.withdraw) peer.withdrawRequested = true; // what the peer asked for still stands
+      if (countsAsFailure && po.inherit) {
+        // The heir would not take it: counted apart from the peer's own address's failures, so
+        // that neither history decides the other's fate.
+        peer.inheritFailures = (peer.inheritFailures || 0) + 1;
+        peer.payoutBackoffUntilLcl = this.lcl + payoutBackoff(peer.inheritFailures);
+      } else if (countsAsFailure) {
         peer.payoutFailures = (peer.payoutFailures || 0) + 1;
         peer.payoutBackoffUntilLcl = this.lcl + payoutBackoff(peer.payoutFailures);
+        if (po.lastWill && this.state.succession) peer.inheritFailures = 0; // home failed too: the heir gets another turn
       }
     }
     delete state.payouts[id];
-    const msg = { t: 'payout', status: 'failed', amt: po.amount, reason };
+    const msg = this.payoutMsg(po, { status: 'failed', reason });
     if (hash) msg.tx = hash;
     if (peer) msg.retryAfterRounds = Math.max(0, (peer.payoutBackoffUntilLcl || 0) - this.lcl);
-    if (po.lastWill) msg.lastWill = true;
     this.out(po.peer, msg);
   }
 
@@ -346,10 +490,10 @@ class RoundContext {
       const peer = state.peers[p.peer];
       if (ok) {
         p.status = 'validated';
+        if (p.bequest) { delete state.payouts[id]; this.bequestResult(p, true, hash); continue; }
+        if (p.inherit && state.succession && p.destination === state.succession.to.address) state.succession.delivered = (state.succession.delivered || 0) + 1;
         if (peer) { peer.payoutFailures = 0; peer.payoutBackoffUntilLcl = 0; if (peer.pendingPayout === id) peer.pendingPayout = null; }
-        const msg = { t: 'payout', status: 'validated', amt: p.amount, tx: hash };
-        if (p.lastWill) msg.lastWill = true;
-        this.out(p.peer, msg);
+        this.out(p.peer, this.payoutMsg(p, { status: 'validated', tx: hash }));
         delete state.payouts[id];
       } else {
         this.payoutFailed(id, p, resultCode, hash);
@@ -407,7 +551,7 @@ class RoundContext {
     const parsed = codec.parseInput(raw);
     if (parsed.error) { this.out(peer, { t: 'err', reason: parsed.error }); return; }
     const msg = parsed.msg;
-    if (!this.state.peers[peer] && Object.keys(this.state.peers).length >= this.config.maxPeers) {
+    if (!this.state.peers[peer] && peer !== this.config.stewardKey && Object.keys(this.state.peers).length >= this.config.maxPeers) {
       return this.out(peer, { t: 'err', reason: 'connector is full' });
     }
     ensurePeer(this.state, peer, this.lcl, this.config);
@@ -416,6 +560,7 @@ class RoundContext {
       case 'claim': return this.handleClaim(peer, msg);
       case 'settle_to': return this.handleSettleTo(peer, msg);
       case 'withdraw': return this.handleWithdraw(peer);
+      case 'succeed': return this.handleSucceed(peer, msg);
       default: return this.out(peer, { t: 'err', reason: 'read-only request sent as input', ref: msg.t });
     }
   }
@@ -443,6 +588,8 @@ class RoundContext {
     }
 
     state.stats.prepares += 1;
+    const succ = state.succession;
+    if (succ && succ.phase !== 'announced') return rej('F02', `connector has handed over to its successor at ${succ.to.address}: reconnect there (see the info read request)`);
     if (state.lastWill) return rej('F02', 'connector is winding down: its hosting ends soon and balances are being paid out');
     const from = state.peers[peer];
     if (from.inflight[id]) return rej('F00', 'duplicate packet id');
@@ -534,6 +681,8 @@ class RoundContext {
   handleClaim(peer, { channel, amount, signature }) {
     const { state } = this;
     const ack = (ok, extra) => this.out(peer, { t: 'claim_ack', ch: channel, amt: amount, ok, ...extra });
+    const succ = state.succession;
+    if (succ && succ.phase !== 'announced') return ack(false, { reason: 'connector has handed over to its successor', successor: succ.to.address });
     if (state.lastWill) return ack(false, { reason: 'connector is winding down', deadline: state.lastWill.deadlineMs });
     const ch = state.channels[channel];
     if (!ch) return ack(false, { reason: 'channel not (yet) observed on ledger' });
@@ -580,12 +729,48 @@ class RoundContext {
     this.out(peer, { t: 'ack', of: 'withdraw' });
   }
 
+  // The steward names the heir (or takes the name back while the notice still runs). The
+  // notice can be made longer than the configured minimum, never shorter.
+  handleSucceed(peer, msg) {
+    const { state, config } = this;
+    if (!config.stewardKey) return this.out(peer, { t: 'err', reason: 'no steward: this connector cannot be succeeded' });
+    if (peer !== config.stewardKey) return this.out(peer, { t: 'err', reason: 'not the steward' });
+    const s = state.succession;
+    // A hand-over that has delivered nothing yet can still be taken back (the heir turned out
+    // unable to receive); one that has cannot, and neither can a finished one.
+    const inFlight = Object.values(state.payouts).some((po) => po.inherit || po.bequest);
+    const revocable = !s || s.phase === 'announced' || (s.phase === 'handing-over' && !(s.delivered > 0) && !inFlight);
+    const why = s && (s.delivered > 0 ? `${s.delivered} payment(s) have reached the heir` : inFlight ? 'payments to the heir are in flight (try again in a round or two)' : `the hand-over is ${s.phase}`);
+    if (msg.cancel) {
+      if (!s) return this.out(peer, { t: 'err', reason: 'no heir is named' });
+      if (!revocable) return this.out(peer, { t: 'err', reason: `too late: ${why}` });
+      state.succession = null;
+      for (const p of Object.values(state.peers)) { if (p.inheritFailures) { p.inheritFailures = 0; p.payoutBackoffUntilLcl = 0; } }
+      this.note(`succession: the steward withdrew the heir ${s.to.address}${s.phase === 'handing-over' ? ' during the hand-over (nothing had reached it)' : ''}`);
+      this.broadcastSuccessor();
+      return this.out(peer, { t: 'ack', of: 'succeed', cancelled: true });
+    }
+    if (!revocable) return this.out(peer, { t: 'err', reason: `too late: ${why}` });
+    if (state.lastWill) return this.out(peer, { t: 'err', reason: 'the last will is running: an heir has to be named before the hosting lapses' });
+    if (msg.address === config.masterAddress) return this.out(peer, { t: 'err', reason: 'the heir cannot be this cluster' });
+    const noticeSec = Math.max(Number(config.successionNoticeSec) || 0, Number(msg.noticeSec) || 0);
+    state.succession = {
+      to: { address: msg.address, nodes: msg.nodes, build: msg.build || null },
+      phase: 'announced', announcedLcl: this.lcl, announcedTs: this.ts, deadlineTs: this.ts + noticeSec * 1000, noticeSec,
+      bequest: null, delivered: 0,
+    };
+    for (const p of Object.values(state.peers)) { if (p.inheritFailures) { p.inheritFailures = 0; p.payoutBackoffUntilLcl = 0; } }
+    this.note(`succession: heir ${msg.address} named by the steward; hand-over after ${noticeSec} s`);
+    this.broadcastSuccessor();
+    this.out(peer, { t: 'ack', of: 'succeed', addr: msg.address, deadline: state.succession.deadlineTs, noticeSec });
+  }
+
   // ---- Settlement & treasury planning -------------------------------------------------
 
   liabilities() {
     let sum = 0n;
     for (const p of Object.values(this.state.peers)) sum += toSigned(p.balance) + toBig(p.held);
-    for (const po of Object.values(this.state.payouts)) sum += toBig(po.amount);
+    for (const po of Object.values(this.state.payouts)) if (!po.bequest) sum += toBig(po.amount);
     return sum;
   }
 
@@ -609,6 +794,10 @@ class RoundContext {
     const known = new Set(nodes.map((n) => n.id));
     for (const id of Object.keys(state.leases)) if (!known.has(id)) delete state.leases[id];
     if (!config.leaseExtendAheadMoments || !nodes.length) return;
+    const succ = state.succession;
+    if (succ && succ.phase === 'done') return; // the heir has everything: let the leases run out
+    // The XAH is on its way or through: the EVR that is left is for the heir, not for hosting.
+    if (succ && succ.phase === 'handing-over' && succ.bequest && (succ.bequest.xah.status === 'validated' || succ.bequest.xah.status === 'skipped')) return;
     const ahead = config.leaseExtendAheadMoments * (lease.momentMs || DEFAULT_MOMENT_MS);
     const due = nodes
       .filter((n) => typeof n.expiresAt === 'number' && !n.nomadPending && !n.maxReached && n.expiresAt - this.ts <= ahead)
@@ -631,6 +820,8 @@ class RoundContext {
       // How much to buy: the configured amount, within the node's maximum life, and — when the
       // fact says what a moment costs — within the EVR on hand (never less than one moment).
       let moments = config.leaseExtendMoments;
+      // Handing over: the EVR kept back is a few moments for every node, so no node takes more.
+      if (succ && succ.phase === 'handing-over') moments = Math.min(moments, config.leaseExtendAheadMoments + 1);
       if (n.maxLife > 0 && n.life >= 0) moments = Math.min(moments, n.maxLife - n.life);
       if (n.leaseAmount > 0) {
         const evr = Number(state.treasury.evrBalance) - (Number(state.treasury.evrSpentSinceFact) || 0);
@@ -652,7 +843,9 @@ class RoundContext {
     if (!config.masterAddress) return;
     const master = config.masterAddress;
     const fee = config.baseFeeDrops;
-    const winding = !!state.lastWill;
+    const succ = state.succession;
+    const handingOver = !!(succ && succ.phase === 'handing-over');
+    const winding = !!state.lastWill || handingOver;
     // Each intent is a multisign election over NPL and a ledger submission; a round that tries
     // to do dozens would hit HotPocket's execution limit and die with its submissions
     // unrecorded. Whatever does not fit is planned in the next round — the order is
@@ -712,34 +905,122 @@ class RoundContext {
     //    claims and released holds included — for as long as the cluster can still sign. The
     //    wind-down keeps back only the ledger's own reserve, not the operating buffer: the
     //    buffer is peers' money too once there is no tomorrow to buffer for.
-    const reserve = winding ? bigMin(toBig(config.reserveDrops), toBig(config.lastWillReserveDrops)) : toBig(config.reserveDrops);
+    //    Handing over to an heir: every balance goes to the heir's account as a payment tagged
+    //    with the peer's key, which the heir credits to that key — except a peer who asked to
+    //    withdraw and named an address, who is paid there as asked; a peer with a home when the
+    //    hand-over was forced by the last will, who is paid home as the last will promised (only
+    //    the homeless go to the heir on that path); and a peer the heir keeps refusing, whose
+    //    home is tried instead.
+    const reserve = this.reserveFloor(winding);
     let available = toBig(state.treasury.masterBalance) - reserve;
-    for (const po of Object.values(state.payouts)) available -= toBig(po.amount);
+    for (const po of Object.values(state.payouts)) if (po.bequest !== 'evr') available -= toBig(po.amount);
     const peers = Object.keys(state.peers).sort(); // deterministic order
+    let unsettled = 0; // balances still to hand over (dust and deferred ones included)
     for (const pub of peers) {
-      if (!room()) break;
       const p = state.peers[pub];
-      if (p.pendingPayout || (p.payoutBackoffUntilLcl || 0) > this.lcl) continue;
       const bal = toSigned(p.balance);
+      if (handingOver && (bal >= toBig(config.lastWillMinDrops) || p.pendingPayout || toBig(p.held) > 0n)) unsettled += 1;
+      if (!room()) continue;
+      if (p.pendingPayout || (p.payoutBackoffUntilLcl || 0) > this.lcl) continue;
       let home = p.payoutAddress ? { address: p.payoutAddress, tag: p.payoutTag } : null;
-      if (winding) {
+      let inherit = false;
+      const asked = !!(p.withdrawRequested && home);
+      if (handingOver) {
+        if (bal < toBig(config.lastWillMinDrops)) continue;
+        const own = asked ? home
+          : succ.reason === 'last will' ? (home || payoutHome(state, pub))
+            : (p.inheritFailures || 0) >= INHERIT_FALLBACK_FAILURES ? (home || payoutHome(state, pub)) : null;
+        if (own) home = own; else {
+          // Forced by the last will, a homeless peer was just told to name an address: give it time.
+          if (succ.reason === 'last will' && this.lcl - (succ.sinceLcl || 0) < LAST_WILL_HEIR_GRACE_ROUNDS) continue;
+          home = { address: succ.to.address, tag: null }; inherit = true;
+        }
+      } else if (winding) {
         home = home || payoutHome(state, pub);
         if (!home || bal < toBig(config.lastWillMinDrops)) continue;
       } else {
         const due = bal >= toBig(config.payoutThresholdDrops) || (p.withdrawRequested && bal >= toBig(config.minPayoutDrops));
         if (!home || !due) continue;
       }
-      if (bal > available) { this.note(`payout to ${pub} deferred: waiting for redemptions`); continue; }
+      let pay = bal;
+      if (bal > available) {
+        // A late arrival after the hand-over: the account sits at its floor, so the fee has to
+        // come out of the money itself — the peer keeps the difference as dust.
+        if (handingOver && succ.reentries > 0 && available >= toBig(config.lastWillMinDrops) && bal - available <= this.txFee()) pay = available;
+        else { this.note(`payout to ${pub} deferred: waiting for redemptions`); continue; }
+      }
       const intentId = nextId(state, 'p');
-      p.balance = '0';
+      p.balance = str(bal - pay);
       p.withdrawRequested = false;
       p.pendingPayout = intentId;
       const tag = home.tag !== null && home.tag !== undefined ? home.tag : null;
-      state.payouts[intentId] = { peer: pub, amount: str(bal), destination: home.address, tag, status: 'planned', txHash: null, lcl: this.lcl, plannedLedger: ledger, lastWill: winding };
-      available -= bal;
-      const tx = { TransactionType: 'Payment', Account: master, Destination: home.address, Amount: str(bal), Fee: fee, Memos: intentMemo(intentId) };
+      state.payouts[intentId] = { peer: pub, amount: str(pay), destination: home.address, tag, status: 'planned', txHash: null, lcl: this.lcl, plannedLedger: ledger, lastWill: winding, inherit, withdraw: asked };
+      available -= pay;
+      const tx = { TransactionType: 'Payment', Account: master, Destination: home.address, Amount: str(pay), Fee: fee, Memos: inherit ? inheritMemo(intentId, pub) : intentMemo(intentId) };
       if (tag !== null) tx.DestinationTag = tag;
       this.intents.push({ id: intentId, kind: 'payout', peer: pub, tx });
+    }
+
+    //    The bequest: once every peer is settled and every claim redeemed, the treasury follows —
+    //    the EVR first, less a few moments of every node's hosting so the cluster outlives the
+    //    XAH's journey; then the XAH, down to the ledger's own reserve less the real fee; then
+    //    the EVR that was held back. Then the hand-over is done and nothing more is renewed.
+    if (handingOver && unsettled === 0 && !Object.values(state.channels).some((ch) => ch.redeemPending || ch.closePending || toBig(ch.lastClaimAmount) > toBig(ch.ledgerBalance))
+        && !Object.values(state.payouts).some((po) => !po.bequest)) {
+      const record = () => ({ status: 'pending', attempts: 0, backoffUntilLcl: 0, hash: null });
+      if (!succ.bequest) succ.bequest = { evr: record(), xah: record(), evr2: record() };
+      const b = succ.bequest;
+      if (!b.evr2) b.evr2 = record();
+      const settled = (r) => r.status === 'validated' || r.status === 'skipped';
+      const planned = (kind) => Object.values(state.payouts).some((po) => po.bequest === kind);
+      const ready = (r, kind) => !settled(r) && !planned(kind) && (r.backoffUntilLcl || 0) <= this.lcl && room();
+      const lease = state.treasury.lease;
+      const evrOnHand = () => Number(state.treasury.evrBalance) - (Number(state.treasury.evrSpentSinceFact) || 0);
+      const bequeath = (kind, r, amount) => {
+        const intentId = nextId(state, 'b');
+        state.payouts[intentId] = { peer: null, bequest: kind, amount, destination: succ.to.address, tag: null, status: 'planned', txHash: null, lcl: this.lcl, plannedLedger: ledger, lastWill: false, inherit: false };
+        r.status = 'planned';
+        this.intents.push({ id: intentId, kind: 'bequest', tx: { TransactionType: 'Payment', Account: master, Destination: succ.to.address, Amount: amount, Fee: fee, Memos: bequestMemo(intentId) } });
+      };
+      const evrAmount = (x) => ({ currency: 'EVR', issuer: config.evrIssuer, value: (Math.floor(x * 1e6) / 1e6).toFixed(6).replace(/\.?0+$/, '') });
+      // EVR is handed over to the millionth, rounded down (a value the ledger takes without
+      // complaint). An heir that cannot receive it (no trust line) does not hold the XAH up for
+      // ever: after a few rejections the EVR stays.
+      for (const kind of ['evr', 'evr2']) {
+        const r = b[kind];
+        if (r.status === 'failed' && r.attempts >= BEQUEST_EVR_ATTEMPTS) { r.status = 'skipped'; this.note(`succession: leaving the EVR behind after ${r.attempts} rejected bequests (${r.lastError})`); }
+      }
+      const renewing = this.intents.some((i) => i.kind === 'extend'); // spends EVR this very round: no EVR bequest beside it
+      if (ready(b.evr, 'evr') && !renewing) {
+        // Keep enough for every node to be renewed by the moments the renewals look ahead, plus one.
+        const keep = ((lease && lease.nodes) || []).reduce((sum, n) => sum + (n.leaseAmount > 0 ? n.leaseAmount * (config.leaseExtendAheadMoments + 1) : 0), 0);
+        const evr = Math.floor((evrOnHand() - keep) * 1e6) / 1e6;
+        if (!(evr > 0)) b.evr.status = 'skipped'; else bequeath('evr', b.evr, evrAmount(evr));
+      }
+      if (settled(b.evr) && ready(b.xah, 'xah')) {
+        // Down to the ledger reserve less the real multisig fee; should the ledger still say no
+        // (a reserve higher than known), a little less each time rather than the same for ever.
+        // (and the fee of the EVR that follows, when there is any, so the account ends exactly
+        // at its reserve)
+        const evrFollows = evrOnHand() > 0 && !settled(b.evr2);
+        // After a hand-over the ledger may have kept more than the reserve known here; what it
+        // kept is the floor for anything that arrives later.
+        let floor = reserve;
+        if (succ.reentries > 0 && succ.settledBalance && toBig(succ.settledBalance) > floor) floor = toBig(succ.settledBalance);
+        const amount = toBig(state.treasury.masterBalance) - floor - this.txFee() * (evrFollows ? 2n : 1n) - BigInt(b.xah.attempts || 0) * BEQUEST_SHRINK_DROPS;
+        if (amount < toBig(config.lastWillMinDrops)) b.xah.status = 'skipped'; else bequeath('xah', b.xah, str(amount));
+      }
+      if (settled(b.evr) && settled(b.xah) && ready(b.evr2, 'evr2') && !renewing) {
+        // The XAH is through: the EVR that was held back goes too. Nothing is renewed after this.
+        const evr = Math.floor(evrOnHand() * 1e6) / 1e6;
+        if (!(evr > 0)) b.evr2.status = 'skipped'; else bequeath('evr2', b.evr2, evrAmount(evr));
+      }
+      if (settled(b.evr) && settled(b.xah) && settled(b.evr2)) {
+        succ.phase = 'done'; succ.doneLcl = this.lcl; succ.doneTs = this.ts; succ.settledBalance = null; succ.doneLedger = state.treasury.ledgerIndex || 0;
+        state.lastWill = null; // nothing left to wind down
+        this.note(`succession: done; everything is with ${succ.to.address}, the leases will not be renewed`);
+        this.broadcastSuccessor();
+      }
     }
 
     // 3. Channels with nothing left to redeem whose owners want out: close them (immediate for
@@ -755,7 +1036,7 @@ class RoundContext {
     const t = state.treasury;
     // An offer planned by a round that died before recording its submission: let it go after a while.
     if (t.offerPending && !t.offerPending.hash && this.lcl - (t.offerPending.lcl || this.lcl) > OFFER_BACKOFF_ROUNDS) t.offerPending = null;
-    const offerAllowed = !t.offerPending && (t.offerBackoffUntilLcl || 0) <= this.lcl && room();
+    const offerAllowed = !t.offerPending && (t.offerBackoffUntilLcl || 0) <= this.lcl && room() && !(succ && succ.phase !== 'announced'); // no buying for a cluster that is handing over
     if (offerAllowed && Number(t.evrBalance) < Number(config.evrReserve)) {
       const equity = toBig(t.masterBalance) - toBig(config.reserveDrops) - this.liabilities();
       const spend = toBig(config.evrTopUpXahDrops);
@@ -802,9 +1083,8 @@ class RoundContext {
       if (po) {
         if (r.ok) {
           po.status = 'submitted'; po.txHash = r.hash;
-          const msg = { t: 'payout', status: 'submitted', amt: po.amount, tx: r.hash };
-          if (po.lastWill) msg.lastWill = true;
-          this.out(po.peer, msg);
+          if (po.bequest) { const b = state.succession && state.succession.bequest && state.succession.bequest[po.bequest]; if (b) { b.status = 'submitted'; b.hash = r.hash; } }
+          else this.out(po.peer, this.payoutMsg(po, { status: 'submitted', tx: r.hash }));
         } else {
           this.payoutFailed(r.id, po, r.error || r.resultCode, null);
         }
@@ -837,6 +1117,7 @@ function processRound(state, config, input) {
   state.rounds += 1;
   rc.applyFacts(input.facts);
   rc.windDown();
+  rc.handOver();
   rc.sweepExpired();
   for (const { peer, raw } of input.inputs || []) rc.handleInput(peer, raw);
   rc.sweepDisconnected();
@@ -862,12 +1143,18 @@ function handleReadRequest(state, config, peer, raw) {
         lastWillSec: config.lastWillSec, winding: !!state.lastWill, lastWill: state.lastWill || null,
         lease: state.treasury.lease || null, leaseNote: state.treasury.leaseNote || null,
         leases: state.leases || {},
+        stewardKey: config.stewardKey || null, successionNoticeSec: config.successionNoticeSec,
+        successor: state.succession ? { ...state.succession.to, phase: state.succession.phase, deadline: state.succession.deadlineTs, announced: state.succession.announcedTs, bequest: state.succession.bequest || null } : null,
+        predecessorAddress: config.predecessorAddress || null,
+        inherited: state.inheritance ? Object.keys(state.inheritance.credited || {}).length : 0,
+        build: config.build || null,
       };
     case 'balance':
       return {
         t: 'balance', balance: p ? p.balance : '0', held: p ? p.held : '0',
         payoutAddress: p ? p.payoutAddress : null, pendingPayout: p && p.pendingPayout ? state.payouts[p.pendingPayout] : null,
         lastWillTo: payoutHome(state, peer),
+        inherited: Object.entries((state.inheritance && state.inheritance.credited) || {}).filter(([, c]) => c.peer === peer).map(([hash, c]) => ({ tx: hash, amt: c.amount })),
       };
     case 'channels': {
       const mine = Object.entries(state.channels).filter(([, c]) => c.peer === peer || (!c.peer && c.owner === (p && p.payoutAddress)));
@@ -880,5 +1167,5 @@ function handleReadRequest(state, config, peer, raw) {
 
 module.exports = {
   DEFAULT_CONFIG, makeConfig, initialState, processRound, handleReadRequest, peerAddress, payoutHome,
-  intentMemo, intentIdFromMemos, MEMO_TYPE, STATE_VERSION,
+  intentMemo, intentIdFromMemos, inheritedPeerFromMemos, MEMO_TYPE, INHERIT_MEMO_TYPE, BEQUEST_MEMO_TYPE, STATE_VERSION,
 };

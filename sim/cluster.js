@@ -11,13 +11,16 @@ const { makeConfig } = require('../contract/src/core/connector');
 
 const MASTER = 'rEverlinkMultisigAccount1234567890'; // the cluster's multisig account (mock)
 
-function createSimConnector({ nodeCount = 3, roundTimeMs = 40, config = {}, factsEvery = 1, leases = true, logger = null } = {}) {
-  const cfg = makeConfig({ masterAddress: MASTER, ...config });
-  const mock = new MockXahau();
-  mock.fund(MASTER, 50_000_000n); // 50 XAH float: covers the reserve and a little liquidity
-  mock.fundEvr(MASTER, 30);
+// `mock` and `masterAddress` let two clusters share one ledger (a predecessor and its heir).
+function createSimConnector({ nodeCount = 3, roundTimeMs = 40, config = {}, factsEvery = 1, leases = true, logger = null, mock = null, masterAddress = MASTER, fund = true } = {}) {
+  const cfg = makeConfig({ masterAddress, ...config });
+  mock = mock || new MockXahau();
+  if (fund) {
+    mock.fund(masterAddress, 50_000_000n); // 50 XAH float: covers the reserve and a little liquidity
+    mock.fundEvr(masterAddress, 30);
+  }
 
-  const bridge = new MockBridge(mock, { masterAddress: MASTER, factsEvery });
+  const bridge = new MockBridge(mock, { masterAddress, factsEvery, predecessorAddress: cfg.predecessorAddress || null });
   const handler = (ctx) => runRound(ctx, { stateDir: ctx.sim.stateDir, config: cfg, bridge, logger });
   const cluster = new SimCluster({ nodeCount, roundTimeMs, handler });
 
@@ -28,7 +31,7 @@ function createSimConnector({ nodeCount = 3, roundTimeMs = 40, config = {}, fact
 
   const peerClient = (keys) => new SimClient(cluster, keys || edKeys());
 
-  return { cluster, mock, bridge, config: cfg, master: MASTER, peerClient };
+  return { cluster, mock, bridge, config: cfg, master: masterAddress, peerClient };
 }
 
 module.exports = { createSimConnector, MASTER };

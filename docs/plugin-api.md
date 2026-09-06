@@ -115,7 +115,9 @@ strings of drops.
 | `connect` / `disconnect` | — | Connection state changed by your own calls. |
 | `payout` | `{ status: 'submitted' \| 'validated' \| 'failed', amt, tx?, reason?, retryAfterRounds?, lastWill? }` | The connector reports on a payout to you. `lastWill: true` marks a payout made by the connector's last will. |
 | `claim_ack` | `{ ch, amt, ok, credited?, balance?, reason?, … }` | Result of a claim (also resolves the `sendClaim` promise). |
-| `last_will` | `{ active, deadline, balance?, payoutTo?, payoutSource?, hint? }` | The connector is winding down (`active: true`: its hosting ends at `deadline` and your balance is being paid to `payoutTo`) or has recovered (`active: false`). See [money.md](money.md#if-the-cluster-dies-the-last-will). |
+| `last_will` | `{ active, deadline, balance?, payoutTo?, payoutSource?, hint?, heir? }` | The connector is winding down (`active: true`: its hosting ends at `deadline` and your balance is being paid to `payoutTo`; with an heir named, a homeless balance goes to `heir`) or has recovered (`active: false`). See [money.md](money.md#if-the-cluster-dies-the-last-will). |
+| `successor` | `{ phase, addr?, nodes?, build?, deadline?, announced? }` | The connector has an heir (`announced`: it keeps working until `deadline`; withdraw before then if you do not want to follow), is handing over (`handing-over`: your balance is going to the heir under your key), is done, or the name was withdrawn (`none`). Reconnect to the heir's `nodes` with the same keys; nothing else is needed. See [money.md](money.md#succession-the-heir). |
+| `inherited` | `{ amt, tx, from, balance }` | This connector credited you a balance handed over by its predecessor `from`. |
 | `ack` | `{ of: 'settle_to' \| 'withdraw', … }` | A setting was applied. |
 | `connector_error` | `{ reason, ref? }` | The connector answered one of your inputs with `err` (also passed to `log`). |
 | `message` | any other output | Forward-compatibility hook. |

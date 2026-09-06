@@ -18,6 +18,20 @@ const hosts = fs.existsSync(hostsFile) ? fs.readFileSync(hostsFile, 'utf8').spli
 
 cfg.connector.masterAddress = tenant.address;
 cfg.connector.evrIssuer = tenant.evrIssuer;
+// Succession (docs/money.md): the steward is this machine's HotPocket user key — the one that
+// deploys the cluster — unless EVERLINK_STEWARD names another public key or says "none";
+// EVERLINK_PREDECESSOR is the account of the cluster this one inherits from (its hand-over
+// payments credit peers here); EVERLINK_NOTICE_SEC overrides the minimum notice (7 days).
+const keysFile = path.join(__dirname, `user.${NETWORK}.keys.json`);
+const stewardEnv = (process.env.EVERLINK_STEWARD || '').trim();
+if (stewardEnv.toLowerCase() === 'none') cfg.connector.stewardKey = null;
+else if (stewardEnv) cfg.connector.stewardKey = stewardEnv.toLowerCase();
+else if (fs.existsSync(keysFile)) cfg.connector.stewardKey = String(JSON.parse(fs.readFileSync(keysFile, 'utf8')).publicKey || '').toLowerCase() || null;
+if (cfg.connector.stewardKey && !/^ed[0-9a-f]{64}$/.test(cfg.connector.stewardKey)) throw new Error(`steward key is not a HotPocket public key: ${cfg.connector.stewardKey}`);
+const predecessor = (process.env.EVERLINK_PREDECESSOR || '').trim();
+cfg.connector.predecessorAddress = predecessor && /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(predecessor) ? predecessor : null;
+if (predecessor && !cfg.connector.predecessorAddress) throw new Error(`EVERLINK_PREDECESSOR is not an address: ${predecessor}`);
+if (process.env.EVERLINK_NOTICE_SEC) cfg.connector.successionNoticeSec = Number(process.env.EVERLINK_NOTICE_SEC);
 cfg.xahau.rippleServer = tenant.server;
 cfg.xahau.network = NETWORK;
 cfg.nomad.preferredHosts = hosts;

@@ -27,7 +27,7 @@
 const fs = require('fs');
 const path = require('path');
 const { majority } = require('./npl-vote');
-const { intentIdFromMemos } = require('../core/connector');
+const { intentIdFromMemos, inheritedPeerFromMemos } = require('../core/connector');
 
 const TIMEOUT_MS = 6000;
 const DEFAULT_MOMENT_SEC = 3600;          // Evernode mainnet moment; the live value is cached from the registry
@@ -68,7 +68,7 @@ function useOfflineDefinitions() {
 const CLUSTER_MESSAGE_TYPES = new Set(['maturity_ack', 'cluster_nodes']);
 
 class XahauBridge {
-  constructor({ masterAddress, network = 'mainnet', rippleServer = null, evrIssuer, factsEvery = 5, nomadEvery = 10, nomad = null, logger = () => {}, evp = null, cacheDir = null, momentSec = DEFAULT_MOMENT_SEC }) {
+  constructor({ masterAddress, network = 'mainnet', rippleServer = null, evrIssuer, factsEvery = 5, nomadEvery = 10, nomad = null, logger = () => {}, evp = null, cacheDir = null, momentSec = DEFAULT_MOMENT_SEC, predecessorAddress = null }) {
     if (!masterAddress) throw new Error('masterAddress required');
     // `evp` can be injected (tests); by default the real everpocket library is used.
     this.evp = evp || require('everpocket-nodejs-contract');
@@ -78,6 +78,7 @@ class XahauBridge {
     this.network = network;
     this.rippleServer = rippleServer;
     this.evrIssuer = evrIssuer;
+    this.predecessor = predecessorAddress || null; // the cluster this one inherits from (its hand-over payments credit peers)
     this.factsEvery = factsEvery;
     this.nomadOptions = nomad;
     this.log = logger;
@@ -132,7 +133,8 @@ class XahauBridge {
       || Object.values(state.channels).some((c) => c.redeemPending)
       // a renewal in flight, or one just made whose new expiry the lease fact has yet to show
       || Object.values(state.leases || {}).some((l) => l && (l.pending || (l.extendedLcl && lcl - l.extendedLcl <= 2)))
-      || !!state.treasury.offerPending;
+      || !!state.treasury.offerPending
+      || !!(state.succession && state.succession.phase === 'handing-over'); // every round counts then
   }
 
   // Cluster-membership messages (new nodes announcing maturity) share the user channel
@@ -192,8 +194,29 @@ class XahauBridge {
     let reconciled = [];
     try { reconciled = await this._reconcile(ctx, xrpl, state); } catch (e) { mark(`reconciliation unavailable: ${String(e && e.message ? e.message : e).slice(0, 160)}`); }
 
+    // Balances the predecessor cluster handed over: its Payments to this account that carry a
+    // peer's key. Scanned from a little before the last agreed point, so nothing slips through
+    // between observations; the core credits each hash once.
+    let inherited = null; let inheritedScannedTo;
+    if (this.predecessor) {
+      try {
+        const r2 = await this._inherited(xrpl, state);
+        inherited = r2.inherited; inheritedScannedTo = r2.scannedTo;
+        if (inherited.length) mark(`inherited: ${inherited.length} payment(s) from ${this.predecessor}`);
+      } catch (e) { mark(`inheritance scan unavailable: ${String(e && e.message ? e.message : e).slice(0, 160)}`); }
+    }
+
     // --- local observation (differs per node in timing, hence the vote below) ---
     const info = await acc.getInfo();
+    // The ledger's reserve for this account (base + owner count x increment): what the last will
+    // and a hand-over must leave behind, which grows with every lease token and trust line.
+    let accountReserve = null;
+    try {
+      const si = await xrpl.xrplApi.getServerInfo();
+      const vl = si && si.info && si.info.validated_ledger;
+      const base = vl && Number(vl.reserve_base_xrp); const inc = vl && Number(vl.reserve_inc_xrp);
+      if (Number.isFinite(base) && Number.isFinite(inc) && Number.isFinite(Number(info.OwnerCount))) accountReserve = String(Math.round((base + inc * Number(info.OwnerCount)) * 1e6));
+    } catch (e) { /* not this round */ }
     const objects = await acc.getAccountObjects({ type: 'payment_channel' });
     const channels = objects
       .filter((o) => o.LedgerEntryType === 'PayChannel' && o.Destination === this.master)
@@ -218,6 +241,7 @@ class XahauBridge {
       // Known to us but not to everpocket's records: the round that submitted it died before
       // they were written. The ledger knows; ask it before calling anything failed.
       const info = await txOnLedger(xrpl, h);
+      if (info && info.unknown) continue; // the query failed: neither validated nor gone; ask again next time
       if (info) { (info.resultCode === 'tesSUCCESS' ? validatedTxs : failedTxs).push({ hash: h, resultCode: info.resultCode }); continue; }
       // Not there: expired (LastLedgerSequence passed) — once enough ledgers have gone by that
       // it cannot still be on its way.
@@ -230,6 +254,8 @@ class XahauBridge {
       ledgerIndex: xrpl.xrplApi.ledgerIndex, masterBalance: String(info.Balance), evrBalance,
       channels, channelsComplete: true, validatedTxs, failedTxs, lease, leaseNote, clock, reconciled,
     };
+    if (accountReserve !== null) local.accountReserve = accountReserve;
+    if (inherited) { local.inherited = inherited; local.inheritedScannedTo = inheritedScannedTo; }
 
     // --- agree ---
     mark(`queried: ledger ${local.ledgerIndex}, balance ${local.masterBalance}, ${channels.length} channels, hosting ${lease ? `${Math.round((lease.deadlineMs - ctx.timestamp) / 60000)} min for ${lease.quorum} of ${lease.signers}` : 'unknown'}; voting`);
@@ -467,7 +493,8 @@ function leaseDeadline({ nodes, signerList, momentSec, baseIdx = null, nowMs, le
   let acc = 0; let deadlineMs = null;
   for (const c of counted) { acc += c.weight; if (acc >= quorum) { deadlineMs = c.expiresAt; break; } }
   if (deadlineMs === null) return { lease: null, reason: `${reason ? reason + '; ' : ''}the ${counted.length} signer nodes counted cannot reach the quorum of ${quorum}` };
-  return { lease: { deadlineMs, quorum, signers: counted.length, momentMs: momentSec * 1000, aligned: baseIdx !== null && baseIdx !== undefined, expiries: counted.map((c) => c.expiresAt), nodes: all, asOf: nowMs }, reason };
+  const signerCount = signerList && Array.isArray(signerList.SignerEntries) && signerList.SignerEntries.length ? signerList.SignerEntries.length : counted.length;
+  return { lease: { deadlineMs, quorum, signers: counted.length, signerCount, momentMs: momentSec * 1000, aligned: baseIdx !== null && baseIdx !== undefined, expiries: counted.map((c) => c.expiresAt), nodes: all, asOf: nowMs }, reason };
 }
 
 // ---- Reconciliation ---------------------------------------------------------------------------
@@ -483,7 +510,14 @@ XahauBridge.prototype._reconcile = async function reconcile(ctx, xrpl, state) {
   const ledgerNow = xrpl.xrplApi.ledgerIndex;
   const oldest = Math.min(...stale.map(([, p]) => Number(p.plannedLedger) || 0));
   const from = oldest > 0 ? oldest - 2 : Math.max(1, ledgerNow - 200);
-  const txs = (await xrpl.xrplAcc.getAccountTrx(from, -1, true)) || [];
+  // Up to the last ledger any of them could still land in: keeps the query small and "lost" decidable.
+  const newest = Math.max(...stale.map(([, p]) => Number(p.plannedLedger) || 0));
+  const to = newest > 0 ? Math.min(ledgerNow, newest + LEDGERS_UNTIL_LOST + 2) : -1;
+  const api = xrpl.xrplApi;
+  const txs = (api && typeof api.getAccountTrx === 'function'
+    ? await api.getAccountTrx(this.master, { ledger_index_min: from, ledger_index_max: to, forward: true, limit: RECONCILE_SCAN_LIMIT })
+    : await xrpl.xrplAcc.getAccountTrx(from, to, true)) || [];
+  const truncated = txs.length >= RECONCILE_SCAN_LIMIT; // too much to be sure of an absence
   // Only the connector's own Payment with exactly the planned destination, amount and tag can
   // settle a planned payout: account_tx lists incoming transactions too, and a memo is just text
   // anyone can write. The earliest validated match wins; a success beats a failure.
@@ -494,8 +528,10 @@ XahauBridge.prototype._reconcile = async function reconcile(ctx, xrpl, state) {
     const id = intentIdFromMemos(tx.Memos);
     if (!id) continue;
     const p = state.payouts[id];
+    if (!p) continue; // a redemption, a close, an offer, a payout long settled — or anyone's memo
     const amount = tx.Amount !== undefined ? tx.Amount : tx.DeliverMax; // rippled API v2 reports DeliverMax
-    if (!p || tx.Account !== this.master || tx.TransactionType !== 'Payment' || tx.Destination !== p.destination || String(amount) !== String(p.amount)) continue;
+    const sameAmount = typeof p.amount === 'object' && p.amount ? JSON.stringify(amount) === JSON.stringify(p.amount) : String(amount) === String(p.amount);
+    if (tx.Account !== this.master || tx.TransactionType !== 'Payment' || tx.Destination !== p.destination || !sameAmount) continue;
     const tag = tx.DestinationTag === undefined ? null : tx.DestinationTag;
     if ((p.tag === null || p.tag === undefined ? null : p.tag) !== tag) continue;
     const hit = { hash: tx.hash || t.hash, resultCode: (t.meta && t.meta.TransactionResult) || (tx.meta && tx.meta.TransactionResult) || null, ledger: Number(t.ledger_index || tx.ledger_index) || 0 };
@@ -507,9 +543,53 @@ XahauBridge.prototype._reconcile = async function reconcile(ctx, xrpl, state) {
   for (const [id, p] of stale) {
     const hit = byIntent.get(id);
     if (hit && hit.hash) out.push({ id, hash: hit.hash, resultCode: hit.resultCode });
-    else if (ledgerNow - (Number(p.plannedLedger) || 0) > LEDGERS_UNTIL_LOST) out.push({ id, lost: true });
+    else if (!truncated && ledgerNow - (Number(p.plannedLedger) || 0) > LEDGERS_UNTIL_LOST) out.push({ id, lost: true });
   }
   return out.sort((a, b) => (a.id < b.id ? -1 : 1));
+};
+
+// The predecessor's hand-over payments to this account: validated XAH Payments from its address
+// carrying an `everlink/inherit` memo with a peer key. `scannedTo` is this node's validated
+// ledger; the next scan starts a little before the agreed one, so a payment no node had seen
+// yet is picked up later, and one seen twice is credited once (the core keys them by hash).
+const INHERIT_RESCAN_LEDGERS = 10;
+const INHERIT_SCAN_LIMIT = 1000;  // transactions per observation: a busy (or dust-flooded) account does not stall the round ...
+const RECONCILE_SCAN_LIMIT = 2000;
+XahauBridge.prototype._inherited = async function inherited(xrpl, state) {
+  const scannedTo = Number((state.inheritance && state.inheritance.scannedTo) || 0);
+  const from = scannedTo > INHERIT_RESCAN_LEDGERS ? scannedTo - INHERIT_RESCAN_LEDGERS : -1;
+  const ledgerNow = xrpl.xrplApi.ledgerIndex;
+  const api = xrpl.xrplApi;
+  const query = async (min, max, limit) => (api && typeof api.getAccountTrx === 'function'
+    ? await api.getAccountTrx(this.master, { ledger_index_min: min, ledger_index_max: max, forward: true, ...(limit ? { limit } : {}) })
+    : await xrpl.xrplAcc.getAccountTrx(min, max, true)) || [];
+  const ledgerOf = (t) => Number((t && t.ledger_index) || (t && t.tx && t.tx.ledger_index) || (t && t.tx_json && t.tx_json.ledger_index)) || 0;
+  let txs = await query(from, -1, INHERIT_SCAN_LIMIT);
+  let upTo = ledgerNow;
+  if (txs.length >= INHERIT_SCAN_LIMIT) {
+    // ... and a truncated page vouches only for the ledgers it holds in full: the last ledger
+    // on it may go on beyond the page, so it is left for next time. When that leaves nothing
+    // new (one ledger fills a page), the next unread ledger is read whole — a ledger is finite —
+    // so the scan always moves on by at least one ledger and never skips a payment.
+    const first = ledgerOf(txs[0]); const last = ledgerOf(txs[txs.length - 1]);
+    if (last > first && last - 1 > scannedTo) { txs = txs.filter((t) => ledgerOf(t) < last); upTo = last - 1; }
+    else { const one = Math.max(first, scannedTo + 1); txs = await query(one, one, null); upTo = one; }
+  }
+  const out = [];
+  for (const t of txs) {
+    const tx = t.tx || t.tx_json || t;
+    if (!tx || t.validated === false) continue;
+    if (tx.TransactionType !== 'Payment' || tx.Account !== this.predecessor || tx.Destination !== this.master) continue;
+    const meta = t.meta || tx.meta || {};
+    if (meta.TransactionResult !== 'tesSUCCESS') continue;
+    const peer = inheritedPeerFromMemos(tx.Memos);
+    if (!peer) continue;
+    const delivered = meta.delivered_amount !== undefined ? meta.delivered_amount : (tx.Amount !== undefined ? tx.Amount : tx.DeliverMax);
+    if (typeof delivered !== 'string' || !/^[0-9]+$/.test(delivered)) continue; // XAH only
+    out.push({ hash: tx.hash || t.hash, peer, amount: delivered, ledger: ledgerOf(t) });
+  }
+  out.sort((a, b) => (a.hash < b.hash ? -1 : 1));
+  return { inherited: out, scannedTo: Math.max(scannedTo, Math.min(upTo, ledgerNow)) };
 };
 
 // One line per node: life bought, life targeted, minutes until the lease ends; plus the
@@ -559,15 +639,21 @@ function knownHashes(state) {
   return m;
 }
 
-// The ledger's own word on a transaction: { resultCode } once validated, null when it has none
-// (or the query failed — then the caller waits rather than concludes).
+// The ledger's own word on a transaction: { resultCode } once validated, null when the ledger
+// has no such transaction, { unknown: true } when the question could not be asked (a failed
+// query is not evidence of anything — the caller waits rather than concludes).
 async function txOnLedger(xrpl, hash) {
   try {
     const info = await xrpl.xrplApi.getTxnInfo(hash, {});
     if (!info || !info.validated) return null;
     const code = (info.meta && info.meta.TransactionResult) || (info.meta_data && info.meta_data.TransactionResult) || null;
     return code ? { resultCode: code } : null;
-  } catch (e) { return null; }
+  } catch (e) {
+    const text = String((e && e.data && e.data.error) || (e && e.message) || e);
+    // "not found" from a server that has not searched every ledger is no answer either.
+    if (/txnNotFound/i.test(text) && !(e && e.data && e.data.searched_all === false)) return null;
+    return { unknown: true };
+  }
 }
 
 const RIPPLE_EPOCH_MS = 946684800000;

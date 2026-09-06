@@ -195,6 +195,8 @@ class HotPocketPlugin extends EventEmitter {
       }
       case 'payout': this.emit('payout', msg); return;
       case 'last_will': this.emit('last_will', msg); this._log(msg.active ? 'connector is winding down' : 'connector back to normal operation', msg); return;
+      case 'successor': this.emit('successor', msg); this._log(msg.phase === 'none' ? 'connector: no successor named any more' : `connector successor ${msg.addr} (${msg.phase})`, msg); return;
+      case 'inherited': this.emit('inherited', msg); this._log('balance inherited from the predecessor connector', msg); return;
       case 'ack': this.emit('ack', msg); return;
       case 'err': this.emit('connector_error', msg); this._log('connector error', msg); return;
       default: this.emit('message', msg);

@@ -32,7 +32,7 @@ master key stays in a person's hands until it has done that twice.
 Every mainnet transaction, with hashes and signers, is laid out for independent checking in
 [docs/proof.md](docs/proof.md), with a packet-level trace of a payment through the cluster
 ([docs/proof/stream-trace.txt](docs/proof/stream-trace.txt)); the deployment transcript is in
-[deploy/testnet/README.md](deploy/testnet/README.md). 27 tests (`npm test`) cover the core, the
+[deploy/testnet/README.md](deploy/testnet/README.md). 35 tests (`npm test`) cover the core, the
 simulator, the plugin with STREAM end-to-end and the production bridge; the local `hpdevkit`
 run is in `deploy/local/`.
 
@@ -58,7 +58,7 @@ plugin API, the money model, configuration, troubleshooting — is in [docs/](do
    └────────────────────────────┬────────────────────────────────────────────┘
                                 │ multisigned PaymentChannelClaim / Payment / OfferCreate
                                 ▼          + lease renewals in EVR, one node per round
-                     Xahau: cluster's multisig account
+                     Xahau: cluster's multisig account   ─► an heir cluster, when one is named
 ```
 
 * **Routing.** Peers are HotPocket users; their ILP address is `<prefix>.<user public key>`.
@@ -84,6 +84,13 @@ plugin API, the money model, configuration, troubleshooting — is in [docs/](do
   extend them, it stops taking money, redeems every claim and pays every peer out — to its
   payout address, or back to the account that funded its channel — while its nodes can still
   sign. Not exercised on mainnet; proven in the simulator ([docs/money.md](docs/money.md#if-the-cluster-dies-the-last-will)).
+* **An heir, not an admin.** The only change a person can make to a running cluster is to tell
+  it which cluster inherits it. One key — the steward's — can send that one message; every peer
+  is told and has a week to leave; then the cluster redeems every channel, sends each balance to
+  the heir's account under the peer's own key (the heir credits it to the same key, so peers keep
+  their balances without doing anything), bequeaths its treasury, and stops renewing its leases.
+  The steward never decides where a peer's money goes. Not exercised on mainnet; proven in the
+  simulator with two clusters on one ledger ([docs/money.md](docs/money.md#succession-the-heir)).
 
 ## Layout
 
@@ -138,10 +145,12 @@ Outputs: `ilp`, `claim_ack`, `payout {submitted|validated|failed}`, `last_will`,
 * A cluster that dies fast takes the account with it. With the master key retired, nothing but
   the nodes' signer keys can move funds. The last will covers the slow death — leases that cannot
   be renewed — by paying everyone out while a quorum can still sign; it cannot cover all nodes
-  lost inside one half hour, or a bug that stalls consensus, and it cannot pay a peer that never
-  gave it an address or a channel. There is no hand-over to a successor cluster, and no upgrade
-  path: the mainnet cluster that died on 4 September ran the code from before the last will and
-  the rebuilt renewal loop existed.
+  lost inside one half hour, or a bug that stalls consensus. Succession is the upgrade path —
+  a newer cluster inherits the balances, the treasury and the homeless — but the cluster
+  running on mainnet today predates it and cannot be succeeded; only the next one can, and
+  succession itself has run only in the simulator. An heir that runs bad code is not something
+  the predecessor can detect, which is why an heir is meant to have lived for days before it is
+  named and why its build hash travels with the name.
 * Staying alive is not yet proven. Two mainnet clusters renewed leases on their own and both
   died at a later renewal; the second one's failure is diagnosed only by inference, because
   its diagnostics kept a minute of history. The rebuilt loop (one node per round, most urgent

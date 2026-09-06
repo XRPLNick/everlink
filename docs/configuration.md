@@ -42,13 +42,21 @@ Peers can read the values that matter to them with the `info` read request; they
 | `lastWillGraceRounds` | `100` | `100` | No wind-down in a cluster's first this-many rounds: a fresh deployment's leases are short by design and the first renewals come within minutes. |
 | `leaseExtendAheadMoments` | `2` | `2` | Renew a node's Evernode lease once the lease fact shows this many moments of hosting left for it (on its pessimistic clock). The most urgent node first, one per round. `0` leaves renewals to nobody — the cluster then dies with its leases. |
 | `leaseExtendMoments` | `24` | `24` | Moments (hours) each renewal buys. At 0.000001 EVR per moment on the mainnet hosts, a day costs 0.000024 EVR per node. |
+| `stewardKey` *info* | `null` | the deploy's user key (from the twelfth cluster on) | The HotPocket user key that may name this cluster's [heir](money.md#succession-the-heir) — and do nothing else. `null`: the cluster cannot be succeeded. The deploy kit fills in `user.mainnet.keys.json`'s public key unless `EVERLINK_STEWARD` says otherwise (`none` disables). |
+| `successionNoticeSec` *info* | `604800` | `604800` | The least notice between naming the heir and the hand-over (seven days); the steward may ask for more. `EVERLINK_NOTICE_SEC` overrides it at deployment. |
+| `predecessorAddress` *info* | `null` | the account inherited from, or `null` | The cluster this one inherits from: its `everlink/inherit` payments credit peers here. `EVERLINK_PREDECESSOR` at deployment (`run-mainnet-heir.cmd` reads it from `predecessor.address.txt`). |
 
 Failed payouts back off: 20 rounds after the first failure, doubling per failure, at most 2 000
 rounds; a `settle_to` with a different address or tag, or a successful payout, resets it. A
 failed lease renewal backs off per node: 20 rounds, doubling, at most 200. At most four
 transactions are submitted per round, lease renewals first, then closing channels. A
 transaction the cluster submitted but cannot find on the ledger is given up after 200 ledgers.
-A lease renewal that has not returned after 90 s counts as failed. None of this is configurable.
+A lease renewal that has not returned after 90 s counts as failed. In a hand-over, a payment
+the heir refuses backs off the same way (per peer, counted apart from the peer's own address's
+failures) and is tried at the peer's own address after three refusals; a homeless peer handed
+over because the last will fired gets 100 rounds to name an address first; the treasury's EVR
+is given up after five rejected bequests, the XAH is sent for 0.1 XAH less each attempt, twenty
+rounds apart, until it lands or is not worth sending. None of this is configurable.
 
 ## `xahau`
 

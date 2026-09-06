@@ -260,3 +260,100 @@ test('a node with corrupted state is detected as a fork', async (t) => {
   assert.equal(cluster.forked, true);
   assert.match(errors[0].message, /diverged/);
 });
+
+const doneInfoBequest = (raw) => JSON.parse(Buffer.from(raw).toString()).successor.bequest;
+
+test('3-node cluster hands over to its heir: balances follow the peers, the treasury follows, the old cluster stops renewing', async (t) => {
+  const { MockXahau } = require('../sim/mock-xahau');
+  const { edKeys } = require('../sim/hotpocket-sim');
+  const mock = new MockXahau();
+  const steward = edKeys();
+  const A_MASTER = 'rPredecessorAccount11111111111111';
+  const B_MASTER = 'rHeirAccount1111111111111111111111';
+  const shared = { feeBps: 100, minExpiryWindowMs: 500, redeemThresholdDrops: '1000000000', payoutThresholdDrops: '1000000000', reserveDrops: '20000000', lastWillReserveDrops: '3000000', evrReserve: '0', leaseExtendMoments: 4, baseFeeDrops: '12' };
+  const A = createSimConnector({ nodeCount: 3, roundTimeMs: 30, factsEvery: 1, mock, masterAddress: A_MASTER, config: { ...shared, stewardKey: steward.publicKey, successionNoticeSec: 1 } });
+  const B = createSimConnector({ nodeCount: 3, roundTimeMs: 30, factsEvery: 1, mock, masterAddress: B_MASTER, config: { ...shared, predecessorAddress: A_MASTER } });
+  t.after(() => { A.cluster.stop(); B.cluster.stop(); });
+  const errors = [];
+  A.cluster.on('error', (e) => errors.push(e)); B.cluster.on('error', (e) => errors.push(e));
+
+  // Alice funds cluster A with a channel claim and pays Bob through it; Bob names no address.
+  const aliceKeys = H.channelKeys();
+  mock.fund(aliceKeys.address, 100_000_000n);
+  const channel = mock.createChannel({ account: aliceKeys.address, destination: A_MASTER, amount: 5_000_000n, publicKey: aliceKeys.publicKey });
+  const aliceA = A.peerClient();
+  const bobKeys = edKeys();
+  const bobAtA = A.peerClient(bobKeys); const bobAtB = B.peerClient(bobKeys);
+  const stewardAtA = A.peerClient(steward);
+  await aliceA.connect(); await bobAtA.connect(); await bobAtB.connect(); await stewardAtA.connect();
+  const aOut = collect(aliceA); const bOutA = collect(bobAtA); const bOutB = collect(bobAtB); const sOut = collect(stewardAtA);
+  A.cluster.start(); B.cluster.start();
+  await sleepRounds(A.cluster, 1);
+  await submit(aliceA, H.claimInput(channel, 3_000_000, aliceKeys.privateKey));
+  await submit(bobAtA, { t: 'withdraw' }); // Bob makes himself known to A (and is told he has no address; he never sets one)
+  await sleepRounds(A.cluster, 2);
+  assert.ok(find(aOut, (m) => m.t === 'claim_ack' && m.ok), 'claim accepted');
+  const { fulfillment, condition } = H.condition();
+  await submit(aliceA, H.prepareInput('pay1', { amount: 2_000_000, destination: `${H.peerAddress(A.config, bobKeys.publicKey)}.inv`, expiresAt: Date.now() + 30_000, condition }));
+  await sleepRounds(A.cluster, 2);
+  const fwd = find(bOutA, (m) => m.t === 'ilp');
+  assert.ok(fwd, `bob got the prepare: bob ${JSON.stringify(bOutA)} alice ${JSON.stringify(aOut).slice(0, 600)}`);
+  await submit(bobAtA, H.fulfillInput(fwd.id, fulfillment));
+  await sleepRounds(A.cluster, 2);
+  assert.equal(H.decodeOut(find(aOut, (m) => m.t === 'ilp' && m.id === 'pay1')).type, 13, 'paid');
+
+  // The steward names B as A's heir with the shortest notice the configuration allows (1 s).
+  // Everyone connected to A hears it; a stranger's attempt is refused.
+  await submit(aliceA, { t: 'succeed', addr: B_MASTER, nodes: [{ domain: 'b.example.org', userPort: 26203 }] });
+  await sleepRounds(A.cluster, 2);
+  assert.equal(find(aOut, (m) => m.t === 'err' && m.reason === 'not the steward') !== undefined, true);
+  await submit(stewardAtA, { t: 'succeed', addr: B_MASTER, nodes: [{ domain: 'b.example.org', userPort: 26203 }], build: 'cd'.repeat(32) });
+  await sleepRounds(A.cluster, 2);
+  assert.ok(find(sOut, (m) => m.t === 'ack' && m.of === 'succeed'), `steward acked: ${JSON.stringify(sOut)}`);
+  assert.equal(find(bOutA, (m) => m.t === 'successor').phase, 'announced');
+  const infoA = JSON.parse(Buffer.from(await aliceA.submitContractReadRequest(JSON.stringify({ t: 'info' }))).toString());
+  assert.equal(infoA.successor.address, B_MASTER);
+
+  // The notice passes: A hands over. Bob's 1.98 XAH and Alice's 1 XAH arrive at B as inherited
+  // balances under the same keys; Alice's channel is redeemed first; then the treasury follows.
+  await waitFor(A.cluster, () => find(bOutA, (m) => m.t === 'successor' && m.phase === 'handing-over'), 120);
+  await waitFor(B.cluster, () => find(bOutB, (m) => m.t === 'inherited'), 200);
+  const inh = find(bOutB, (m) => m.t === 'inherited');
+  assert.equal(inh.amt, '1980000');
+  assert.equal(inh.from, A_MASTER);
+  const balB = JSON.parse(Buffer.from(await bobAtB.submitContractReadRequest(JSON.stringify({ t: 'balance' }))).toString());
+  assert.equal(balB.balance, '1980000', "Bob's balance is at B without his doing anything");
+  assert.deepEqual(balB.inherited.map((i) => i.amt), ['1980000']);
+  const aliceAtB = B.peerClient(aliceA.keys);
+  await aliceAtB.connect();
+  const aliceBalB = async () => JSON.parse(Buffer.from(await aliceAtB.submitContractReadRequest(JSON.stringify({ t: 'balance' }))).toString()).balance;
+  await waitFor(B.cluster, () => mock.accountTx(B_MASTER).filter((x) => x.tx.Account === A_MASTER).length >= 2, 200);
+  await sleepRounds(B.cluster, 3);
+  assert.equal(await aliceBalB(), '1000000', "Alice's unspent balance is at B too");
+  assert.equal(mock.channels.get(channel).balance, 3_000_000n, "Alice's claim was redeemed before the hand-over");
+
+  // The bequest: A's EVR, then its XAH down to the ledger reserve, to B; then A is done.
+  await waitFor(A.cluster, () => find(bOutA, (m) => m.t === 'successor' && m.phase === 'done'), 400);
+  assert.equal(mock.evr(A_MASTER), 0, 'the EVR held back for the XAH\'s journey follows once the XAH is through');
+  assert.equal(mock.balance(A_MASTER), 3_000_000n, 'A keeps exactly the ledger reserve');
+  assert.equal(mock.evr(B_MASTER), 60, 'B holds all the EVR');
+  assert.deepEqual(Object.keys(doneInfoBequest(await aliceA.submitContractReadRequest(JSON.stringify({ t: 'info' })))).sort(), ['evr', 'evr2', 'xah']);
+  assert.ok(mock.balance(B_MASTER) > 50_000_000n + 40_000_000n, `B holds the XAH (${mock.balance(B_MASTER)})`);
+  const doneInfo = JSON.parse(Buffer.from(await aliceA.submitContractReadRequest(JSON.stringify({ t: 'info' }))).toString());
+  assert.equal(doneInfo.successor.phase, 'done');
+  assert.equal(doneInfo.successor.bequest.xah.status, 'validated');
+
+  // A packet to A now points at B; a claim is refused; and A no longer renews its leases:
+  // with its hosting about to end, nothing is bought and nothing is paid out.
+  await submit(aliceA, H.prepareInput('pay2', { amount: 1000, destination: `${H.peerAddress(A.config, bobKeys.publicKey)}.inv`, expiresAt: Date.now() + 30_000, condition }));
+  await sleepRounds(A.cluster, 2);
+  const rej = H.decodeOut(find(aOut, (m) => m.t === 'ilp' && m.id === 'pay2'));
+  assert.equal(rej.data.code, 'F02');
+  assert.match(rej.data.message, /handed over to its successor at rHeirAccount/);
+  const before = [...mock.leases.entries()].filter(([id]) => A.cluster.nodes.some((n) => n.publicKey === id));
+  for (const [, l] of before) l.expiresAt = Date.now() + 30 * 60_000;
+  await sleepRounds(A.cluster, 12);
+  for (const [, l] of before) assert.ok(l.expiresAt < Date.now() + 31 * 60_000, 'not renewed');
+  assert.equal(mock.balance(A_MASTER), 3_000_000n, 'nothing more leaves A');
+  assert.deepEqual(errors, []);
+});
