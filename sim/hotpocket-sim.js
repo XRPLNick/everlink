@@ -143,12 +143,16 @@ class SimCluster extends EventEmitter {
 
   // ---- users -----------------------------------------------------------------------
   connectUser(pub, emitter) { this.users.set(pub, { queue: [], emitter, connected: true }); }
-  // A user that leaves with inputs queued: a real node has already taken them into its next
-  // proposal, so they still go into the next round here; the record goes once they have.
+  // A user that leaves with inputs queued loses them: a HotPocket node drops the inputs of a
+  // user who is gone before a ledger has taken them (proved on mainnet, 7 September 2026, by a
+  // probe against the thirteenth cluster: an input submitted and closed at once was never
+  // collected; the same input with the user staying was). Their status says so here, where
+  // the real client would simply never hear back.
   disconnectUser(pub) {
     const u = this.users.get(pub);
     if (!u) return;
-    if (u.queue.length) u.connected = false; else this.users.delete(pub);
+    for (const item of u.queue.splice(0)) item.resolve({ status: 'rejected', reason: 'user left before a ledger took the input' });
+    this.users.delete(pub);
   }
   queueInput(pub, text) {
     const u = this.users.get(pub);
@@ -198,7 +202,6 @@ class SimCluster extends EventEmitter {
       usersObj[pub] = inputs;
     }
     const buffer = Buffer.concat(chunks);
-    for (const [pub, u] of [...this.users.entries()]) if (!u.connected && !u.queue.length) this.users.delete(pub);
 
     const bus = new NplBus(this.nodes);
     const perNode = this.nodes.map((node) => {

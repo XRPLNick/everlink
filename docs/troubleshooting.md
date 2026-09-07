@@ -257,15 +257,28 @@ The status script prints each cluster's build, steward, heir and predecessor.
 its account's `Domain` (`info.peering.domain`; `null` until the threshold key exists, the
 endpoints are known from `cluster.json` and the `AccountSet` has landed, a few rounds after
 the key). A neighbour is looked up when a packet names its account, when a channel from it
-appears, or when its envelope arrives; `info.peering.neighbours` lists what was found, with
-`present` — false while no signed envelope or mailbox head of its has arrived within
-`clusterPresenceRounds`. Endpoints must be reachable from the other cluster's hosts
-(`wss://<domain>:<userPort>`, the same ports peers use); a neighbour whose nodes have moved is
-read again when its envelope fails to verify, when a channel of its appears under another key,
-and every thousand rounds. A mailbox head or entry that does not verify is dropped by the
-bridge before the vote and by the core after it, so a lying node of a neighbour's costs a
-round, never a fact. Each node's diagnostics (`{"t":"diag","events":200,"filter":"neighbour|carry|peering"}`)
-show the reads and carries and why they failed.
+appears, or when a node of it says hello; `info.peering.neighbours` lists what was found,
+with `present` — false while no signed page head of its has arrived within
+`clusterPresenceRounds` — and `page`: how many entries wait for it to read, how many are not
+signed yet, the round of the head its nodes read, how far its page has been taken. Endpoints
+must be reachable from the other cluster's hosts (`wss://<domain>:<userPort>`, the same
+ports peers use); a neighbour whose nodes have moved is read again when its page fails to
+verify, when a channel of its appears under another key, and every thousand rounds. A page
+head or entry that does not verify is dropped by the bridge before the vote and by the core
+after it, so a lying node of a neighbour's costs a round, never a fact. Each node's
+diagnostics (`{"t":"diag","events":200,"filter":"neighbour|hello|peering"}`; the status
+launchers print them) show the reads, the hellos and why they failed: "does not know us yet"
+means the neighbour has not read our Domain — a hello is on its way, one node per round,
+each staying up to nine seconds for the neighbour's ledger to take it (`hello to … taken in
+its ledger N`); "no signed head yet" that it knows us and its key is signing.
+
+**A neighbour never receives what this cluster sends** — it does not, and it is not meant to:
+nothing is carried between clusters since 7 September 2026, when a probe against the
+thirteenth mainnet cluster (`deploy/testnet/carry-probe.js`, `run-mainnet-carry-probe.cmd`)
+showed that HotPocket drops the input of a user who disconnects before a ledger takes it,
+which a one-round contract process always does. The neighbour reads this cluster's page
+instead; if its nodes cannot reach ours (`page` entries growing, `headRound` still, their
+`present` false), it is our endpoints in the Domain that are wrong or unreachable.
 
 The contract keeps per-node diagnostics outside consensus state and answers a read request
 `{"t":"diag","probe":true,"layers":true}` with the last rounds' timings and phases, crash

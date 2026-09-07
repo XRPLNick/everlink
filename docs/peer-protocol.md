@@ -28,8 +28,8 @@ the plugin implements, and anything that can speak to a HotPocket node can imple
   with that account, if it is a neighbour of this one ([peering](#peering-another-cluster-as-a-peer));
   ILDCP tells you your address, so a client never needs to know any of this.
 - **Another cluster is a peer too**, under its threshold key, and speaks through the same
-  messages wrapped in signed envelopes that any of its nodes may carry; the section at the end
-  says how.
+  messages, written into a signed page that this cluster's nodes read from its; the section
+  at the end says how.
 
 ## Inputs (peer → connector)
 
@@ -190,7 +190,7 @@ returns `err: read-only request sent as input`.
 | `{"t":"balance"}` | `balance` (drops available), `held` (drops in flight), `payoutAddress`, `pendingPayout` (the payout record in progress, or `null`), `lastWillTo` (`{ address, tag, source: "settle_to" \| "channel" }` — where the last will would pay you — or `null`), `inherited` (the hand-over payments from the predecessor credited to you: `tx`, `amt`), `lpShares` (your shares of the pool), `channelPayouts` (whether you asked to be paid by claim), `outChannel` (the connector's channel to your address, or `null`: `id`, `publicKey`, `amount` funded, `claimed` — the cumulative total signed for you —, `redeemed` on the ledger, `sig` — the latest claim's signature, in case you lost the output —, `expiration`, `settleDelay`) |
 | `{"t":"pool"}` | the [pool](money.md#liquidity-providers-shares-of-the-pool): `poolValue` (drops the pool is worth: ledger balance plus unredeemed claims, less what is owed and the ledger reserve), `liquidValue` (what could be paid out now beyond everything owed, keeping the operating reserve: the most a sale may turn into balance), `totalShares`, `ownShares` (the cluster's own, for the float it began with), `providerShares`, `yourShares`, `yourValue` (what they are worth now), `sellableShares` (how many of yours would sell now), `minDeposit`, `cap`, `startedLcl` (the round the pool began, or `null`), `open` (`false` once a wind-down or hand-over has begun: no deposits, no sales, a cash-out to come) |
 | `{"t":"channels"}` | the channels bound to you — `id`, `owner`, `publicKey`, `fundedAmount`, `ledgerBalance` (already redeemed on-ledger), `lastClaimAmount`, `expiration`, `settleDelay`, `redeemPending`, `closePending` |
-| `{"t":"mailbox","for":"r…","after":k}` | The mailbox this cluster keeps for the cluster with account `for` ([peering](#peering-another-cluster-as-a-peer)): `head` (`round`, `acked` — how far this cluster has taken that cluster's messages —, `seq` of the newest entry, that cluster's `balance` and `held` here, and `sig`, this cluster's key's signature over it all; `null` until the key has signed one), `entries` (up to a hundred of the signed entries with `seq` > `after` and ≤ `head.seq`, each `{ seq, m, sig }`), `known` (whether that cluster is a neighbour here). Public, like a balance read: nothing in it moves money, and everything in it is signed. |
+| `{"t":"mailbox","for":"r…","after":k}` | The page this cluster keeps for the cluster with account `for` ([peering](#peering-another-cluster-as-a-peer)) — everything it has to say to it: `head` (`round`, `acked` — how far this cluster has taken that cluster's page —, `seq` of the newest entry, that cluster's `balance` and `held` here, and `sig`, this cluster's key's signature over it all; `null` until the key has signed one), `entries` (up to a hundred of the signed entries with `seq` > `after` and ≤ `head.seq`, each `{ seq, m, sig }` and, for a claim, `csig`, the claim's own signature), `known` (whether that cluster is a neighbour here). Public, like a balance read: nothing in it moves money, and everything in it is signed. |
 
 Amounts are decimal strings of drops throughout. `balance` can dip below zero by at most the
 probe credit (0.01 XAH) while a probe packet is in flight; it is never charged beyond what you
@@ -254,25 +254,33 @@ Another Everlink cluster is a peer of this one under its threshold key (`info.th
 in HotPocket's form: `ed` + the hex of the `ED…` key), identified by its Xahau account. It is
 found by its account's `Domain` field, `everlink:<ED key>;<endpoint>,<endpoint>…` — the key
 it signs with and its nodes' user endpoints — which this cluster reads when a packet names
-the account, when a channel from the account appears under an ed25519 key, or when a message
-arrives from it. The whole of it is in [peering.md](peering.md); on the wire it is three things:
+the account, when a channel from the account appears under an ed25519 key, or when a node of
+it says hello. The whole of it is in [peering.md](peering.md); on the wire it is three things:
 
-- **Envelopes** — `{"t":"x","from":"r…","seq":n,"ack":k,"m":{…},"sig":"<hex>","csig":"<hex>"}`,
-  submitted as an input by *any* HotPocket user (the sender's nodes, as throwaway users; the
-  carrier is nobody). `m` is an ordinary input of the sending cluster's — `ilp`, `claim`,
-  `settle_to`, `withdraw`, `ack` — and `sig` its key's signature over `EVLX` ‖ its account ‖ `>` ‖
-  this cluster's account ‖ `seq` (8 bytes) ‖ `ack` (8 bytes) ‖ SHA-256 of `m`'s canonical JSON;
-  `csig`, present when `m` is a claim, is the claim's own signature. Taken once, in order
-  (`seq` must be the next), verified under the key the account's `Domain` names; `ack` says
-  how far the sender has read this cluster's mailbox for it, which is pruned to that. One that
-  does not verify has the account's `Domain` read again, at most once in twenty rounds. A
-  cluster's message that is not an envelope is refused (`err: a cluster speaks through signed
-  envelopes`).
-- **The mailbox** (the read request above): the answers wait there, signed, until the sender
-  acknowledges them; nothing unacknowledged is ever dropped, and a mailbox that is full
-  (`mailboxMaxEntries`) takes no new envelope of that cluster's that needs an answer until it
-  reads — the sender keeps the message and sends it again.
-- **`{"t":"ack"}`** — a bare heartbeat inside an envelope: presence, and the `ack` it carries.
+- **The page** (the read request above), one per direction: everything a cluster has to say
+  to a neighbour, in one numbered sequence — its packets to it (`ilp` with a Prepare), its
+  claims on its channel to it (`claim`, with `csig`, the claim's signature, beside the entry),
+  a `withdraw`, a bare `ack`, and its answers to the neighbour's packets and claims (`ilp` with
+  a Fulfill or Reject, `claim_ack`, `payout`, `err`). Each entry is signed by the cluster's key
+  over `EVLM` ‖ its account ‖ `>` ‖ the reader's account ‖ `seq` (8 bytes) ‖ SHA-256 of `m`'s
+  canonical JSON, and the head over `EVLH` ‖ owner ‖ `>` ‖ reader ‖ SHA-256 of the head's
+  fields. The neighbour's nodes read the page every round, each from a different node, verify
+  it under the key the account's `Domain` names, and vote it in as a fact; its core takes the
+  entries once and in order (`seq` must be the next) and its own head's `acked` says how far
+  it got, which is what the owner prunes by. A page that does not verify has the account's
+  `Domain` read again, at most once in twenty rounds. Nothing unacknowledged is ever dropped:
+  a page that is full (`mailboxMaxEntries`) takes no new entry of the neighbour's that needs
+  an answer until the neighbour reads — the entry waits in the neighbour's own page.
+- **The hello** — `{"t":"x","from":"r…"}`, submitted as an input by *any* HotPocket user
+  (the sender's nodes, as throwaway users; the sender is nobody): "the cluster with this
+  account has a page for you". This cluster reads the account's `Domain` (at most once in
+  twenty rounds per account, and not for a thousand if it named no cluster) and, finding a
+  cluster, reads its page from then on. The one thing pushed between clusters: HotPocket
+  drops a user's input if the user leaves before a ledger takes it, so the node saying hello
+  stays until it has been taken, which a node cannot do for every message.
+- **`{"t":"ack"}`** — presence and nothing else; a signed head is the same word, and the
+  usual one. An input from a cluster's key that is not a hello is refused (`err: a cluster
+  speaks through its signed page`).
 
 Both clusters keep a channel to the other's account for their own packets, claim on it with
 every packet (the claim precedes the packet in the sequence), and keep two books of the money
@@ -285,8 +293,10 @@ shows this cluster's `domain`, `endpoints`, and `neighbours` (`account`, `key`, 
 
 ## Limits and timing
 
-- Round time: 3 s on the deployed configuration; a Prepare and its reply take two rounds each
-  way, so a payment costs four rounds end to end, plus the time until the round that carries it.
+- Round time: 3 s on the deployed configuration (about 6 s between ledgers on mainnet, the
+  ledger and the neighbours being observed each round); a Prepare and its reply take two
+  rounds each way, so a payment costs four rounds end to end, plus the time until the round
+  that carries it — and, across two clusters, a round of each per direction on top.
 - `minExpiryWindowMs` (8 s deployed): a Prepare must expire more than two windows after the
   consensus timestamp, and is forwarded with one window less — or with `maxHoldMs` (60 s) if
   that is sooner: a packet is never held longer than that. STREAM's 30-second default is fine.

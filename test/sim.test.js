@@ -640,3 +640,25 @@ test('3-node cluster: a peer paid by claims on a channel of the cluster\'s — o
   assert.equal(cluster.forked, false);
   await alice.disconnect(); await bob.disconnect();
 });
+
+test('simulated HotPocket: an input from a user who leaves before a ledger takes it is dropped, as on the real thing; one who stays is taken', async (t) => {
+  const sim = createSimConnector({ nodeCount: 3, roundTimeMs: 30, factsEvery: 1, config: { feeBps: 100 } });
+  const { cluster } = sim;
+  t.after(() => cluster.stop());
+  const leaver = sim.peerClient(); const stayer = sim.peerClient();
+  await leaver.connect(); await stayer.connect();
+  // Both submit the same harmless input; the leaver closes at once, as the bridge's carry did
+  // on mainnet on 7 September 2026 — and its input is nobody's.
+  const gone = submit(leaver, { t: 'settle_to', addr: 'rBobPayoutAddress1111111111111111' }); // its status, once there is one
+  await new Promise((r) => setImmediate(r)); // queued
+  await leaver.close();
+  const kept = submit(stayer, { t: 'settle_to', addr: 'rBobPayoutAddress1111111111111111' });
+  cluster.start();
+  await sleepRounds(cluster, 2);
+  assert.deepEqual(await gone, { status: 'rejected', reason: 'user left before a ledger took the input' });
+  assert.equal((await kept).status, 'accepted');
+  await leaver.connect(); // back, to ask
+  const balLeaver = JSON.parse(await cluster.readRequest(leaver.publicKey, JSON.stringify({ t: 'balance' })));
+  const balStayer = JSON.parse(await cluster.readRequest(stayer.publicKey, JSON.stringify({ t: 'balance' })));
+  assert.deepEqual([balLeaver.payoutAddress, balStayer.payoutAddress], [null, 'rBobPayoutAddress1111111111111111'], 'the leaver was never heard; the stayer was');
+});

@@ -20,20 +20,20 @@
 //        Ask for the whole available balance to be paid out now.
 //   {"t":"lp","deposit":"<drops>"|"all"}   {"t":"lp","withdraw":"<shares>"|"all"}
 //        Liquidity: move balance into the pool for shares, or shares back into balance (money.md).
-//   {"t":"x","from":"r...","seq":n,"ack":k,"m":{...},"sig":"<hex>","csig":"<hex>"}
-//        A message from another cluster (docs/peering.md), carried by any node of it: `m` is an
-//        ordinary input of that cluster's (ilp, claim, settle_to, withdraw, ack), `sig` its
-//        threshold key's signature over the envelope (both accounts, seq, ack, the message),
-//        `csig` the claim's signature when m is one. Taken once, in order.
-//   {"t":"ack"}   a cluster peer's heartbeat
+//   {"t":"x","from":"r..."}
+//        Another cluster's hello (docs/peering.md), sent by any node of it: "the cluster with
+//        this account has a page for you". Nothing else travels this way: the connector reads
+//        that account's Domain (its key and its nodes) and, if it names a cluster, reads the
+//        page from its nodes from then on. Rate-limited per account; the sender is nobody.
+//   {"t":"ack"}   presence and nothing else (an entry of a neighbour's page, mostly)
 //   {"t":"succeed","addr":"r...","nodes":[{"domain":"host","userPort":26203,"contractId":"..."}],"build":"<sha256>","noticeSec":604800}
 //        From the steward key only: name the cluster that inherits this one (money.md, "Succession").
 //        {"t":"succeed","cancel":true} withdraws the name while the notice is still running.
 //
 // Peer -> connector (read requests, served in readonly mode, no state change):
 //   {"t":"info"}  {"t":"balance"}  {"t":"channels"}  {"t":"pool"}  {"t":"mailbox","for":"r...","after":k}
-//        (the mailbox this cluster keeps for the cluster with that account: a signed head and
-//        a page of signed entries after `after` — docs/peering.md)
+//        (the page this cluster keeps for the cluster with that account — everything it has to
+//        say to it: a signed head and the signed entries after `after` — docs/peering.md)
 //
 // Connector -> peer (contract outputs):
 //   {"t":"ilp","id":..,"p":..}          forwarded Prepare, or Fulfill/Reject reply
@@ -150,22 +150,13 @@ function parseTyped(msg) {
       return { msg: { t: 'succeed', address: msg.addr, nodes, build, noticeSec } };
     }
     case 'x': {
-      // A message from another cluster, carried by one of its nodes (docs/peering.md): verified
-      // and attributed by the core; the carrier is nobody.
+      // Another cluster's hello, from one of its nodes (docs/peering.md): an account to read the
+      // Domain of, nothing more; the sender is nobody.
       if (!XRPL_ADDR_RE.test(msg.from || '')) return bad('bad account');
-      if (!Number.isInteger(msg.seq) || msg.seq < 1 || msg.seq > Number.MAX_SAFE_INTEGER) return bad('bad seq');
-      if (!Number.isInteger(msg.ack) || msg.ack < 0 || msg.ack > Number.MAX_SAFE_INTEGER) return bad('bad ack');
-      if (!msg.m || typeof msg.m !== 'object' || typeof msg.m.t !== 'string') return bad('bad message');
-      if (typeof msg.sig !== 'string' || !HEX_RE.test(msg.sig) || msg.sig.length !== 128) return bad('bad signature');
-      const out = { t: 'x', from: msg.from, seq: msg.seq, ack: msg.ack, m: msg.m, signature: msg.sig.toUpperCase() };
-      if (msg.csig !== undefined && msg.csig !== null) {
-        if (typeof msg.csig !== 'string' || !HEX_RE.test(msg.csig) || msg.csig.length !== 128) return bad('bad claim signature');
-        out.claimSignature = msg.csig.toUpperCase();
-      }
-      return { msg: out };
+      return { msg: { t: 'x', from: msg.from } };
     }
     case 'ack':
-      return { msg: { t: 'ack' } }; // a cluster peer's heartbeat: nothing but presence
+      return { msg: { t: 'ack' } }; // presence: nothing else
     case 'mailbox': {
       if (!XRPL_ADDR_RE.test(msg.for || '')) return bad('bad account');
       let after = 0;

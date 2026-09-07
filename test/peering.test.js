@@ -2,9 +2,10 @@
 
 // Two simulated clusters on one mock ledger become each other's peers (docs/peering.md): each
 // publishes its key and endpoints in its account's Domain, one opens a channel to the other's
-// account on the first packet that needs it, pays for each packet with a claim its nodes sign,
-// carries the signed messages over, and reads the answers out of the other's mailbox — voted in
-// as facts. Alice at A pays Bob at B; Bob rejects one; the books on both sides agree.
+// account on the first packet that needs it, pays for each packet with a claim its nodes sign
+// into the page it keeps for the other, and reads the other's page — its packets, claims and
+// answers — out of its nodes, voted in as facts. Nothing is pushed but a hello. Alice at A pays
+// Bob at B; Bob rejects one; the books on both sides agree.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');

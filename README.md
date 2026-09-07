@@ -33,6 +33,17 @@ That payment caught a bug — the nodes believed a false "failed to submit" repo
 redeem a claim twice — so submission reports are now voted and never believed over the ledger
 ([money.md](docs/money.md#paying-out)); the cluster running tonight predates the fix.
 
+*7 September.* Three more clusters went up on the peering code — a threshold key held in
+shares by the nodes, channels the cluster opens itself, and the link between clusters — each
+generating its key and publishing it in its account's Domain
+([day five](docs/proof.md#day-five-7-september-three-clusters-on-the-peering-code-and-the-carry-that-never-was)).
+The first cross-cluster payment did not go through: the first attempt found that neither
+cluster spoke first, the second that HotPocket drops the input of a user who leaves before a
+ledger takes it — which a one-round contract process always does — so the link's pushing half
+had never delivered anything. Pinned by a probe, rebuilt the same night as a page the
+neighbour reads ([peering.md](docs/peering.md#the-carry-that-never-was)); the proof waits for
+two clusters that both run it.
+
 Every mainnet transaction, with hashes and signers, is laid out for independent checking in
 [docs/proof.md](docs/proof.md), with a packet-level trace of a payment through the cluster
 ([docs/proof/stream-trace.txt](docs/proof/stream-trace.txt)); the deployment transcript is in
@@ -52,8 +63,10 @@ The next shape — clusters as each other's peers, a network instead of a hub, e
 signing as one key and funding the other through a payment channel — is designed in
 [docs/peering.md](docs/peering.md) and §12 of the design note, and built: two simulated
 clusters on one mock ledger carry a payment from Alice at one to Bob at the other, settling
-between themselves by claims that ride with the packets. The mainnet proof waits for two
-clusters that both run it.
+between themselves by claims that ride with the packets. The first mainnet pair to try it
+(7 September 2026) found the link's pushing half could not work on HotPocket, and the link
+was turned around the same night (§"The carry that never was"); the mainnet proof waits for
+two clusters that both run that.
 
 ## What it does
 
@@ -124,9 +137,10 @@ clusters that both run it.
   ([docs/money.md](docs/money.md#paying-out-by-claim-the-connectors-own-channels)). Simulator only so far.
 * **Clusters as each other's peers.** With the key, another cluster is a peer like anyone:
   known by its account, whose `Domain` names its key and its nodes; funded here by a channel
-  from its account and a claim that rides with every packet; its messages in envelopes its key
-  signs and any of its nodes carries, this cluster's answers in a mailbox its key signs and
-  the neighbour's nodes read and vote in as facts. Each keeps its own book of its money at the
+  from its account and a claim that rides with every packet; everything either says to the
+  other in a page its key signs and the other's nodes read and vote in as facts — nothing is
+  pushed but a hello, since HotPocket keeps no input from a user that leaves, and a contract
+  process leaves every round. Each keeps its own book of its money at the
   other, which the other's signed word can lower and never raise, and what a neighbour holds
   unearned is capped — the most its lie could cost, once. Addresses carry the account
   (`g.everlink.<account>.<key>`); a packet for another account's peers goes to that cluster.

@@ -40,7 +40,7 @@
     "neighbourBalanceCapDrops": "500000",
     "clusterHopWindowMs": 12000,
     "clusterPresenceRounds": 12,
-    "mailboxMaxEntries": 200
+    "mailboxMaxEntries": 500
   },
   "xahau": {
     "enabled": true,

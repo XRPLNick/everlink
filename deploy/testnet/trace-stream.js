@@ -149,7 +149,9 @@ async function main() {
       let code = '?'; let message = '';
       try { const r = IlpPacket.deserializeIlpPacket(await alice.sendData(probe)); if (r.type === IlpPacket.Type.TYPE_ILP_REJECT) { code = r.data.code; message = r.data.message; } else code = 'FULFILL'; } catch (e) { message = String(e && e.message ? e.message : e); }
       say(`  probe ${i + 1}: ${code} ${message}`.trimEnd());
-      ready = !(code === 'T01' || (code === 'T04' && /neighbour|float|cluster/i.test(message)) || code === '?');
+      // Not ready while the cluster is still looking Bob's up (T01), still funding the link (T04),
+      // or did not answer at all (R00 is the plugin's own timeout, '?' a transport error).
+      ready = !(code === 'T01' || (code === 'T04' && /neighbour|float|cluster/i.test(message)) || code === 'R00' || code === '?');
       if (!ready) await sleep(5000);
     }
     say(ready ? 'the link is up: Bob\'s cluster answers through it' : 'NOTE: the link did not come up in time; STREAM will keep trying');

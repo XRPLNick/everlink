@@ -5,9 +5,11 @@ renewals, and revised twice as it was written: once after a review of the first 
 that its money model lent, and again after a review of the second found four ways in which the
 remaining exposure was larger than it claimed. Built on 7 September, in four stages — the
 claim-binding rule, the key, outbound channels, the link — on top of the code as it was,
-changing as little as possible of what peers already do. Where the built thing differs from
-the design as written, the section "Built" says how, and the paragraphs below say what the
-code does; the mainnet proof waits for two clusters that both run it.*
+changing as little as possible of what peers already do; and rebuilt in a fifth that night,
+when the first two mainnet clusters to try the link showed that its A → B half could not work
+on HotPocket at all (§"The carry that never was"). Where the built thing differs from the
+design as written, the section "Built" says how, and the paragraphs below say what the code
+does; the mainnet proof waits for two clusters that both run it.*
 
 ## Built
 
@@ -24,7 +26,7 @@ rules of the link are pinned one by one on a single core with the neighbour play
 (`test/peering-rules.test.js`). Two reviews of the built code, on the day, changed it in ways
 the design had not foreseen, and those are the paragraphs below marked *built*:
 
-- The mailbox is signed per entry and per head, not as one digest, so that a page of it can be
+- The page is signed per entry and per head, not as one digest, so that a page of it can be
   served and verified whole (one signature per entry and one per neighbour per round, all in
   the round's one signing batch), and the bridges verify a page under the neighbour's key
   before proposing it; the ledger's facts and the neighbours' pages are voted apart, so that
@@ -38,9 +40,16 @@ the design had not foreseen, and those are the paragraphs below marked *built*:
 - A key names one cluster: an account whose Domain copies a neighbour's key is ignored once
   that neighbour has signed anything to us, and displaces it only before.
 - A packet towards a neighbour is held for the whole of the window shaved off it, and a
-  neighbour that goes quiet keeps its packets until they expire; an outbox entry that grew
-  stale becomes a bare acknowledgement under the same number, so the sequence has no hole; a
-  mailbox that is full takes nothing that needs an answer instead of dropping one.
+  neighbour that goes quiet keeps its packets until they expire; a packet or claim in the page
+  that grew stale becomes a bare acknowledgement under the same number, so the sequence has no
+  hole; a page that is full takes nothing that needs an answer instead of dropping one.
+- *Stage 5, the same night:* nothing is pushed between clusters. The design's A → B half — an
+  outbox carried into B's consensus as inputs by A's nodes — cannot work on HotPocket, which
+  drops a user's input when the user leaves before a ledger takes it, and A's nodes cannot
+  stay (§"The carry that never was"). Everything A says to B is in the one signed page B's
+  nodes read; the only push is a hello. A neighbour's answer to a packet is proof it took it,
+  whatever its head acknowledges (a review found the packet otherwise counted twice against
+  our book by a neighbour acknowledging less than it answered, and the cap slipping by that).
 
 ## Why
 
@@ -84,10 +93,10 @@ verifier: HotPocket, Xahau's payment channels, another cluster's core.
   one is retired with it (its channels close; below). The identity a neighbour keeps is the
   cluster's *account*; the key is whatever the account's newest channel names, and a departed
   host's share is a share of a key nobody accepts any more.
-- One key signs three things: **claims** on the channels the cluster opens to its neighbours;
-  **messages** to its neighbours; and, each round, the **mailbox** it keeps for each
-  neighbour. A host that reads its node's share holds one of three; two hosts that collude
-  are the cluster, on the ledger as here.
+- One key signs two things: **claims** on the channels the cluster opens to its neighbours,
+  and the **page** it keeps for each neighbour — every entry once, its head each round the
+  neighbour is there to read it. A host that reads its node's share holds one of three; two
+  hosts that collude are the cluster, on the ledger as here.
 - *Built, 7 September 2026* (`contract/src/adapters/threshold-key.js`): the FROST
   implementation is `@noble/curves`', which the contract already bundled; the key generation
   is its Pedersen-style DKG, three exchanges over NPL in one round, round-two shares encrypted
@@ -147,48 +156,72 @@ another cluster's outputs. So the link is built from the primitives the design a
 — **inputs from users**, **read requests answered from state**, **facts voted by nodes** —
 and from the key.
 
-- **A → B: an outbox, signed by the key, carried by anyone.** A's core puts each outgoing
-  message for B — a Prepare with its claim, an acknowledgement, a `withdraw` — into an
-  outbox in its state, numbered per neighbour. After every round A's bridge signs the
-  entries not yet acknowledged with the key, over B's account, the number and the body. Then
-  every node of A connects to a node of B as a HotPocket user under a throwaway key, submits
-  them, and disconnects. The carrier is transport: B's core checks the entry's own signature,
-  takes it as A's if it verifies under A's key and the number is new, processes it once, and
-  ignores who delivered it — no peer record, no nonce to coordinate, as everpocket's cluster
-  messages are kept out of the peer table today. An entry is retransmitted every round until
-  B's mailbox acknowledges its number, so a node of B being unreachable for a round costs a
-  round, not the packet.
-- **B → A: a mailbox, signed each round, read as a fact.** B keeps a mailbox for A in its
-  state — the Fulfill or Reject for each of A's packets, the acknowledgements of A's claims,
-  the status of a payment to A — and a *head* for it: B's round, how far B has taken A's
-  messages, the number of the newest entry, and A's balance and hold at B as B sees them. Each
-  entry is signed by B's key once, when it is written, and the head is signed each round A is
-  present, all in the round's one signing batch; any node of B answers a read request with the
-  head and a page of the entries after the number A names, and serves nothing the key has not
-  signed. Every round, A's nodes read it — each from a different node of B, by rotation —
-  verify the head and the entries under B's key, propose what verified, and vote it into A's
-  next round as a fact (a vote of its own, apart from the ledger's facts, which the pages —
-  different at every node — must never hold up), the newest validly signed head winning. A
-  node of B can serve a stale page; it cannot invent one, or one for another cluster, since
-  both accounts are under the signature. A acknowledges what it has taken in its next message
-  (and, if that message has waited a while, signs it again with the newer acknowledgement), and
-  B prunes by that — never otherwise: an entry unacknowledged is money on one book that would
-  be refunded on the other, so a mailbox that is full takes no new message of A's that needs
-  an answer until A reads, and A, whose own copy waits until B takes it, loses nothing.
+- **Each way: a page, signed by the key, read by the other's nodes.** A's core puts
+  everything it has to say to B — a Prepare with its claim ahead of it, an acknowledgement, a
+  `withdraw`, and the Fulfill or Reject for each of B's packets, the acknowledgements of B's
+  claims, the status of a payment to B — into one *page* for B in its state, numbered in one
+  sequence, and keeps a *head* for it: A's round, how far A has taken B's page, the number of
+  the newest entry, and B's balance and hold at A as A sees them. Each entry is signed by A's
+  key once, when it is written (a claim in it under a second signature, the claim's own), and
+  the head is signed each round B is present, every few rounds while A wants B to hear it — a
+  neighbour just learnt from its Domain, or one somebody wants to route through, or one heard
+  lately — and now and then otherwise, all in the round's one signing batch; the signed head is
+  the word presence is made of, and the first word has to come from somewhere. Any node of A
+  answers a read request with the head and a page of the entries after the number B names,
+  and serves nothing the key has not signed. Every round, B's nodes read it — each from a
+  different node of A, by rotation — verify the head and the entries under A's key, propose
+  what verified, and vote it into B's next round as a fact (a vote of its own, apart from the
+  ledger's facts, which the pages — different at every node — must never hold up), the newest
+  validly signed head winning. B's core takes the entries once and in order: A's packets,
+  claims and acknowledgements as A's own inputs, A's answers to B's packets as the replies they
+  are. A node of A can serve a stale page; it cannot invent one, or one for another cluster,
+  since both accounts are under the signature. B's own head says how far it has taken A's
+  page, and A prunes by that — up to what A's last signed head had served, and never
+  otherwise: an entry unacknowledged is money on one book that would be refunded on the other,
+  so a page that is full takes no new message of the other's that needs an answer until the
+  other reads, and the other, whose own copy waits until it is taken, loses nothing. A
+  neighbour's answer to a packet is proof it took the packet, whatever its head acknowledges.
+- **The hello: the one push.** B reads A's page only once it knows A — from A's Domain, which
+  it reads when a packet names A's account, when a channel of A's to B's account shows on the
+  ledger, or when a node of A says hello: one input, `{t:"x",from:<A's account>}`, from a
+  throwaway user, that makes B read that Domain (rate-limited per account, as a packet naming
+  it is; the sender is nobody). A's bridge says it when its read of A's page at B comes back
+  "does not know us yet", one node per round, and that node stays connected until B's ledger
+  has taken the input or a budget runs out — a HotPocket node drops the input of a user who
+  has left, so the stay is the whole point — in the background of A's round.
 
-What leaves a cluster is an agreed, signed output; what enters is a signed input at one end
-and a signed, voted fact at the other. No node of either cluster can invent a message;
-forging one takes a quorum of the other cluster, which is to say the other cluster. That is
-the property the whole design is built around, and it costs one round of latency per direction
-per cluster.
+What leaves a cluster is an agreed, signed output; what enters is a signed, voted fact. No
+node of either cluster can invent a message; forging one takes a quorum of the other cluster,
+which is to say the other cluster. That is the property the whole design is built around, and
+it costs one round of latency per direction per cluster: an entry written in A's round is
+signed in that round's batch, read by B's nodes in B's next round and taken then, and B's
+answer comes back the same way.
+
+### The carry that never was
+
+The design as first built pushed A's messages: after every round A's bridge signed the
+outbox, every node of A connected to a node of B as a throwaway user, submitted the entries
+as contract inputs, and disconnected — the carrier being transport, B's core checking the
+entry's own signature. On 7 September 2026 the first two mainnet clusters to run it, the
+fifteenth and the thirteenth, sat through forty probes with B never receiving a single input.
+A probe against B's node settled it (`deploy/testnet/carry-probe.js`): an input submitted the
+way the carry did — connect, submit, close at once — was never collected by any round; the same
+input with the user staying connected was accepted, nine to fourteen seconds later, in the
+ledger that closed with it. HotPocket keeps a user's pending inputs with the user's session
+and drops them when the session ends before a ledger takes them; the status the client waits
+for is that ledger's. A's contract process lives for one round, and a node that stayed the
+neighbour's round for every message would make every round of A's that much longer. So the
+outbox is gone: a page is read, a read needs no consensus and no session, and the one input
+that remains — the hello — is rare enough that a node can afford to stay for it. The
+simulator has followed: a user that leaves with inputs queued loses them there too.
 
 Signing has its own rules, because the process dies every round. A FROST signature takes two
 exchanges among the signers — commitments, then shares — or one, when each node has sent
 commitments for later use a round ahead, which is how the batch of a round is signed in one.
 A commitment's nonce is used once or the share leaks, so each node marks a nonce spent on its
 own disk before the commitment leaves it. The signatures themselves are kept beside the
-shares, outside consensus state: a node that missed an exchange carries nothing that round and
-forks nothing, and a node of B serves its mailbox's signature from its own files, as the
+shares, outside consensus state: a node that missed an exchange signs nothing that round and
+forks nothing, and a node of B serves its page's signatures from its own files, as the
 diagnostics are served today. The vote on what A's nodes read is reduced per field, in a fixed
 order, from the votes received, under the timeout rule of the facts vote — a node that misses
 the vote takes nothing that round, as today.
@@ -198,7 +231,7 @@ B's answers arrive, in four numbers per neighbour: what it has *signed for* on i
 to B over the whole peering, what B has *earned* by the Fulfills A honoured, what is *in
 flight*, and what is *free* at B — the last counting a claim only once B has acknowledged it
 (a claim on its way counts as usable, since it precedes the packet that needs it and B takes
-messages in order, and no more). B's signed head, read with the mailbox, carries B's round and
+the page in order, and no more). B's signed head, read with the page, carries B's round and
 is applied only when newer than the last; its word about what it holds of A's free is compared
 with A's record once every answer up to that head is in, and **lowers A's record and never
 raises it**. Lower means B kept something A counts: a Fulfill B honoured after A's own expiry
@@ -254,7 +287,7 @@ nothing of the float. What remains exposed is smaller, and named:
   neighbour whose losses reach the cap is done with, for good.)*
 - **A's balance at B** — the refunds of packets B rejected, which B holds against A's next
   claim. In honest operation the next packet spends it and it stays near zero. It comes home
-  when A winds down: a `withdraw` in the outbox, B's ordinary payout to A's account, asked for
+  when A winds down: a `withdraw` in A's page for B, B's ordinary payout to A's account, asked for
   every hundred rounds until B's head shows it paid. B's word that it paid names that fall of
   its book a payment rather than a loss, and takes the money off the pool's count of A's money
   at B; it never lowers the cap's count — only the ledger could vouch for it, and A's bridge
@@ -303,31 +336,31 @@ cluster's phone book, readable by anyone from `account_info`. B sees the new cha
 channel fact it already votes, reads the source's account once, and, finding a `Domain` that
 names an Everlink key and endpoints, records the account as a cluster peer under that key — a
 later `Domain` from the same account with a new key moves the record, whole, to the new key,
-packets in flight included. From then on A's messages reach B's core under A's key, and B's
-answers wait in a mailbox for A. B opens no channel in return; it opens one when it has
-something to send. A declaration from an account is as authentic as the account, and a
-cluster's channel is as authentic as its signers. *(Built:)* a `Domain` is read again when an
-envelope from the account fails to verify under the key we know, when a channel of the
-account's appears under another key, and every thousand rounds regardless — at most once in
-twenty rounds per account, whoever asks; and **a key names one cluster**: an account whose
-`Domain` copies a neighbour's key is ignored once that neighbour has signed anything to us —
-an envelope, a head — and displaces it only before, since a `Domain` is cheap and anyone can
-copy a key into one, but only the cluster can sign with it, and both accounts are under every
-signature it makes.
+packets in flight included. From then on B reads A's page under A's key and A reads B's. B
+opens no channel in return; it opens one when it has something to send. A declaration from an
+account is as authentic as the account, and a cluster's channel is as authentic as its
+signers. *(Built:)* a `Domain` is read again when a page from the account fails to verify
+under the key we know, when a channel of the account's appears under another key, and every
+thousand rounds regardless — at most once in twenty rounds per account, whoever asks; and **a
+key names one cluster**: an account whose `Domain` copies a neighbour's key is ignored once
+that neighbour has signed a page head to us, and displaces it only before, since a `Domain` is
+cheap and anyone can copy a key into one, but only the cluster can sign with it, and both
+accounts are under every signature it makes.
 
 **Presence.** Three places in the core equate a peer with a HotPocket user connection, and a
-cluster peer is never connected: it submits and leaves. So a cluster peer is *present* while
-a signed word of its — an envelope, a head — arrived within `clusterPresenceRounds`, and never
-before the first; and since a cluster that waited for the other to speak first would wait for
-ever (the first mainnet pair did, for a round of probes, until this was written), a neighbour
-just learnt from its Domain, or one somebody wants to route through, is greeted with a signed
-heartbeat every few rounds until it answers, and answers a greeting the same way; a packet
-towards it is never swept for its absence (quiet is not gone: it may still be fulfilling, and
-its answer is money on both books) but expires on its own clock, at the sender's expiry or
-the window after its own; its outputs go to its mailbox instead of a connection; and the
-limits meant for a stranger who is one person — `maxPendingPerPeer`, the probe credit — do
-not apply to a neighbour, which has prepaid by claim and carries the packets of many. A
-neighbour's limit is its channel, and the mailbox its answers wait in.
+cluster peer is never connected: its nodes read and leave. So a cluster peer is *present*
+while a signed head of its arrived within `clusterPresenceRounds`, and never before the
+first; and since a cluster that waited for the other to speak first would wait for ever (the
+first mainnet pair did, for a round of probes, until this was written), a neighbour just
+learnt from its Domain, or one somebody wants to route through, or one heard lately, has its
+head signed afresh every few rounds until it answers — a fresh round in the head is a fresh
+word — and answers the same way; a packet towards it is never swept for its absence (quiet
+is not gone: it may still be fulfilling, and its answer is money on both books) but expires on
+its own clock, at the sender's expiry or the window after its own; its outputs go to its page
+instead of a connection; and the limits meant for a stranger who is one person —
+`maxPendingPerPeer`, the probe credit — do not apply to a neighbour, which has prepaid by
+claim and carries the packets of many. A neighbour's limit is its channel, and the page its
+answers wait in.
 
 **Admission.** Anyone may open a channel to a cluster and be its neighbour inbound. That costs
 the cluster a peer record, bounded by `maxPeers` and pruned by idleness like any other, and
@@ -348,7 +381,7 @@ neighbour's balance is capped. Nobody chooses a cluster's neighbours; demand doe
 sides.
 
 A neighbour's succession is meant to carry over by itself: B's `successor` notice arrives in
-the mailbox and enters as a fact with the heir's account; A's balance at B goes to the heir
+its page and enters as a fact with the heir's account; A's balance at B goes to the heir
 under A's key by the hand-over that exists; A closes its channel to B — the heir is not its
 destination — and opens one to the heir when it next has a packet for it. *(Not built: the
 notice is noted and nothing more; a neighbour that hands over is, for now, one that goes
@@ -362,7 +395,7 @@ channel cannot take its money back at once: its close sets an expiry one settle 
 an hour, the neighbour's `minSettleDelaySec`, since a shorter delay would not be accepted —
 and the money returns to the owner's account when the expired channel is closed after that,
 by anyone. An honest neighbour does not make us wait: told of our wind-down or hand-over in
-the outbox, its rule closes the channel from the destination's side at once, for 60 drops,
+our page, its rule closes the channel from the destination's side at once, for 60 drops,
 and the remainder is home in a round. The delay is for the other kind of neighbour, and it
 means a cluster with open channels must begin a wind-down at least a settle delay and a
 margin before its hosting ends — `lastWillSec` rises from half an hour to ninety minutes when
@@ -380,17 +413,18 @@ Alice peers with A, Bob with B, and A has a channel to B.
 
 | Round | Where | What happens |
 |---|---|---|
-| *n* | A | Alice's Prepare arrives. A holds her funds, takes its fee, and puts a smaller Prepare with an earlier expiry in the outbox for B, with a claim covering it. A's nodes sign the batch and submit it. |
-| *n+1* | B | The message is in. B credits the claim, deducts the packet from A's balance, takes its fee, and forwards to Bob. |
-| *n+2* | B | Bob's Fulfill arrives. B credits Bob and puts the Fulfill in A's mailbox; B's nodes sign the mailbox. |
-| *n+3* | A | A's nodes have read the mailbox; the Fulfill enters as a voted fact. A releases Alice's hold, keeps its fee, and answers Alice. |
+| *n* | A | Alice's Prepare arrives. A holds her funds, takes its fee, and puts a smaller Prepare with an earlier expiry in its page for B, with a claim ahead of it. A's nodes sign the batch. |
+| *n+1* | B | B's nodes have read A's page; the entries enter as a voted fact. B credits the claim, deducts the packet from A's balance, takes its fee, and forwards to Bob. |
+| *n+2* | B | Bob's Fulfill arrives. B credits Bob and puts the Fulfill in its page for A; B's nodes sign it. |
+| *n+3* | A | A's nodes have read B's page; the Fulfill enters as a voted fact. A releases Alice's hold, keeps its fee, and answers Alice. |
 
-Four rounds — about twelve seconds at three-second rounds, per packet — against two inside one
-cluster. The expiry a cluster shaves off a packet bound for a neighbour must cover the mailbox:
+Four rounds — about twelve seconds at three-second rounds, per packet, and about twice that
+at the six-second rounds mainnet clusters actually turn — against two inside one cluster. The
+expiry a cluster shaves off a packet bound for a neighbour must cover the pages:
 not one window but a window plus two rounds and an allowance for the two clusters' clocks,
 which are two consensus clocks and agree only roughly — `clusterHopWindowMs`, twelve seconds
 say, in place of `minExpiryWindowMs`. B stops honouring Bob's Fulfill at the expiry A gave it,
-by B's clock; A honours the mailbox's Fulfill until Alice's expiry, by A's; the shave makes the
+by B's clock; A honours the page's Fulfill until Alice's expiry, by A's; the shave makes the
 second later than the first, so a Fulfill B accepted always reaches A in time, and is never
 both charged to A's float and refunded to Alice. STREAM's default thirty-second packet timeout
 holds two clusters and no more; clients that expect to cross more should send sixty-second
@@ -434,14 +468,16 @@ there is one, the steward's naming of an heir; the note now says so.
   same.
 - Latency: two rounds per cluster per direction; a packet across *k* clusters takes 2*k*
   rounds each way, and each cluster hop shaves twelve seconds off its expiry.
-- Resources: every round, every node submits to one node of each neighbour and reads one
-  mailbox — at most `maxClusterPeers` connections, in parallel with each other and with the
-  ledger, under their own budget, so a neighbour that does not answer costs that neighbour's
-  facts for the round and never the ledger's. A vote carries the mailbox's bodies (one
-  neighbour's Fulfills and Rejects for a round, kilobytes), bounded per neighbour per round;
-  what does not fit waits a round (a page is at most a hundred entries, and a quarter of a
-  megabyte). Signing is two exchanges over NPL per round for the round's batch — every
-  message to a neighbour, every entry of every mailbox, and a head per present neighbour.
+- Resources: every round, every node reads one page from one node of each neighbour — at
+  most `maxClusterPeers` connections, in parallel with each other and with the ledger, under
+  their own budget, so a neighbour that does not answer costs that neighbour's facts for the
+  round and never the ledger's. A vote carries the page's bodies (one neighbour's packets,
+  claims, Fulfills and Rejects for a round, kilobytes), bounded per neighbour per round; what
+  does not fit waits a round (a page is at most a hundred entries, and a quarter of a
+  megabyte). Signing is two exchanges over NPL per round for the round's batch — every new
+  entry of every page, and a head per present neighbour. The hello is the one connection
+  that stays, up to nine seconds, in the background of a round, and only while a neighbour
+  does not know us.
 - Liveness: a neighbour that cannot be reached gets its packets rejected (`T01`); its channel
   waits. A cluster with one node down still speaks and signs (2 of 3); with two down it can do
   neither, which is consistent.
@@ -460,7 +496,7 @@ there is one, the steward's naming of an heir; the note now says so.
   we stop opening channels to it.
 - The prefix change (`g.everlink.<account>.<key>`) is the only thing existing peers would
   notice, and ILDCP hands it to them.
-- Open: whether a mailbox should carry packet data at all, or only preimages and codes with
+- Open: whether a page should carry packet data at all, or only preimages and codes with
   the data fetched by the side that acknowledges; and how much of a neighbour's `info` to
   believe before its channel is on the ledger (nothing that moves money).
 

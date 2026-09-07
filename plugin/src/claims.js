@@ -49,16 +49,15 @@ function verifyBind({ channel, peerKey, signature, publicKey }) {
   }
 }
 
-// Messages between clusters (docs/peering.md). A cluster's message to another travels inside
-// an envelope {t:"x", from, seq, ack, m, sig} signed under the sender's threshold key over
-// "EVLX" || the sender's account || the receiver's account || seq (8 bytes) || ack (8 bytes) ||
-// sha256 of the message's canonical JSON — so it can neither be forged, replayed to a third
-// cluster or under another account, nor reordered. The answers wait in the receiver's mailbox
-// for the sender: each entry signed over "EVLM" || the mailbox owner's account || the reader's
-// account || seq || sha256 of the entry, and the box's head (round, how far the owner has taken
-// the reader's messages, the newest entry, the reader's balance and hold there) over "EVLH" ||
-// owner || reader || sha256 of the head — so a node of the owner's can serve a stale mailbox
-// and cannot invent one.
+// Messages between clusters (docs/peering.md). Everything a cluster says to a neighbour waits
+// in the page it keeps for that neighbour, which the neighbour's nodes read: each entry signed
+// under the cluster's threshold key over "EVLM" || the page owner's account || the reader's
+// account || seq (8 bytes) || sha256 of the entry's canonical JSON — so it can neither be forged,
+// replayed to a third cluster or under another account, nor reordered — and the page's head
+// (round, how far the owner has taken the reader's page, the newest entry, the reader's balance
+// and hold there) over "EVLH" || owner || reader || sha256 of the head, so that a node of the
+// owner's can serve a stale page and cannot invent one. Nothing is pushed: a cluster that has
+// never heard of the owner is told its account (the hello, codec.js) and reads its Domain.
 const crypto = require('crypto');
 function stableJson(v) {
   if (v === null || typeof v !== 'object') return JSON.stringify(v);
@@ -67,16 +66,6 @@ function stableJson(v) {
 }
 function u64(n) { const b = Buffer.alloc(8); b.writeBigUInt64BE(BigInt(n)); return b; }
 function sha(v) { return crypto.createHash('sha256').update(stableJson(v)).digest(); }
-function envelopeData(fromAccount, toAccount, seq, ack, m) {
-  return Buffer.concat([Buffer.from('EVLX', 'ascii'), Buffer.from(String(fromAccount), 'ascii'), Buffer.from('>', 'ascii'), Buffer.from(String(toAccount), 'ascii'), u64(seq), u64(ack), sha(m)]);
-}
-function verifyEnvelope({ fromAccount, toAccount, seq, ack, m, signature, publicKey }) {
-  try {
-    return kp.verify(envelopeData(fromAccount, toAccount, seq, ack, m).toString('hex').toUpperCase(), signature, publicKey);
-  } catch (e) {
-    return false;
-  }
-}
 function mailboxEntryData(ownerAccount, readerAccount, seq, m) {
   return Buffer.concat([Buffer.from('EVLM', 'ascii'), Buffer.from(String(ownerAccount), 'ascii'), Buffer.from('>', 'ascii'), Buffer.from(String(readerAccount), 'ascii'), u64(seq), sha(m)]);
 }
@@ -112,4 +101,4 @@ function parseEverlinkDomain(s) {
 }
 function formatEverlinkDomain(pub, endpoints) { return `everlink:${pub};${endpoints.join(',')}`; }
 
-module.exports = { verifyClaim, signClaim, signingData, bindingData, signBind, verifyBind, envelopeData, verifyEnvelope, mailboxEntryData, verifyMailboxEntry, mailboxHead, mailboxHeadData, verifyMailboxHead, stableJson, parseEverlinkDomain, formatEverlinkDomain };
+module.exports = { verifyClaim, signClaim, signingData, bindingData, signBind, verifyBind, mailboxEntryData, verifyMailboxEntry, mailboxHead, mailboxHeadData, verifyMailboxHead, stableJson, parseEverlinkDomain, formatEverlinkDomain };

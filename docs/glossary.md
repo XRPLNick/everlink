@@ -122,9 +122,11 @@ float there, spent by a claim with every packet.
 **Neighbour (cluster peer)** — Another Everlink cluster that is a peer of this one: known by
 its Xahau account, whose `Domain` field names the key it signs with and its nodes' endpoints;
 a peer record under that key like anyone's, funded by the claims that ride with its packets on
-its channel to this account. Its messages arrive in signed **envelopes** (`x`) that any of its
-nodes carries as a throwaway HotPocket user, taken once and in order; this cluster's answers
-wait, signed, in the **mailbox** it keeps for it, read by its nodes and voted in as facts. What
+its channel to this account. Everything it says to this cluster — its packets, its claims,
+its answers — waits, signed, in the **page** it keeps for this cluster, which this cluster's
+nodes read and vote in as facts, taken once and in order; and everything this cluster says to
+it waits in the page this cluster keeps for it, the same way. Nothing is pushed but a
+**hello** (`x`): its account, for a cluster that has never heard of it to read its `Domain`. What
 this cluster holds of a neighbour's, and what a neighbour holds of this cluster's, are two
 books that the neighbour's signed word can lower and never raise; what a neighbour holds of
 this cluster's unearned is capped (`neighbourBalanceCapDrops`), which is what its lie could
@@ -166,8 +168,8 @@ under any Ed25519 verifier — a Xahau payment channel's `PublicKey`, another cl
 generate it among themselves over NPL; the public half is voted into state (`info` reports it as
 `thresholdKey`); a fresh key is made whenever the set of nodes changes, since a share cannot be
 struck off the way a signer can. It is what lets the cluster sign channel claims of its own —
-outbound channels — and speak as one peer to another cluster: its envelopes, its mailbox's
-entries and heads ([peering](peering.md)). In HotPocket's form (`ed` + the hex of the `ED…`
+outbound channels — and speak as one peer to another cluster: the entries and heads of the
+pages it keeps for its neighbours ([peering](peering.md)). In HotPocket's form (`ed` + the hex of the `ED…`
 key) it is the peer key a neighbour knows the cluster by.
 
 **STREAM** — The Interledger transport protocol (RFC 29) used by `ilp-protocol-stream`: connection

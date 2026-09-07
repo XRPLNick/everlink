@@ -97,17 +97,24 @@ class MockBridge {
     for (const account of Object.keys(state.domainWanted || {}).sort().slice(0, 20)) { const info = m.accountInfo(account); domains[account] = info ? info.domain : null; }
     if (Object.keys(domains).length) local.domains = domains;
     const mailboxes = {};
+    const me = ctx.unl.list().map((n) => n.publicKey).sort().indexOf(ctx.publicKey);
     for (const [account, key] of Object.entries(state.neighbours || {}).sort(([a], [b]) => (a < b ? -1 : 1))) {
       const p = state.peers[key];
       const target = p && p.cluster && m.clusters.get(account);
       if (!target) continue;
       try {
-        const res = await target.readRequest(`ed${require('crypto').createHash('sha256').update(`reader|${this.master}|${ctx.sim.node}`).digest('hex')}`, JSON.stringify({ t: 'mailbox', for: this.master, after: p.cluster.mailboxSeq || 0 }));
+        const res = await target.readRequest(`ed${require('crypto').createHash('sha256').update(`reader|${this.master}|${ctx.sim.node}`).digest('hex')}`, JSON.stringify({ t: 'mailbox', for: this.master, after: p.cluster.inSeq || 0 }));
         const mb = typeof res === 'string' ? JSON.parse(res) : res;
         // Verified under the neighbour's key before it is proposed, as the production bridge does.
         if (mb && mb.t === 'mailbox' && mb.head && claims.verifyMailboxHead({ ownerAccount: account, readerAccount: this.master, head: mb.head, signature: mb.head.sig, publicKey: p.cluster.pub })) {
           const entries = (mb.entries || []).filter((e) => claims.verifyMailboxEntry({ ownerAccount: account, readerAccount: this.master, seq: e.seq, m: e.m, signature: e.sig, publicKey: p.cluster.pub }));
           mailboxes[account] = { head: mb.head, entries };
+        } else if (mb && mb.t === 'mailbox' && mb.known === false && ctx.lclSeqNo % Math.max(1, ctx.unl.count()) === me) {
+          // It does not know us: the hello, as an input from a throwaway user of this node's —
+          // the one push between clusters (the production bridge stays for it to be taken).
+          const caller = `ed${require('crypto').createHash('sha256').update(`hello|${this.master}|${ctx.sim.node}`).digest('hex')}`;
+          if (!target.users.has(caller)) target.connectUser(caller, { emit() {} });
+          target.queueInput(caller, JSON.stringify({ t: 'x', from: this.master })).catch(() => {});
         }
       } catch (e) { /* not this round */ }
     }
@@ -206,21 +213,6 @@ class MockBridge {
   // node arrived at is kept in `signatures` (node public key -> { id: hex }).
   async afterRound(ctx, state) {
     if (this._closedForRound !== ctx.lclSeqNo) { this._closedForRound = ctx.lclSeqNo; this.mock.close(); }
-    // Carry our signed messages to the neighbours' clusters (every node does; they take each
-    // once), as the production bridge does through a HotPocket client.
-    if (state && state.outboxes) {
-      for (const [account, ob] of Object.entries(state.outboxes)) {
-        const target = this.mock.clusters.get(account);
-        if (!target) continue;
-        const carrier = `ed${require('crypto').createHash('sha256').update(`carrier|${this.master}|${ctx.sim.node}`).digest('hex')}`; // a throwaway identity per node, as in production
-        if (!target.users.has(carrier)) target.connectUser(carrier, { emit() {} });
-        for (const e of ob.entries.filter((x) => x.sigs).slice(0, 50)) {
-          const wire = { t: 'x', from: this.master, seq: e.seq, ack: e.ack, m: e.m, sig: e.sigs.env };
-          if (e.sigs.claim) wire.csig = e.sigs.claim;
-          target.queueInput(carrier, JSON.stringify(wire)).catch(() => {});
-        }
-      }
-    }
     if (this.signRequests && this.signRequests.length && state && state.thresholdKey) {
       const sigs = await this.signWithKey(ctx, state, this.signRequests);
       if (!this.signatures) this.signatures = new Map();

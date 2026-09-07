@@ -191,7 +191,7 @@ channels to B over the whole peering, what B has *earned* by the Fulfills A hono
 *in flight*, and what is *free* at B — the last counting a claim only once B has acknowledged
 it, though a claim on its way counts as usable, since it precedes the packet that needs it
 and B takes messages in order. B's own book of A's money is a balance and a hold, like any
-peer's, and B signs it into the head of the mailbox it keeps for A every round. A reads that
+peer's, and B signs it into the head of the page it keeps for A every round. A reads that
 head, and it **lowers A's record and never raises it**: lower means B kept something A
 counts — a Fulfill B honoured after A's own expiry had refunded the sender, which the window
 A shaves off a packet towards B (`clusterHopWindowMs`) makes rare, or a lie — and is written

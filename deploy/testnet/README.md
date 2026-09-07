@@ -21,7 +21,7 @@ scripts only ever spend from the tenant account when *you* launch the deploy or 
 | `run-mainnet-demo.cmd` | Alice opens a 5 XAH channel to the cluster account, claims 3 XAH, pays Bob 1 XAH over STREAM; the cluster redeems the claim and pays Bob out with multisigned transactions; Alice then asks to close and the cluster closes the channel, returning her unspent 2 XAH | 1 XAH goes Alice -> Bob (fee 0.0025 XAH stays in the cluster account) |
 | `run-mainnet-trace.cmd` | the same payment again (2 XAH channel, 1 XAH claim, 1 XAH over STREAM) with every ILP packet recorded and decoded into `out/stream-trace.txt` / `.json`; Bob is paid out and Alice's channel closed as in the demo | 1 XAH Alice -> Bob (fee 0.0025 XAH) |
 | `run-mainnet-trace-channel.cmd` | the trace with Bob paid **by claim** (`EVERLINK_BOB_CHANNEL=1`): the cluster opens a channel to Bob's address under its threshold key, signs him a claim in the round of the payout, and the script redeems it with Bob's account; records `out/bob-claim.json`. Needs a cluster that has its key (`info.thresholdKey`) | the same 1 XAH; the cluster locks 2 XAH in its channel to Bob until it is idle (16 h) |
-| `run-mainnet-trace-cross.cmd` | the trace **across two clusters** ([peering](../../docs/peering.md)): Bob connects to another cluster whose `cluster.json` is at `deploy\testnet\other.cluster.json` (or `EVERLINK_BOB_CLUSTER`), Alice's cluster looks it up by its account's Domain, opens a channel to it and pays for each packet with a claim; both clusters' books of each other are printed before and after. Needs both clusters on this code, each with its key and its Domain published (`run-mainnet-status.cmd` shows `peering`) | the same 1 XAH; Alice's cluster locks 2 XAH in its channel to Bob's until it is idle |
+| `run-mainnet-trace-cross.cmd` | the trace **across two clusters** ([peering](../../docs/peering.md)): Bob connects to another cluster whose `cluster.json` is at `deploy\testnet\other.cluster.json` (or `EVERLINK_BOB_CLUSTER`), Alice's cluster looks it up by its account's Domain, opens a channel to it and pays for each packet with a claim; both clusters' books of each other are printed before and after. Needs both clusters on this code, each with its key and its Domain published (`run-mainnet-status.cmd` shows `peering`); `EVERLINK_AMOUNT` defaults to 500,000 drops here, and Alice needs the amount plus 2.4 XAH on the ledger | the same 0.5 XAH; Alice's cluster locks 2 XAH in its channel to Bob's until it is idle |
 | `run-mainnet-2h.cmd` | `run-mainnet.cmd` with `EVERLINK_MOMENTS=2`: two-moment leases, so the contract's own renewals (`leaseExtendAheadMoments` 2) fall due the moment it starts — the self-funding test | lease EVR + what the cluster then spends on renewals (0.000024 EVR per host: 24 moments) |
 | `run-mainnet-2h-known-hosts.cmd` | the same, with `EVERLINK_PREFER_HOSTS` set to hosts known to form a mesh (the three of the 3 September cluster, plus a second host of one of those operators for when one is full), which are put first in `hosts.mainnet.txt` if they are active with a free slot (the ranked list follows) — used after the tenth deployment's hosts never formed a mesh | as above |
 | `run-mainnet-probe.cmd` | from this machine: TCP and WebSocket probes of every node's peer port and user port (`out/probe-peers.log`) — the first thing to run when the nodes report no peers | nothing (read-only) |
@@ -31,7 +31,9 @@ scripts only ever spend from the tenant account when *you* launch the deploy or 
 | `run-mainnet-succeed.cmd` | step three, once the heir has lived on its own: connects to the predecessor as its steward, checks the heir is alive, runs code with a build hash and expects this very predecessor, and names it — the notice (7 days, or `EVERLINK_NOTICE_SEC` if longer) starts; `EVERLINK_CANCEL=1` takes the name back | one round of the predecessor's time; the hand-over itself later costs a fee per peer and three for the treasury |
 | `run-mainnet-retire.cmd` | **irreversible**: disables the tenant's master key (`AccountSet asfDisableMaster`) so the cluster's signer list is the only control of the account; refuses unless the ledger's signer list is the running cluster's and a quorum of nodes answers | one fee; the account's balance is the connector's from then on |
 | `run-mainnet-status.cmd` | asks every node for its ledger height, UNL, contract counters and diagnostics (`out/status.log`) | nothing (read-only) |
-| `run-mainnet-status-11.cmd` | the same for the eleventh cluster, whose files were set aside in `clusters/` when the twelfth was deployed (it lives on, and is still checked) | nothing (read-only) |
+| `run-mainnet-status-11.cmd`, `-12`, `-13`, `-14` | the same for the clusters whose files were set aside in `clusters/` (or as the predecessor) when a later one was deployed; they live on, and are still checked. The status prints, per node, the last peering events too (the reads of the neighbours' pages, the hellos; `EVERLINK_PEER_FILTER`, `EVERLINK_PEER_EVENTS`) | nothing (read-only) |
+| `run-mainnet-status-13-inputs.cmd` | the thirteenth's status with the rounds that collected inputs among the events — how the carry was shown to deliver nothing | nothing (read-only) |
+| `run-mainnet-carry-probe.cmd` | the probe of 7 September against the other cluster's first node (`other.cluster.json`): the same harmless input submitted three ways — closing at once, staying for its status, and in the client's plain form — and what its ledger did with each (`out/carry-probe.log`). HotPocket keeps the input of a user who stays and drops the input of one who leaves | nothing (the input is one the connector answers with an error and forgets) |
 | `run-mainnet-pool.cmd` | the [pool](../../docs/money.md#liquidity-providers-shares-of-the-pool), with real money: Alice opens a 2 XAH channel to the cluster's account and claims it, buys into the pool with 1 XAH (the cluster's own float becomes its own shares the first time), reads what her shares are worth, sells them back, is paid out and closes the channel; every hash into `out/pool.json` | Alice's 2 XAH make the round trip (her two fees); the cluster pays the fees of its redemption and her payout |
 | `run-mainnet-pool-read.cmd` | the pool's value, liquidity and shares, and Alice's holding (`out/pool-read.log`) | nothing (read-only) |
 | `run-mainnet-events.cmd` | every node's own diagnostic events, filtered — by default every submission and its result as that node heard it (`out/events.log`; `EVERLINK_FILTER=word^|word`, `EVERLINK_COUNT=n` for something else) | nothing (read-only) |
@@ -281,6 +283,62 @@ a payout, redemption or close reported failed stays planned until the ledger, as
 says it landed, failed, or never was. The twelfth cluster runs the older code; the fix goes out
 with the thirteenth.
 
+### Day five (7 September): the thirteenth, fourteenth and fifteenth clusters, and the carry that never was
+
+The twelfth cluster renewed its leases on its own through the day. In the evening the code
+with the [link](../../docs/peering.md) — the threshold key, outbound channels, cluster peering
+— went out three times, each time on a fresh tenant with 10 XAH and 1 EVR
+([proof.md](../../docs/proof.md#day-five-7-september-three-clusters-on-the-peering-code-and-the-carry-that-never-was)
+has the accounts, hosts, keys and hashes):
+
+- **The thirteenth**, 03:06–03:07 UTC, with `run-mainnet-heir.cmd`: the twelfth's heir,
+  `rHosX9rFLAPMVzB2D35DoBoueRThCmRfNU`, on the same three operators as the twelfth (the
+  twelfth's files set aside as `predecessor.*`, with `run-mainnet-status-12.cmd`). Build
+  `f2c41bdd…`. Its key came at epoch 1 and its Domain followed; the succession itself waits
+  for the twelfth's second unattended day.
+- **The fourteenth**, 03:27 UTC, `rBUYSo1HD4pdddfFZ6BGJNkAXeyWjfvdZs`, on three operators the
+  project had not used (hillsboro-or.evernode.solonation.io, node1.evernode-nl.info,
+  xrp-arnie1.com), as the other side of the first cross-cluster trace. `run-mainnet-trace-cross.cmd`
+  at 03:39, Alice at the fourteenth paying Bob at the thirteenth (`other.cluster.json` =
+  the thirteenth's `cluster.json`; the trace needs the amount plus 2.4 XAH on Alice's account,
+  hence `EVERLINK_AMOUNT=500000`): the lookup by Domain took one round, and then every probe
+  was `T01 neighbour is not present` — each cluster waited for a signed word of the other's
+  before sending its own. The greeting rule was fixed that hour (`docs/peering.md`
+  §"Presence"; the simulator now starts its clusters at ledger 1000 and 2000, where the young
+  ledgers had hidden it), together with the neighbour reads taking 13–22 s (a per-node budget
+  of 3 s now, the phase 4 s) and an expiry rule that wanted 24 s of a 30-s packet (17 s now).
+  The fourteenth was set aside (`clusters/cluster14.json`, `run-mainnet-status-14.cmd`); its
+  master key was never retired.
+- **The fifteenth**, 04:11–04:12 UTC, `rE5JrSvuc6QGU9e8uLAMZRB7uKF6NJ7aRX`, on
+  xrp-arnie13.sbs.xrp-arnie1.com, evernode14.laurenka.nl and zeb-b-nodew-16.xahaud.xyz, build
+  `f3f112ed…`, with the fixes. The ledger node refused its first renewals and its `AccountSet`
+  at 04:14 ("Could not consider as a valid submission"); the renewals were retried two minutes
+  later by the core's backoff and landed (`8DBDDB93…`, `F0335F58…`, `72419E46…`, 24 moments
+  each), the Domain ten minutes later — a wait of a hundred rounds for a submission reported
+  failed, which is twenty rounds now. The trace again at 04:30, Alice at the fifteenth (2 XAH
+  more to her, her first channel being locked at the fourteenth): the lookup in one round, the
+  greeting signed at 04:31:27 and carried by the fifteenth's nodes to the thirteenth's every
+  round — and thirty-seven probes of `neighbour is not present`, while the thirteenth's own
+  diagnostics (`run-mainnet-status-13-inputs.cmd`) showed no round collecting an input and its
+  nodes answered the fifteenth's *does not know us yet* forty times.
+- **The probe**, 04:48 UTC, `run-mainnet-carry-probe.cmd` against the thirteenth's first
+  node: an input submitted the way the bridge carried — connect, submit, close — was collected
+  by no round; the same input with the user staying was accepted in ledger 1,048 after 9.2 s,
+  and once more in ledger 1,050 after 13.7 s. HotPocket keeps a user's pending inputs with the
+  user's session and drops them when the session ends before a ledger takes them, and a
+  contract process lives for one round. The link's pushing half — every node carrying signed
+  envelopes into the neighbour's consensus — could never have delivered a message, and the
+  simulator had assumed the opposite. It was turned around the same night
+  ([peering.md](../../docs/peering.md#the-carry-that-never-was)): everything a cluster says
+  to a neighbour is in the one signed page the neighbour's nodes read, and the one push left
+  is a hello, for which a node stays connected up to nine seconds in the background of its
+  round. The simulator drops a leaving user's inputs now, as HotPocket does.
+
+None of the three clusters runs the turned-around link: the proof of it needs two fresh
+clusters, the sixteenth and seventeenth. The fourteenth's and fifteenth's accounts keep their
+master keys and about 9.99 XAH each; Alice's two 1.5 XAH channels (0.5 XAH claimed by each
+cluster) close when those clusters go quiet or on her own request.
+
 ### Succession: replacing a running cluster without a key to it
 
 Clusters from the twelfth on carry a [steward](../../docs/money.md#succession-the-heir): the
@@ -323,7 +381,10 @@ cluster's money unearned at 0.2 XAH on mainnet (`neighbourBalanceCapDrops`;
 cost, once — and `maxClusterPeers` (4) bounds how many such channels there are. Two clusters
 that both run this code meet by themselves: a peer of one pays a peer of the other by its
 address (`g.everlink.<that cluster's account>.<key>`), and the first packet makes the two
-neighbours. The status script lists each neighbour with its books and its channel.
+neighbours. The status script lists each neighbour with its books, its channel and its page
+(entries waiting to be read, unsigned ones, the head's round, how far its page has been taken).
+Nothing is pushed between clusters but a hello (day five, above): a cluster that does not know
+us is told our account and reads our Domain.
 
 Testnet (`wss://hooks-testnet-v3.xrpl-labs.com`) is blocked at `no-evr`: the foundation's
 `giftBetaEvr` requests are answered by hand. Devnet is not live.

@@ -511,13 +511,15 @@ test('inheritance scan under a dust flood: a page-filling ledger is read whole a
 
 // Two clusters, each driven by its own XahauBridge over fake everpocket, on one mock ledger.
 // The HotPocket client the bridge would open to a neighbour's node is stood in for by a wrapper
-// over the other simulated cluster; everything else — Domains, mailboxes, signing, carriage,
-// the core — is the production path.
-test('XahauBridge peering: two clusters find each other by Domain, one pays the other by a signed claim, the answer comes back through the mailbox', async (t) => {
+// over the other simulated cluster (an input's status arrives as HotPocket's does, once a
+// ledger has taken it); everything else — Domains, the hello, the pages, signing, the core —
+// is the production path.
+test('XahauBridge peering: two clusters find each other by Domain (a hello from the one that looked the other up), one pays the other by a signed claim in its page, the answer comes back through the other\'s', async (t) => {
   const { clusterPeerKey } = require('../contract/src/core/connector');
   const A_ACCOUNT = 'rC1usterAAAAAAAAAAAAAAAAAAAAAAAAAA'; const B_ACCOUNT = 'rC1usterBBBBBBBBBBBBBBBBBBBBBBBBBB';
   const mock = new MockXahau();
   const clustersByEndpoint = new Map();
+  const hellos = []; // every input a bridge pushed to a neighbour: hellos, and nothing else
   const mk = (account, tag) => {
     mock.fund(account, 60_000_000n); mock.fundEvr(account, 25);
     const calls = [];
@@ -537,7 +539,7 @@ test('XahauBridge peering: two clusters find each other by Domain, one pays the 
       target.connectUser(me, { emit() {} });
       return {
         submitContractReadRequest: (text) => target.readRequest(me, text),
-        submitContractInput: (text) => { target.queueInput(me, text).catch(() => {}); return { hash: 'x' }; },
+        submitContractInput: async (text) => { const status = target.queueInput(me, text).then(() => ({ status: 'accepted', ledgerSeqNo: 0 }), (e) => ({ status: 'rejected', reason: String(e && e.message ? e.message : e) })); hellos.push(text); return { hash: 'x', submissionStatus: status }; },
         close: async () => target.disconnectUser(me),
       };
     };
@@ -588,6 +590,10 @@ test('XahauBridge peering: two clusters find each other by Domain, one pays the 
   }
   assert.ok(fulfilled, tries.join(' | '));
   await rounds(3);
+  // The one push between the clusters: A's hello to B (B looked A up and read A's page from
+  // then on); B never had to say hello (A learnt B from Alice's packet).
+  assert.ok(hellos.length >= 1 && hellos.every((h) => JSON.parse(h).t === 'x'), JSON.stringify(hellos));
+  assert.deepEqual([...new Set(hellos)], [JSON.stringify({ t: 'x', from: A_ACCOUNT })]);
   infoA = await info(A.cluster, alice); infoB = await info(B.cluster, bob);
   const nb = infoA.peering.neighbours.find((n) => n.account === B_ACCOUNT); const na = infoB.peering.neighbours.find((n) => n.account === A_ACCOUNT);
   assert.ok(nb && na, JSON.stringify([infoA.peering, infoB.peering]));

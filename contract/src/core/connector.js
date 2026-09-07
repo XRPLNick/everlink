@@ -26,10 +26,11 @@
 //     The channel is topped up as it is used and closed when idle, orphaned or at the end;
 //     what is in it and not yet claimed is the pool's, like an unredeemed claim.
 //   * Peering (docs/peering.md): another cluster is a peer under its threshold key. It funds
-//     itself here with a channel and claims like anyone; its messages arrive in envelopes signed
-//     by that key and carried by any of its nodes; ours to it wait in a mailbox its nodes read and
-//     vote in as facts. We route to it out of our own channel to its account, paying for each
-//     packet with a claim that travels with it, and keep at most a capped amount of ours there.
+//     itself here with a channel and claims like anyone. Nothing is pushed between clusters:
+//     each keeps a signed page for the other — its packets, claims and answers in one sequence
+//     — which the other's nodes read and vote in as facts, acknowledging with their own signed
+//     head. We route to it out of our own channel to its account, paying for each packet with a
+//     claim that travels in the page ahead of it, and keep at most a capped amount of ours there.
 //   * The cluster pays for its own hosting: the voted "lease" fact says until when each node's
 //     Evernode lease is paid; the core renews the most urgent one per round (an "extend" intent
 //     the bridge carries out), backing off per node when a host will not take the payment, so
@@ -82,9 +83,8 @@ const OUT_CHANNEL_LOST_LEDGERS = 80; // a channel opened or funded that the chan
 const OUT_CHANNEL_CLAIM_MARGIN_MS = 600000;
 const OUT_CHANNEL_OWNER_RESERVE_DROPS = 200000n; // what a channel object adds to the account's reserve on Xahau (0.2 XAH)
 const OUT_CHANNEL_MAX_FAILURES = 3;
-const OUTBOX_MAX_ENTRIES = 500;       // per neighbour: beyond it new messages are refused (T03) until acks come
-const OUTBOX_MAX_ROUNDS = 400;        // an entry unacknowledged this long carries a packet long expired: its body becomes a bare ack (the number stays, so the sequence has no hole)
-const HEARTBEAT_ROUNDS = 4;           // a cluster peer with nothing to say says so this often, so the neighbour knows it is there
+const ENTRY_MAX_ROUNDS = 400;         // a packet or claim in a neighbour's page unacknowledged this long has long expired: its body becomes a bare ack (the number stays, so the sequence has no hole); also how long a want, or a mismatch, is remembered
+const HEARTBEAT_ROUNDS = 4;           // a neighbour that is not reading us yet, or that we want to hear from, gets a freshly signed head this often — the signed word presence is made of
 const WIND_DOWN_MARGIN_SEC = 900;     // a wind-down with channels open starts their settle delay plus this before the end
 const CLAIM_RETRY_ROUNDS = 2;         // a claim a neighbour refused for a passing reason (its channel fact lags ours) is sent again after this, doubling ...
 const CLAIM_RETRY_MAX_ROUNDS = 40;    // ... up to this
@@ -161,7 +161,7 @@ const DEFAULT_CONFIG = Object.freeze({
   neighbourBalanceCapDrops: '500000', // the most of ours a neighbour may hold unspent plus in flight: what its lie could cost, and its throughput ceiling
   clusterHopWindowMs: 12000,        // shaved off a packet's expiry towards a neighbour: a window, two rounds of mailbox, and two clocks' disagreement
   clusterPresenceRounds: 12,        // a neighbour heard from within this many rounds is present; beyond, its packets are rejected (T01)
-  mailboxMaxEntries: 200,           // replies kept for a neighbour that does not read them
+  mailboxMaxEntries: 500,           // the page for a neighbour: past this many entries it has not read, nothing more of its is taken and nothing more of ours goes to it
   // Treasury (EVR keeps the hosts paid)
   evrIssuer: 'rEvernodee8dJLaFsujS6q1EiXvZYmHXr8',
   evrReserve: '20',                 // keep at least this many EVR
@@ -225,8 +225,7 @@ function initialState() {
     succession: null,       // the heir, once named: { to: { address, nodes, build }, phase, deadlineTs, ... }
     thresholdKey: null,     // the cluster's one key (threshold Ed25519, held in shares by the nodes), once voted: { pub, epoch, members, threshold }
     neighbours: {},         // account -> peer key: the clusters we know (from their accounts' Domain), peers with a `cluster` record
-    outboxes: {},           // account -> { next, entries: [{ seq, ack, m, sigs, lcl, claim? }] } messages to a neighbour, signed by the key, carried by our nodes
-    mailboxes: {},          // account -> { seq, entries: [{ seq, m }] } our answers to a neighbour, read by its nodes
+    mailboxes: {},          // account -> { seq, entries: [{ seq, m, sig, id, lcl, req?, claim?, csig?, amt? }], head, headPending }: the page we keep for a neighbour — everything we say to it, signed by the key, read by its nodes (docs/peering.md)
     domainWanted: {},       // account -> lcl: accounts whose Domain the bridge should read (a cluster named in a destination, a channel's owner)
     endpoints: null,        // our nodes' user endpoints as the bridge last voted them (for our own Domain)
     ownDomain: null,        // our account's Domain as the ledger last showed it
@@ -315,45 +314,40 @@ class RoundContext {
 
   // ---- Peering: the link between two contracts (docs/peering.md) --------------------------
 
-  // Our answers to a neighbour wait here until one of its envelopes acknowledges them
-  // (mailboxPrune): nothing unacknowledged is ever dropped — a Fulfill lost here would be money
-  // spent on one book and refunded on the other. A box that is full takes no new message of the
-  // neighbour's that needs an answer (handleEnvelope), which keeps it bounded.
-  mailboxPush(account, msg) {
+  // Everything we say to a neighbour waits in the page we keep for it, in one sequence: our
+  // packets and claims to it (`req`), our answers to its. Its nodes read the page (the `mailbox`
+  // read request) and its signed head acknowledges how far it has taken it (applyMailbox);
+  // nothing is dropped before that — a Fulfill lost here would be money spent on one book and
+  // refunded on the other. What is not signed yet (a `sign` intent in the bridge phase) is not
+  // served. A `claim` ({ channel, amount }) rides along under a second signature (`csig`); `amt`
+  // is what the packet in the entry will debit of ours there once the neighbour takes it.
+  mailboxPush(account, m, { claim = null, amt = null, req = false } = {}) {
     const { state } = this;
     if (!state.mailboxes) state.mailboxes = {};
     const mb = state.mailboxes[account] || (state.mailboxes[account] = { seq: 0, entries: [], head: null, headPending: null });
     mb.seq += 1;
-    // Signed by the key in the bridge phase (a `sign` intent) before any node serves it.
-    mb.entries.push({ seq: mb.seq, m: msg, sig: null, id: nextId(state, 'm') });
+    const entry = { seq: mb.seq, m, sig: null, id: nextId(state, 'm'), lcl: this.lcl };
+    if (req) entry.req = true;
+    if (claim) entry.claim = claim;
+    if (amt !== null) entry.amt = str(amt);
+    mb.entries.push(entry);
+    return entry;
   }
   mailboxPrune(account, upTo) {
     const mb = this.state.mailboxes && this.state.mailboxes[account];
     if (!mb) return;
     mb.entries = mb.entries.filter((e) => e.seq > upTo);
   }
+  // A page full of what the neighbour has not read takes no more of its messages that need an
+  // answer (applyMailbox), which keeps it bounded; our own packets to it are refused past the
+  // same size (forwardToCluster).
   mailboxFull(account) {
     const mb = this.state.mailboxes && this.state.mailboxes[account];
     return !!mb && mb.entries.length >= this.config.mailboxMaxEntries;
   }
-
-  // A message for a neighbour: numbered, to be signed by the key in the bridge phase (a `sign`
-  // intent) and carried by our nodes until the neighbour's mailbox acknowledges its number.
-  // A `claim` ({ channel, amount }) rides along under a second signature; `amt` is what the
-  // packet in the message will debit of ours there once the neighbour takes it.
-  outboxPush(account, m, { claim = null, amt = null } = {}) {
-    const { state } = this;
-    if (!state.outboxes) state.outboxes = {};
-    const ob = state.outboxes[account] || (state.outboxes[account] = { next: 1, entries: [] });
-    if (ob.entries.length >= OUTBOX_MAX_ENTRIES) return null;
-    const key = state.neighbours[account];
-    const p = key && state.peers[key];
-    const entry = { seq: ob.next, ack: p && p.cluster ? p.cluster.mailboxSeq : 0, m, sigs: null, lcl: this.lcl, id: nextId(state, 's') };
-    if (claim) entry.claim = claim; // the claim signature the bridge makes goes out as csig
-    if (amt !== null) entry.amt = str(amt);
-    ob.next += 1;
-    ob.entries.push(entry);
-    return entry;
+  pageEntries(account) {
+    const mb = this.state.mailboxes && this.state.mailboxes[account];
+    return mb ? mb.entries : [];
   }
 
   // The bridge is asked to read an account's Domain — once, and not again within
@@ -377,7 +371,7 @@ class RoundContext {
     const key = domain.key;
     if (state.thresholdKey && domain.pub === state.thresholdKey.pub) return null; // our own key: not a neighbour
     // A key names one cluster. An account whose Domain names a key another account is known by
-    // is refused while that account has proved the key (an envelope, a mailbox head); before
+    // is refused while that account has proved the key (a signed page head); before
     // that the newer claimant takes it — a Domain is cheap and anyone can copy a key into one,
     // but only the cluster itself can sign with it, and its signature settles the question.
     const holder = state.peers[key];
@@ -407,7 +401,7 @@ class RoundContext {
     const p = ensurePeer(state, key, this.lcl, this.config);
     if (!p.cluster) {
       p.cluster = {
-        account, pub: domain.pub, endpoints: domain.endpoints, inSeq: 0, lastSeenLcl: 0, mailboxRound: 0, mailboxSeq: 0, lastAckLcl: 0,
+        account, pub: domain.pub, endpoints: domain.endpoints, inSeq: 0, lastSeenLcl: 0, mailboxRound: 0,
         // Our money there, by our own book (docs/peering.md, "Two books"): free (`balance`, as
         // the neighbour will see it once it has taken what we sent, counting only the claims it
         // acknowledged), in flight (`held`), earned by it over the whole peering (`spent`),
@@ -460,17 +454,16 @@ class RoundContext {
   }
   // The books disagree: for good (it kept the cap), or for a long while.
   mismatched(c) {
-    return !!(c.mismatch && (c.mismatch.hard || this.lcl - c.mismatch.lcl <= OUTBOX_MAX_ROUNDS));
+    return !!(c.mismatch && (c.mismatch.hard || this.lcl - c.mismatch.lcl <= ENTRY_MAX_ROUNDS));
   }
   // What we can pay for at a neighbour right now: its free balance of ours by our book, plus the
-  // claims on their way to it that it has not acknowledged yet (they precede the packets that
-  // need them, and it takes messages in order).
+  // claims in our page for it that it has not acknowledged yet (they precede the packets that
+  // need them, and it takes the page in order).
   usableAt(p) {
     const c = p.cluster;
     let sum = toSigned(c.at.balance);
-    const ob = this.state.outboxes[c.account];
     const pending = {};
-    for (const e of (ob ? ob.entries : [])) if (e.claim) { const a = toBig(e.claim.amount); if (!pending[e.claim.channel] || a > pending[e.claim.channel]) pending[e.claim.channel] = a; }
+    for (const e of this.pageEntries(c.account)) if (e.claim) { const a = toBig(e.claim.amount); if (!pending[e.claim.channel] || a > pending[e.claim.channel]) pending[e.claim.channel] = a; }
     for (const [ch, a] of Object.entries(pending)) { const acked = toBig((c.acked || {})[ch] || '0'); if (a > acked) sum += a - acked; }
     return sum;
   }
@@ -490,45 +483,23 @@ class RoundContext {
     return oc && oc.publicKey === key.pub && !oc.expiration && oc.destination === p.cluster.account ? oc : null;
   }
 
-  // An envelope from another cluster: verified under the key its account is known by, taken
-  // once and in order, and its message handled as that cluster's own input.
-  handleEnvelope(carrier, env) {
-    const { state, config } = this;
-    const key = state.neighbours[env.from];
-    const p = key && state.peers[key];
-    if (!p || !p.cluster) {
-      // Not known yet: ask the bridge for the account's Domain — and again after a while if it
-      // had none, since the sender may have published it since (it retries every round).
-      if (!(state.domainChecked && this.lcl - (state.domainChecked[env.from] || -1e9) < DOMAIN_ASK_ROUNDS)) this.askDomain(env.from);
-      return;
-    }
-    const c = p.cluster;
-    if (env.seq <= c.inSeq) return; // a copy from another carrier, or a retransmission: nothing in it is new
-    if (!claims.verifyEnvelope({ fromAccount: env.from, toAccount: config.masterAddress, seq: env.seq, ack: env.ack, m: env.m, signature: env.signature, publicKey: c.pub })) {
-      // Not signed by the key we know this account by. Perhaps it replaced a node and signs with
-      // a new key its Domain now names: read again (not every round — anyone can send this).
-      if (this.askDomain(env.from)) this.note(`neighbour ${env.from}: envelope ${env.seq} does not verify under the key we know; reading its Domain again`);
-      return;
-    }
-    c.lastSeenLcl = this.lcl; c.confirmedLcl = this.lcl; // it signs with the key its Domain names: the key is its
-    p.lastSeenLcl = this.lcl;
-    if (env.ack > 0) this.mailboxPrune(env.from, env.ack);
-    if (env.seq !== c.inSeq + 1) return; // a gap: the missing one is on its way
-    if (env.m.t !== 'ack' && this.mailboxFull(env.from)) {
-      // Its mailbox here is full of answers it has not read: nothing that needs one is taken
-      // until it does — it keeps the message and sends it again (a packet in it expires there).
-      if (this.lcl - (c.fullNotedLcl || -1e9) >= DOMAIN_ASK_ROUNDS) { c.fullNotedLcl = this.lcl; this.note(`neighbour ${env.from}: its mailbox here is full (${config.mailboxMaxEntries}); its messages wait until it reads`); }
-      return;
-    }
-    c.inSeq = env.seq;
-    const m = { ...env.m };
-    if (m.t === 'claim' && env.claimSignature) m.sig = env.claimSignature;
-    this.handleInput(key, JSON.stringify(m), { fromCluster: true });
+  // Another cluster's hello: an account whose Domain to read, so that we start reading its
+  // page — the only thing ever pushed between clusters, since a node of ours can neither stay
+  // for a HotPocket input to be taken nor sign for the cluster. Rate-limited: anyone can name
+  // an account, and an account found to be no cluster is not read again for a while.
+  handleHello(carrier, account) {
+    const { state } = this;
+    if (account === this.config.masterAddress) return;
+    const key = state.neighbours[account];
+    if (key && state.peers[key] && state.peers[key].cluster) return; // known: its page is read every round
+    if (state.domainChecked && this.lcl - (state.domainChecked[account] || -1e9) < DOMAIN_CHECKED_ROUNDS) return; // looked up lately and no cluster: as for a packet naming it
+    if (this.askDomain(account)) this.note(`hello from ${account}: reading its Domain`);
   }
 
-  // What a neighbour's mailbox told us, voted in as a fact: its head (how far it has taken our
-  // messages, its newest entry, our own money there as it sees it) and our packets' answers —
-  // each signed by its key, so a node of its can serve a stale page and cannot invent one.
+  // What a neighbour's page told us, voted in as a fact: its head (how far it has taken our
+  // page, its newest entry, our own money there as it sees it) and its entries — its packets
+  // and claims to us, handled as its own inputs, and its answers to ours — each signed by its
+  // key, so a node of its can serve a stale page and cannot invent one. Taken once and in order.
   applyMailbox(account, mb) {
     const { state, config } = this;
     const key = state.neighbours[account];
@@ -539,33 +510,41 @@ class RoundContext {
     if (!Number.isInteger(head.round) || !Number.isInteger(head.acked) || !Number.isInteger(head.seq) || head.acked < 0 || head.seq < 0) return;
     if (head.round <= c.mailboxRound) return; // older than what we have
     if (!claims.verifyMailboxHead({ ownerAccount: account, readerAccount: config.masterAddress, head, signature: head.sig, publicKey: c.pub })) {
-      if (this.askDomain(account)) this.note(`neighbour ${account}: its mailbox head does not verify under the key we know; reading its Domain again`);
+      if (this.askDomain(account)) this.note(`neighbour ${account}: its page head does not verify under the key we know; reading its Domain again`);
       return;
     }
     c.mailboxRound = head.round;
-    c.lastSeenLcl = this.lcl; c.confirmedLcl = this.lcl; p.lastSeenLcl = this.lcl;
-    const ob = state.outboxes[account];
-    if (ob) ob.entries = ob.entries.filter((e) => e.seq > head.acked);
+    c.lastSeenLcl = this.lcl; c.confirmedLcl = this.lcl; p.lastSeenLcl = this.lcl; // it signs with the key its Domain names: the key is its
+    // What it has taken of ours is done with — up to what our last signed head served it: past
+    // that it cannot have taken anything, whatever its head says.
+    const served = state.mailboxes[account] && state.mailboxes[account].head ? state.mailboxes[account].head.seq : 0;
+    this.mailboxPrune(account, Math.min(head.acked, served));
     for (const e of (mb.entries || []).slice().sort((a, b) => a.seq - b.seq)) {
-      if (!e || !Number.isInteger(e.seq) || e.seq <= c.mailboxSeq || !e.m || typeof e.m !== 'object' || e.seq > head.seq) continue;
-      if (e.seq !== c.mailboxSeq + 1) break; // a gap: nothing past it (they are taken in order)
+      if (!e || !Number.isInteger(e.seq) || e.seq <= c.inSeq || !e.m || typeof e.m !== 'object' || typeof e.m.t !== 'string' || e.seq > head.seq) continue;
+      if (e.seq !== c.inSeq + 1) break; // a gap: nothing past it (they are taken in order)
       if (!claims.verifyMailboxEntry({ ownerAccount: account, readerAccount: config.masterAddress, seq: e.seq, m: e.m, signature: e.sig, publicKey: c.pub })) break;
-      c.mailboxSeq = e.seq;
-      this.applyMailboxEntry(key, e.m);
+      if (e.m.t !== 'ack' && this.mailboxFull(account)) {
+        // Our page for it is full of what it has not read: nothing that needs an answer is
+        // taken until it reads — it keeps the entry (a packet in it expires there).
+        if (this.lcl - (c.fullNotedLcl || -1e9) >= DOMAIN_ASK_ROUNDS) { c.fullNotedLcl = this.lcl; this.note(`neighbour ${account}: our page for it is full (${config.mailboxMaxEntries}); its messages wait until it reads`); }
+        break;
+      }
+      c.inSeq = e.seq;
+      this.applyPageEntry(key, e);
     }
     let reported;
     try { reported = toBig(head.balance); } catch (e) { return; }
     c.reported = { balance: str(reported), held: String(head.held || '0'), round: head.round, lcl: this.lcl };
-    // Its book against ours, once every answer up to its head is in (a read returns a page;
-    // the last page has them all): what it holds of ours free should be our record less the
-    // packets still on their way to it. Lower means it kept something we count — a Fulfill
+    // Its book against ours, once every entry up to its head is in (a read returns a page; the
+    // last page has them all): what it holds of ours free should be our record less the
+    // packets still in our page for it. Lower means it kept something we count — a Fulfill
     // after our expiry, a lie — and our record follows it down; never up, since a neighbour's
     // word raises nothing (docs/peering.md, "Two books"): what it will not corroborate we do
     // not spend, and what it says it holds beyond our record it can only ever give back. What
     // is written down is a loss, counted against the cap: past it, the neighbour is done with.
-    if (c.mailboxSeq < head.seq) return;
+    if (c.inSeq < head.seq) return;
     let unseen = 0n;
-    for (const e of (ob ? ob.entries : [])) if (e.amt) unseen += toBig(e.amt);
+    for (const e of this.pageEntries(account)) if (e.amt) unseen += toBig(e.amt);
     const ours = toSigned(c.at.balance) + unseen;
     if (reported < ours) {
       const down = ours - reported;
@@ -583,19 +562,33 @@ class RoundContext {
       }
     }
   }
+  // One entry of a neighbour's page: its packet, claim, ack or withdrawal is its own input
+  // here (a claim under the signature that rode with it); its answer to ours is applied.
+  applyPageEntry(key, e) {
+    const m = e.m;
+    switch (m.t) {
+      case 'ilp': {
+        let pkt;
+        try { pkt = ilp.decode(Buffer.from(String(m.p), 'base64')); } catch (e2) { return; }
+        if (pkt.type === 'prepare') return this.handleInput(key, JSON.stringify(m), { fromCluster: true });
+        if (typeof m.id === 'string') this.handleReply(key, m.id, pkt);
+        return;
+      }
+      case 'claim': {
+        const withSig = { ...m };
+        if (typeof e.csig === 'string') withSig.sig = e.csig;
+        return this.handleInput(key, JSON.stringify(withSig), { fromCluster: true });
+      }
+      case 'ack': return; // presence: noted on the way in
+      case 'withdraw': return this.handleInput(key, JSON.stringify(m), { fromCluster: true });
+      default: return this.applyMailboxEntry(key, m);
+    }
+  }
   applyMailboxEntry(key, m) {
     const { state } = this;
     const p = state.peers[key];
     const c = p.cluster;
     switch (m.t) {
-      case 'ilp': {
-        // An answer to a packet we forwarded: the same door an ordinary peer's reply uses. Only
-        // an answer — its packets to us come as its inputs, in envelopes, never through its box.
-        let pkt;
-        try { pkt = ilp.decode(Buffer.from(String(m.p), 'base64')); } catch (e) { return; }
-        if (typeof m.id === 'string' && pkt.type !== 'prepare') this.handleReply(key, m.id, pkt);
-        return;
-      }
       case 'claim_ack': {
         // The neighbour took (or refused) a claim of ours on a channel to it. Taken: the money
         // is ours there now, by its word about our own signature — the one thing it says that
@@ -682,10 +675,9 @@ class RoundContext {
     const c = p.cluster;
     const at = c.at;
     const account = c.account;
-    if (!this.isPresent(hop)) { c.wanted = this.lcl; return rej('T01', 'neighbour is not present'); } // greeted below (planPeering) until it answers
+    if (!this.isPresent(hop)) { c.wanted = this.lcl; return rej('T01', 'neighbour is not present'); } // our head is signed for it (planPeering) until it answers
     if (this.mismatched(c)) return rej('T04', `neighbour's books do not match ours (${c.mismatch.reason})`);
-    const ob = state.outboxes[account];
-    if (ob && ob.entries.length + 2 > OUTBOX_MAX_ENTRIES) return rej('T03', 'too many messages waiting for the neighbour');
+    if (this.pageEntries(account).length + 2 > config.mailboxMaxEntries) return rej('T03', 'too many messages waiting for the neighbour');
     let claim = null;
     const usable = this.usableAt(p);
     if (usable < outAmount) {
@@ -702,12 +694,17 @@ class RoundContext {
     }
     at.balance = sstr(toSigned(at.balance) - outAmount);
     at.held = str(toBig(at.held) + outAmount);
-    if (claim) this.outboxPush(account, { t: 'claim', ch: claim.channel, amt: claim.amount }, { claim });
-    this.outboxPush(account, codec.ilpOut(outId, prepareBuf), { amt: outAmount });
+    if (claim) this.mailboxPush(account, { t: 'claim', ch: claim.channel, amt: claim.amount }, { claim, req: true });
+    this.mailboxPush(account, codec.ilpOut(outId, prepareBuf), { amt: outAmount, req: true });
     return true;
   }
-  // The neighbour answered (or never did): what was in flight there is spent or back.
-  settleAtCluster(pend, fulfilled) {
+  // The neighbour answered (or never did): what was in flight there is spent or back. Its
+  // answer proves it took the packet, whatever its head says of how far it took our page: the
+  // entry no longer counts as a debit on its way there (a neighbour acknowledging less than it
+  // answered would otherwise have the packet counted twice against our book — once as spent,
+  // once as unseen when its word is weighed — and the cap on what it may hold of ours unearned
+  // would slip by that much).
+  settleAtCluster(outId, pend, fulfilled) {
     const p = this.state.peers[pend.to];
     if (!p || !p.cluster) return;
     const at = p.cluster.at;
@@ -715,6 +712,7 @@ class RoundContext {
     at.held = str(toBig(at.held) - amt);
     if (fulfilled) at.spent = str(toBig(at.spent) + amt);
     else at.balance = sstr(toSigned(at.balance) + amt);
+    for (const e of this.pageEntries(p.cluster.account)) if (e.req && e.m && e.m.t === 'ilp' && e.m.id === outId) delete e.amt;
   }
   // A packet towards a neighbour is held past its own expiry there for the whole of the window
   // shaved off it: the Fulfill the neighbour honoured in its last seconds needs a round of its
@@ -726,92 +724,77 @@ class RoundContext {
   // A packet towards a neighbour that expired before the neighbour took it: its entry becomes
   // a bare ack under the same number (the neighbour could only reject it), signed afresh, and
   // no longer counts as a debit on its way there.
-  retireOutboxPacket(outId, pend) {
+  retirePagePacket(outId, pend) {
     const { state } = this;
     const p = state.peers[pend.to];
-    const ob = p && p.cluster && state.outboxes[p.cluster.account];
-    if (!ob) return;
-    for (const e of ob.entries) {
-      if (!e.m || e.m.t !== 'ilp' || e.m.id !== outId) continue;
-      e.m = { t: 'ack' }; delete e.amt; e.sigs = null; e.lcl = this.lcl; e.id = nextId(state, 's');
+    if (!p || !p.cluster) return;
+    for (const e of this.pageEntries(p.cluster.account)) {
+      if (!e.req || !e.m || e.m.t !== 'ilp' || e.m.id !== outId) continue;
+      this.retireEntry(e);
     }
   }
+  retireEntry(e) {
+    e.m = { t: 'ack' }; delete e.claim; delete e.csig; delete e.amt; e.sig = null; e.lcl = this.lcl; e.id = nextId(this.state, 'm');
+  }
 
-  // Housekeeping for neighbours: heartbeats, claims to send again, stale outbox entries, a
-  // Domain to read again, our balance asked back while winding down, the sign intents for what
-  // is not yet signed, and our own Domain.
+  // Housekeeping for neighbours: claims to send again, stale entries, our balance asked back
+  // while winding down, a Domain to read again, the sign intents for what is not yet signed
+  // and for the page's head — the signed word presence is made of —, and our own Domain.
   planPeering(room, available, winding) {
     const { state, config } = this;
     const key = state.thresholdKey;
     let spent = 0n;
-    if (!state.outboxes) state.outboxes = {};
+    if (!state.mailboxes) state.mailboxes = {};
     for (const [account, k] of Object.entries(state.neighbours || {}).sort(([a], [b]) => (a < b ? -1 : 1))) {
       const p = state.peers[k];
       if (!p || !p.cluster) continue;
       const c = p.cluster;
       if (!c.at.spent) { c.at.spent = '0'; c.at.claimed = '0'; c.at.paidOut = '0'; c.acked = {}; } // a record from before these books
-      const ob = state.outboxes[account];
       // A claim signed but never taken — refused for a passing reason, or in an entry that grew
       // stale — is sent again for the channel's whole watermark (a claim is cumulative), unless
       // one is on its way or the books disagree.
       const oc = this.channelTo(k);
       if (oc && !this.mismatched(c) && this.lcl >= (c.claimRetryLcl || 0)) {
         let covered = toBig((c.acked || {})[oc.id] || '0'); let onItsWay = false;
-        for (const e of (ob ? ob.entries : [])) if (e.claim && e.claim.channel === oc.id) { onItsWay = true; const a = toBig(e.claim.amount); if (a > covered) covered = a; }
-        if (!onItsWay && toBig(oc.claimed) > covered) this.outboxPush(account, { t: 'claim', ch: oc.id, amt: oc.claimed }, { claim: { channel: oc.id, amount: oc.claimed } });
+        for (const e of this.pageEntries(account)) if (e.claim && e.claim.channel === oc.id) { onItsWay = true; const a = toBig(e.claim.amount); if (a > covered) covered = a; }
+        if (!onItsWay && toBig(oc.claimed) > covered) this.mailboxPush(account, { t: 'claim', ch: oc.id, amt: oc.claimed }, { claim: { channel: oc.id, amount: oc.claimed }, req: true });
       }
       // Winding down: whatever it holds of ours free — by our book or by its word — comes home
       // to our account, asked for until it is paid (its payout to us is its ordinary one).
       const reportedFree = c.reported ? toSigned(c.reported.balance) : 0n;
-      if (winding && (this.usableAt(p) >= toBig(config.lastWillMinDrops) || reportedFree >= toBig(config.lastWillMinDrops)) && this.lcl - (c.withdrawLcl || -1e9) >= WITHDRAW_ASK_ROUNDS) { this.outboxPush(account, { t: 'withdraw' }); c.withdrawLcl = this.lcl; }
-      // A heartbeat when we have nothing else to say for a while and they are there to hear it —
-      // or when nobody has heard from them yet and we have a reason to be heard: a neighbour just
-      // learnt from its Domain, or one somebody wants to route through. Presence is a signed word
-      // each way, and the first word has to come from somewhere (a cluster that waited for the
-      // other to speak first would wait for ever; the first mainnet pair did, for a round of probes).
-      const quiet = !ob || !ob.entries.length;
-      const heard = this.lcl - (c.lastSeenLcl || 0) <= config.clusterPresenceRounds * 4;
-      const reason = c.wantChannel || this.lcl - (c.wanted || -1e9) <= config.clusterPresenceRounds * 4 || this.lcl - (c.since || 0) <= config.clusterPresenceRounds * 4;
-      if (quiet && this.lcl - (c.lastAckLcl || 0) >= HEARTBEAT_ROUNDS && (heard || reason)) { this.outboxPush(account, { t: 'ack' }); c.lastAckLcl = this.lcl; }
-      // An entry nobody acknowledged for ages carries a packet long expired, or a claim that is
-      // sent again above: its body becomes a bare ack under the same number, signed afresh —
-      // the number stays, so the neighbour never waits for a message that will not come.
-      for (const e of (ob ? ob.entries : [])) {
-        if (this.lcl - e.lcl <= OUTBOX_MAX_ROUNDS || e.m.t === 'ack') continue;
-        e.m = { t: 'ack' }; delete e.claim; delete e.amt; e.sigs = null; e.lcl = this.lcl; e.id = nextId(state, 's');
-      }
-      // The message it will take next carries our acknowledgement of its answers as of when it
-      // was written; if we have read further since and it has waited a while, it is signed again
-      // with the newer one — its mailbox here may be full of answers it has read and we have
-      // not told it about, and nothing else would tell it.
-      if (ob && ob.entries.length && this.lcl - ob.entries[0].lcl >= HEARTBEAT_ROUNDS && ob.entries[0].ack < c.mailboxSeq && this.lcl - (ob.entries[0].ackLcl || 0) >= HEARTBEAT_ROUNDS) {
-        const e = ob.entries[0];
-        e.ack = c.mailboxSeq; e.ackLcl = this.lcl; e.sigs = null; e.id = nextId(state, 's');
-      }
+      if (winding && (this.usableAt(p) >= toBig(config.lastWillMinDrops) || reportedFree >= toBig(config.lastWillMinDrops)) && this.lcl - (c.withdrawLcl || -1e9) >= WITHDRAW_ASK_ROUNDS) { this.mailboxPush(account, { t: 'withdraw' }, { req: true }); c.withdrawLcl = this.lcl; }
+      // A packet or claim nobody took for ages has long expired (a claim is sent again above):
+      // its body becomes a bare ack under the same number, signed afresh — the number stays,
+      // so the neighbour never waits for an entry that will not come. Answers are never
+      // retired: a Fulfill is money on both books until it is read.
+      for (const e of this.pageEntries(account)) if (e.req && this.lcl - e.lcl > ENTRY_MAX_ROUNDS && e.m.t !== 'ack') this.retireEntry(e);
       // Its phone book, read again now and then: its nodes move, its key changes when they do.
       if (this.lcl - (c.domainLcl || c.since || 0) >= DOMAIN_REFRESH_ROUNDS) { if (this.askDomain(account)) c.domainLcl = this.lcl; }
-      // Its mailbox here: every entry not yet signed, and the head — round, how far we have
-      // taken its messages, the newest entry, its money here — signed each round it is present
-      // (its nodes read the page then) and now and then otherwise.
+      // Its page here: every entry not yet signed, and the head — round, how far we have taken
+      // its page, the newest entry, its money here. The head is what its nodes read as our
+      // signed word, so it is signed every round while the neighbour is present (its nodes read
+      // then), every few rounds while we want it to hear us — a neighbour just learnt from its
+      // Domain, or one somebody wants to route through, or one heard lately: the first word has
+      // to come from somewhere (a cluster that waited for the other to speak first would wait
+      // for ever; the first mainnet pair did) —, and now and then otherwise.
       const mb = state.mailboxes[account];
       if (mb && key) {
-        for (const e of mb.entries) if (!e.sig) this.intents.push({ id: e.id, kind: 'sign', account, seq: e.seq, messages: [{ id: 'env', msg: claims.mailboxEntryData(config.masterAddress, account, e.seq, e.m).toString('hex') }], keyFact: key });
-        const wantHead = this.isPresent(k) || mb.entries.some((e) => !e.sig) || !mb.head || this.lcl - (mb.head.lcl || 0) >= DOMAIN_ASK_ROUNDS;
+        for (const e of mb.entries) {
+          if (e.sig) continue;
+          const messages = [{ id: 'env', msg: claims.mailboxEntryData(config.masterAddress, account, e.seq, e.m).toString('hex') }];
+          if (e.claim) messages.push({ id: 'claim', msg: claims.signingData(e.claim.channel, e.claim.amount) });
+          this.intents.push({ id: e.id, kind: 'sign', account, seq: e.seq, messages, keyFact: key });
+        }
+        const heard = this.lcl - (c.lastSeenLcl || 0) <= config.clusterPresenceRounds * 4;
+        const reason = c.wantChannel || this.lcl - (c.wanted || -1e9) <= config.clusterPresenceRounds * 4 || this.lcl - (c.since || 0) <= config.clusterPresenceRounds * 4;
+        const age = this.lcl - (mb.head ? mb.head.lcl || 0 : -1e9);
+        const wantHead = this.isPresent(k) || mb.entries.some((e) => !e.sig) || !mb.head || ((heard || reason) && age >= HEARTBEAT_ROUNDS) || age >= DOMAIN_ASK_ROUNDS;
         if (wantHead) {
           const head = { round: state.rounds, acked: c.inSeq, seq: mb.seq, balance: p.balance, held: p.held };
           const id = nextId(state, 'h');
           mb.headPending = { id, head, lcl: this.lcl };
           this.intents.push({ id, kind: 'sign', account, messages: [{ id: 'env', msg: claims.mailboxHeadData(config.masterAddress, account, head).toString('hex') }], keyFact: key });
         }
-      }
-    }
-    // The sign intents: every unsigned outbox entry, in one batch (the bridge signs them together).
-    for (const [account, ob] of Object.entries(state.outboxes)) {
-      for (const e of ob.entries) {
-        if (e.sigs || !key) continue;
-        const messages = [{ id: 'env', msg: claims.envelopeData(config.masterAddress, account, e.seq, e.ack, e.m).toString('hex') }];
-        if (e.claim) messages.push({ id: 'claim', msg: claims.signingData(e.claim.channel, e.claim.amount) });
-        this.intents.push({ id: e.id, kind: 'sign', account, seq: e.seq, messages, keyFact: key });
       }
     }
     // Accounts looked up and found to be no cluster, and the asks themselves: forgotten after a
@@ -831,7 +814,10 @@ class RoundContext {
       let want = claims.formatEverlinkDomain(key.pub, endpoints);
       while (Buffer.byteLength(want) > 256 && endpoints.length > 1) { endpoints = endpoints.slice(0, -1); want = claims.formatEverlinkDomain(key.pub, endpoints); }
       const t = state.treasury;
-      if (t.domainPending && this.lcl - (t.domainPending.lcl || 0) > OFFER_BACKOFF_ROUNDS * 5) t.domainPending = null;
+      // Submitted and not yet on the ledger: wait a long while. Reported failed at submission
+      // (a ledger node refusing for a moment, as happens): try again soon — the AccountSet is
+      // the same either way, and the ledger showing the Domain clears the wait in any case.
+      if (t.domainPending && this.lcl - (t.domainPending.lcl || 0) > (t.domainPending.reported ? OFFER_BACKOFF_ROUNDS : OFFER_BACKOFF_ROUNDS * 5)) t.domainPending = null;
       if (state.ownDomain !== want && !t.domainPending && Buffer.byteLength(want) <= 256 && available - spent >= this.txFee()) {
         const intentId = nextId(state, 'd');
         t.domainPending = { intentId, lcl: this.lcl, domain: want };
@@ -842,8 +828,6 @@ class RoundContext {
     return spent;
   }
   note(s) { this.log.push(s); }
-
-  // ---- Ledger facts (already agreed by the cluster through NPL votes) --------------
 
   applyFacts(facts) {
     if (!facts) return;
@@ -922,7 +906,8 @@ class RoundContext {
 
     // Peering (docs/peering.md): the Domains the bridge read for us — a cluster's phone book or
     // nothing —, our neighbours' mailboxes, our own endpoints and Domain.
-    if (!state.neighbours) { state.neighbours = {}; state.outboxes = {}; state.mailboxes = {}; state.domainWanted = {}; }
+    if (!state.neighbours) { state.neighbours = {}; state.mailboxes = {}; state.domainWanted = {}; }
+    if (state.outboxes) delete state.outboxes; // a state from before the page carried everything (nothing in it was ever taken: docs/peering.md, "The carry that never was")
     for (const [account, domain] of Object.entries(facts.domains || {})) {
       delete state.domainWanted[account];
       const parsed = claims.parseEverlinkDomain(domain);
@@ -1209,7 +1194,7 @@ class RoundContext {
     for (const [outId, pend] of Object.entries(state.pending)) {
       if (this.ts <= this.holdUntil(pend)) continue;
       this.releaseHold(pend, true);
-      if (pend.cluster) { this.settleAtCluster(pend, false); this.retireOutboxPacket(outId, pend); }
+      if (pend.cluster) { this.settleAtCluster(outId, pend, false); this.retirePagePacket(outId, pend); }
       delete state.pending[outId];
       state.stats.expiries += 1;
       this.out(pend.from, codec.ilpOut(pend.inId,
@@ -1246,13 +1231,13 @@ class RoundContext {
     const parsed = codec.parseInput(raw);
     if (parsed.error) { this.out(peer, parsed.ref ? { t: 'err', reason: parsed.error, ref: parsed.ref } : { t: 'err', reason: parsed.error }); return; }
     const msg = parsed.msg;
-    // Another cluster's message, carried by one of its nodes: the carrier is nobody here.
-    if (msg.t === 'x') return this.handleEnvelope(peer, msg);
+    // Another cluster's hello, from one of its nodes: the sender is nobody here.
+    if (msg.t === 'x') return this.handleHello(peer, msg.from);
     if (!this.state.peers[peer] && peer !== this.config.stewardKey && Object.keys(this.state.peers).length >= this.config.maxPeers) {
       return this.out(peer, { t: 'err', reason: 'connector is full', ref: msg.id || msg.t });
     }
     const p = ensurePeer(this.state, peer, this.lcl, this.config);
-    if (p.cluster && !fromCluster && msg.t !== 'ack') return this.out(peer, { t: 'err', reason: 'a cluster speaks through signed envelopes', ref: msg.id || msg.t });
+    if (p.cluster && !fromCluster && msg.t !== 'ack') return this.out(peer, { t: 'err', reason: 'a cluster speaks through its signed page', ref: msg.id || msg.t });
     switch (msg.t) {
       case 'ack': return; // presence, noted on the way in
       case 'ilp': return this.handleIlp(peer, msg.id, msg.packet);
@@ -1403,7 +1388,7 @@ class RoundContext {
       const inAmount = toBig(pend.inAmount);
       const outAmount = toBig(pend.outAmount);
       from.held = str(toBig(from.held) - inAmount);
-      if (pend.cluster) this.settleAtCluster(pend, true); // paid out of our money at the neighbour
+      if (pend.cluster) this.settleAtCluster(outId, pend, true); // paid out of our money at the neighbour
       else to.balance = sstr(toSigned(to.balance) + outAmount);
       state.treasury.feesAccrued = str(toBig(state.treasury.feesAccrued) + (inAmount - outAmount));
       delete from.inflight[pend.inId];
@@ -1414,7 +1399,7 @@ class RoundContext {
       })));
     } else {
       this.releaseHold(pend, true);
-      if (pend.cluster) this.settleAtCluster(pend, false);
+      if (pend.cluster) this.settleAtCluster(outId, pend, false);
       delete state.pending[outId];
       state.stats.rejects += 1;
       const r = pkt.data;
@@ -2133,7 +2118,7 @@ class RoundContext {
       const p = state.peers[k]; const c = p.cluster;
       const oc = this.channelTo(k);
       if (!oc) {
-        if (!c.wantChannel || this.lcl - c.wantChannel > OUTBOX_MAX_ROUNDS || this.mismatched(c)) continue; // nobody asked lately, or nothing goes through it
+        if (!c.wantChannel || this.lcl - c.wantChannel > ENTRY_MAX_ROUNDS || this.mismatched(c)) continue; // nobody asked lately, or nothing goes through it
         if (p.outChannelPending) {
           if (ledger - (p.outChannelPending.ledger || 0) <= OUT_CHANNEL_LOST_LEDGERS) continue;
           p.outChannelPending = null; p.outChannelFailures = (p.outChannelFailures || 0) + 1;
@@ -2149,7 +2134,7 @@ class RoundContext {
         this.intents.push({ id: intentId, kind: 'openChannel', peer: k, tx: { TransactionType: 'PaymentChannelCreate', Account: master, Destination: account, Amount: str(step), SettleDelay: settle, PublicKey: key.pub, Fee: fee, Memos: intentMemo(intentId) } });
         continue;
       }
-      if (c.wantFund && this.lcl - c.wantFund <= OUTBOX_MAX_ROUNDS && !oc.fundPending && !oc.closePending && room() && available - spent >= step + this.txFee()) {
+      if (c.wantFund && this.lcl - c.wantFund <= ENTRY_MAX_ROUNDS && !oc.fundPending && !oc.closePending && room() && available - spent >= step + this.txFee()) {
         const intentId = nextId(state, 'f');
         oc.fundPending = { intentId, amount: str(step), target: str(toBig(oc.amount) + step), lcl: this.lcl, ledger, hash: null };
         spent += step; c.wantFund = 0;
@@ -2228,24 +2213,16 @@ class RoundContext {
         else { po.reported = String(r.error || 'no signature this round').slice(0, 120); this.note(`payout ${r.id}: ${po.reported}; signed again next round`); }
         continue;
       }
-      if (String(r.id).startsWith('s')) {
-        // A signing: the envelope (and the claim) of one message to a neighbour. Without it the
-        // entry waits for the next round's batch.
-        let done = false;
-        for (const ob of Object.values(state.outboxes || {})) {
-          const e = ob.entries.find((x) => x.id === r.id);
-          if (!e) continue;
-          done = true;
-          if (r.ok && r.sigs && r.sigs.env) e.sigs = { env: String(r.sigs.env).toUpperCase(), claim: r.sigs.claim ? String(r.sigs.claim).toUpperCase() : null };
-        }
-        if (done) continue;
-      }
       if (String(r.id).startsWith('m') || String(r.id).startsWith('h')) {
-        // A signing of a neighbour's mailbox here: an entry, or the head. Served only once signed.
+        // A signing in a neighbour's page here: an entry (and the claim riding in it), or the
+        // head. Served only once signed; without the signature it waits for the next batch.
         let done = false;
         for (const mb of Object.values(state.mailboxes || {})) {
           const e = mb.entries.find((x) => x.id === r.id);
-          if (e) { done = true; if (r.ok && r.sigs && r.sigs.env) e.sig = String(r.sigs.env).toUpperCase(); }
+          if (e) {
+            done = true;
+            if (r.ok && r.sigs && r.sigs.env && (!e.claim || r.sigs.claim)) { e.sig = String(r.sigs.env).toUpperCase(); if (e.claim) e.csig = String(r.sigs.claim).toUpperCase(); }
+          }
           if (mb.headPending && mb.headPending.id === r.id) {
             done = true;
             if (r.ok && r.sigs && r.sigs.env) mb.head = { ...mb.headPending.head, sig: String(r.sigs.env).toUpperCase(), lcl: mb.headPending.lcl };
@@ -2255,7 +2232,11 @@ class RoundContext {
         if (done) continue;
       }
       const t0 = state.treasury;
-      if (t0.domainPending && t0.domainPending.intentId === r.id) { if (r.ok && r.hash) t0.domainPending.hash = r.hash; continue; }
+      if (t0.domainPending && t0.domainPending.intentId === r.id) {
+        if (r.ok && r.hash) t0.domainPending.hash = r.hash;
+        else { t0.domainPending.reported = String(r.error || r.resultCode || 'unknown').slice(0, 120); this.note(`domain ${r.id}: submission reported failed (${t0.domainPending.reported}); trying again in ${OFFER_BACKOFF_ROUNDS} rounds unless the ledger shows it`); }
+        continue;
+      }
       const pending = Object.values(state.peers).find((p) => p.outChannelPending && p.outChannelPending.intentId === r.id);
       if (pending) { if (r.ok && r.hash) pending.outChannelPending.hash = r.hash; else pending.outChannelPending.reported = String(r.error || r.resultCode || 'unknown').slice(0, 120); continue; }
       const funded = Object.values(state.outChannels || {}).find((oc) => oc.fundPending && oc.fundPending.intentId === r.id);
@@ -2345,6 +2326,9 @@ function handleReadRequest(state, config, peer, raw) {
               oursThere: { balance: sstr(rc.usableAt(p)), held: at.held || '0', spent: at.spent || '0', claimed: at.claimed || '0', paidOut: at.paidOut || '0', unearned: sstr(rc.unearnedAt(c)), writtenDown: at.writtenDown || '0' },
               channel: oc ? { id: oc.id, amount: oc.amount, claimed: oc.claimed, acked: (c.acked || {})[oc.id] || '0' } : null,
               reported: c.reported || null, mismatch: c.mismatch ? c.mismatch.reason : null,
+              // Our page for it: what waits to be read, of which how much is not signed yet; the
+              // round of the head its nodes read; how far we have taken its page.
+              page: (() => { const mb = (state.mailboxes || {})[account]; return mb ? { entries: mb.entries.length, unsigned: mb.entries.filter((e) => !e.sig).length, headRound: mb.head ? mb.head.round : null, taken: c.inSeq || 0 } : null; })(),
             };
           }),
           caps: { maxClusterPeers: config.maxClusterPeers, neighbourBalanceCapDrops: config.neighbourBalanceCapDrops, clusterHopWindowMs: config.clusterHopWindowMs },
@@ -2371,9 +2355,9 @@ function handleReadRequest(state, config, peer, raw) {
       return { t: 'channels', channels: mine.map(([id, c]) => ({ id, ...c })) };
     }
     case 'mailbox': {
-      // A neighbour's nodes read what we have for it (docs/peering.md): our answers to its
-      // messages, how far we have read its, and its money here as we see it. Public, like a
-      // balance read: nothing in it moves money.
+      // A neighbour's nodes read the page we keep for it (docs/peering.md): everything we have
+      // to say to it, how far we have read its page, and its money here as we see it. Public,
+      // like a balance read: nothing in it moves money (a claim in it is ours to give).
       const account = parsed.msg.for;
       const key = (state.neighbours || {})[account];
       const n = key && state.peers[key] && state.peers[key].cluster ? state.peers[key] : null;
@@ -2383,7 +2367,7 @@ function handleReadRequest(state, config, peer, raw) {
       const head = mb.head ? { round: mb.head.round, acked: mb.head.acked, seq: mb.head.seq, balance: mb.head.balance, held: mb.head.held, sig: mb.head.sig } : null;
       return {
         t: 'mailbox', for: account, head,
-        entries: head ? mb.entries.filter((e) => e.sig && e.seq > parsed.msg.after && e.seq <= head.seq).slice(0, 100).map((e) => ({ seq: e.seq, m: e.m, sig: e.sig })) : [],
+        entries: head ? mb.entries.filter((e) => e.sig && e.seq > parsed.msg.after && e.seq <= head.seq).slice(0, 100).map((e) => (e.csig ? { seq: e.seq, m: e.m, sig: e.sig, csig: e.csig } : { seq: e.seq, m: e.m, sig: e.sig })) : [],
         known: !!n,
       };
     }

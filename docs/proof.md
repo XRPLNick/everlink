@@ -318,14 +318,61 @@ Then a 1 XAH STREAM payment through the same cluster, 21:13–21:17 UTC (the tra
 
 The pool afterwards: worth 6.998049 XAH on the same 6,995,849 shares — its first income.
 
+## Day five (7 September): three clusters on the peering code, and the carry that never was
+
+Three clusters went out on the [peering](peering.md) code in one night, all from the same
+machine, all with their master keys kept (the deploy README has the
+[account](../deploy/testnet/README.md#day-five-7-september-the-thirteenth-fourteenth-and-fifteenth-clusters-and-the-carry-that-never-was)
+of each deployment):
+
+| Cluster | Account | Build (`info.build`) | Nodes (`cluster-create`, UTC) | Key |
+|---|---|---|---|---|
+| thirteenth, the twelfth's heir | `rHosX9rFLAPMVzB2D35DoBoueRThCmRfNU` | `f2c41bdd1a39ff3325c7d5013258ccd477b35eb567c8eed7eeeaee2a32c92f07` | 03:06–03:07: `evernode.kimchigraphics.com:26202`, `zeb-a-nodew-04.xahaud.xyz:26210`, `xrp-arnie15.monster.xrp-arnie1.com:26203` (signers `rHy7uLN1…`, `r3rRhZ4Y…`, `rJenf7iJ…`) | `EDD3ED77CB2CF0F763BDDE3DB2A4BA4A1014A35D4C5CA77BD04D453400A4B4767C`, epoch 1, 2 of 3 |
+| fourteenth | `rBUYSo1HD4pdddfFZ6BGJNkAXeyWjfvdZs` | the same code with a greeting rule that waited for the other side | 03:27: `hillsboro-or.evernode.solonation.io:26201`, `node1.evernode-nl.info:26406`, `xrp-arnie1.com:26201` | `ED4C9A26F34953BFAC3C83D7EE21066D7550DE4EB87FBBB08671D5B8786675B84C` |
+| fifteenth | `rE5JrSvuc6QGU9e8uLAMZRB7uKF6NJ7aRX` | `f3f112ed959d4316ef93f004fabd941c75138cf1a107b94343de77813a59e80f` | 04:11–04:12: `xrp-arnie13.sbs.xrp-arnie1.com:26201`, `evernode14.laurenka.nl:26332`, `zeb-b-nodew-16.xahaud.xyz:26246` (signers `rfahYfdR…`, `rpJcSZeC…`, `rsnQb3Ug…`) | `ED1B7DAB4CC0CBA5B190D4E0C75E2DD18631EDA0439C3C59EAE1FA6734EFC42D86`, epoch 1, 2 of 3 |
+
+Each generated its threshold key among its nodes within its first hundred rounds, renewed its
+three leases by 24 moments (the fifteenth: `8DBDDB93…` at 04:16:11 UTC, then `F0335F58…` and
+`72419E46…` in the next two rounds, after every first attempt at 04:14 had been refused by the
+ledger node with "Could not consider as a valid submission" and retried by the core's backoff),
+and published its phone book — `everlink:<key>;<three endpoints>` — in its account's `Domain`
+(the fifteenth's `AccountSet`, intent `d8`, reported `terQUEUED` at 04:24:26 and on the ledger
+by 04:26, ten minutes after a first attempt had been refused with the renewals; the wait
+before that retry is twenty rounds now, not a hundred). Anyone can read the three Domains.
+
+Then the cross-cluster trace, twice — Alice at one cluster paying Bob at the thirteenth,
+`run-mainnet-trace-cross.cmd`, 0.5 XAH — and it did not go through, twice, for two different
+reasons that are the day's result:
+
+| UTC | What happened |
+|---|---|
+| 03:39–03:43 | Alice at the fourteenth: her 1.5 XAH channel `6337EBEC…` to its account (`F7E6705B…`), her 0.5 XAH claim accepted in 48 s. Her cluster looked the thirteenth up by its Domain in one round (`T01 no route to that cluster yet: looking it up`), then answered `T01 neighbour is not present` for every probe: neither cluster sent the first signed word, each waiting for the other's. Found in the log, fixed in the code that night (the greeting rule, `docs/peering.md` §"Presence"), and the fifteenth deployed with the fix. |
+| 04:30–04:47 | Alice at the fifteenth: her 1.5 XAH channel `653FC619…` (`4861F2B2…`), her claim accepted in ten seconds. The fifteenth looked the thirteenth up in one round again, signed its greeting (`s9`, 04:31:27) and had its nodes carry it to the thirteenth's every round — and the thirteenth never received it: thirty-seven probes of `neighbour is not present`, and the thirteenth's own diagnostics showing zero inputs in every round, while its nodes told the fifteenth's *does not know us yet* forty times. |
+| 04:48:00 | The probe that explains it, against `evernode.kimchigraphics.com:26202` (`run-mainnet-carry-probe.cmd`): an input submitted the way the bridge carried — connect, submit, close at once — and no round of the thirteenth collected it. |
+| 04:48:13–04:48:22 | The same input, the user staying: accepted, in ledger 1,048 of the thirteenth, after 9.2 s. |
+| 04:48:27–04:48:40 | And once more in the client's plain form: accepted, ledger 1,050, after 13.7 s. The thirteenth's diagnostics show exactly those two rounds collecting one input each and the rounds between collecting none. |
+
+HotPocket keeps a user's pending inputs with the user's session and drops them when the
+session ends before a ledger has taken them; a contract process lives for one round and cannot
+stay. So the link's pushing half was rebuilt the same night as a page the neighbour reads
+(peering.md §"The carry that never was"); the mainnet proof of the link waits for two clusters
+that both run that, the sixteenth and seventeenth. What this day proves is narrower and worth
+having: three clusters on the peering code renewed themselves and published their keys; the
+first cross-cluster contact found two bugs — one in the design's first word, one in HotPocket's
+rules for a user who leaves — in the only place they could have been found, and the second
+was pinned by a probe anyone can rerun against any cluster. Alice's two channels (1.5 XAH each,
+0.5 XAH claimed by each cluster) stay open until those clusters go quiet or close them; the
+fourteenth's and fifteenth's accounts keep their master keys and their 9.99 XAH each.
+
 ## What this does and does not prove
 
 It proves that a HotPocket contract running on three Evernode hosts observed the ledger,
 verified an off-ledger payment-channel claim, routed an ILP/STREAM payment, produced valid
 multisigned Xahau transactions under 2-of-3 consensus, paid for its own hosting from its own
 account — sixteen times across three clusters, seven of them with no one watching — took a
-provider's deposit into its pool and paid her out again at the pool's value, and carried a
-second STREAM payment on a fourth cluster — and
+provider's deposit into its pool and paid her out again at the pool's value, carried a
+second STREAM payment on a fourth cluster, and generated a threshold key and published it on
+three more — and
 that no person could sign for the first cluster's account after 20:43 UTC on 3 September: no
 operator process anywhere, no human signing anything after the cluster was created, and no
 key left that could. (The second cluster's account still has its master key, on purpose, until

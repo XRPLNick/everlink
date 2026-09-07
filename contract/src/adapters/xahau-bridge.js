@@ -22,10 +22,13 @@
 // Evernode's moment clock. The core's renewals and its last will (see connector.js) run on it.
 //
 // Peering (docs/peering.md) adds, in the same phases: the Domains of accounts the core asked
-// about (other clusters' phone books), the mailboxes our neighbours keep for us — read by each
-// node from a different node of theirs, as HotPocket users, and voted in with the facts —, the
-// signing of our messages to them under the cluster's key (submit), and their carriage to the
-// neighbours' nodes (afterRound), by every node, until the neighbour acknowledges them.
+// about (other clusters' phone books), the pages our neighbours keep for us — read by each node
+// from a different node of theirs, as HotPocket users, and voted in with the facts —, and the
+// signing of our own pages for them under the cluster's key (submit). Nothing is carried to a
+// neighbour: a HotPocket node drops a user's input when the user leaves before a ledger takes
+// it, and a contract process lives for one round (the first cross-cluster pair proved it, 7
+// September 2026). The one push is a hello — our account, for a neighbour that does not know
+// us to read our Domain — for which the node stays as long as it can.
 //
 // Nothing here is deterministic on its own; that is why every observation goes through a
 // vote before it is allowed to touch state, and why the core never calls this module.
@@ -66,10 +69,8 @@ const NEIGHBOUR_TIMEOUT_MS = 3000;   // a connection or a read to one node of a 
 const NEIGHBOUR_PHASE_MS = 4000;     // the whole neighbour phase: never more than a round's worth, whatever the neighbours do
 const NEIGHBOUR_SKIP_ROUNDS = 10;    // a node of a neighbour's that failed is not tried again by this node for this many rounds (its siblings take the turn)
 const ENDPOINTS_FILE = 'everlink-endpoints.json'; // per node, in its cache directory: which of the neighbours' nodes failed lately
-const CARRY_MAX_PER_NEIGHBOUR = 50;
-const CARRY_RESEND_ROUNDS = 2;   // a node carries the same entry to a neighbour again only after this many rounds: the others carry it too, and a neighbour that takes messages but cannot be read would otherwise get every one every round
-const DOMAIN_CACHE_ROUNDS = 20;
-const CARRIED_FILE = 'everlink-carried.json'; // per node, in its cache directory: what it carried to neighbours lately  // the core asks for an account's Domain at most this often (DOMAIN_ASK_ROUNDS there)
+const HELLO_STAY_MS = 9000;          // a hello is an input the neighbour's node takes only if we are still there when its ledger closes (some six seconds apart): the node stays this long for it, in the background of the round
+const DOMAIN_CACHE_ROUNDS = 20;      // the core asks for an account's Domain at most this often (DOMAIN_ASK_ROUNDS there)
 const NETWORK_IDS = { mainnet: 21337, testnet: 21338 };
 // evernode-js-client fetches these from GitHub (https.get without a timeout) every time a
 // context is initialised; a host without outbound HTTPS would hang the round. Same content as
@@ -488,10 +489,6 @@ class XahauBridge {
   async afterRound(ctx, state = null) {
     const r = this._contexts(ctx);
     try {
-      // Our signed messages to neighbours go out first (every node carries; they take each once).
-      if (state && state.outboxes && !ctx.readonly) {
-        try { await Promise.race([this._carry(ctx, state), new Promise((resolve) => setTimeout(resolve, NEIGHBOUR_PHASE_MS))]); } catch (e) { this.log(`carry lcl ${ctx.lclSeqNo}: ${String(e && e.message ? e.message : e).slice(0, 160)}`); }
-      }
       if (r.nomadContext && !ctx.readonly && ctx.lclSeqNo % this.nomadEvery === 0) {
         // prune / grow / extend — the cluster pays its own hosts from the multisig account.
         // Housekeeping, not per-packet work: every `nomadEvery` rounds is plenty.
@@ -743,6 +740,7 @@ XahauBridge.prototype._observeNeighbours = async function observeNeighbours(ctx,
   if (neighbours.length) {
     const mailboxes = {};
     const me = this._nodeIndex(ctx);
+    let hello = null;
     await Promise.all(neighbours.map(async ([account, k]) => {
       const c = state.peers[k].cluster;
       const endpoint = this._pickEndpoint(c.endpoints, ctx.lclSeqNo, me);
@@ -750,26 +748,33 @@ XahauBridge.prototype._observeNeighbours = async function observeNeighbours(ctx,
       try {
         client = await this._neighbourClient(endpoint);
         if (!client) { this._endpointFailed(endpoint, ctx.lclSeqNo); this.log(`neighbour ${account} via ${endpoint}: no connection; skipped for a while`); return; }
-        const res = await Promise.race([client.submitContractReadRequest(JSON.stringify({ t: 'mailbox', for: this.master, after: c.mailboxSeq || 0 })), new Promise((resolve) => setTimeout(() => resolve(null), NEIGHBOUR_TIMEOUT_MS))]);
+        const res = await Promise.race([client.submitContractReadRequest(JSON.stringify({ t: 'mailbox', for: this.master, after: c.inSeq || 0 })), new Promise((resolve) => setTimeout(() => resolve(null), NEIGHBOUR_TIMEOUT_MS))]);
         if (!res) { this._endpointFailed(endpoint, ctx.lclSeqNo); this.log(`neighbour ${account} via ${endpoint}: no answer in time; skipped for a while`); return; }
         const page = verifiedMailboxPage(res, { owner: account, reader: this.master, publicKey: c.pub });
         if (page) mailboxes[account] = page;
         else {
           const raw = pageObject(res);
-          if (raw && raw.t === 'mailbox' && !raw.head) this.log(`neighbour ${account} via ${endpoint}: ${raw.known ? 'no signed head yet' : 'does not know us yet'}`);
-          else this.log(`neighbour ${account} via ${endpoint}: page not signed by its key, or oversized; ignored`);
+          if (raw && raw.t === 'mailbox' && !raw.head) {
+            this.log(`neighbour ${account} via ${endpoint}: ${raw.known ? 'no signed head yet' : 'does not know us yet'}`);
+            // It does not know us: told our account, it reads our Domain and then our page. The
+            // input is taken only if this node is still connected when its ledger closes, so the
+            // node stays (in the background of the round, up to HELLO_STAY_MS); one node of ours
+            // per round says it, the others' turns come if this one's hello is dropped.
+            if (raw.known === false && ctx.lclSeqNo % Math.max(1, ctx.unl.list().length) === me) { const stay = client; client = null; hello = this._hello(ctx, stay, account, endpoint); }
+          } else this.log(`neighbour ${account} via ${endpoint}: page not signed by its key, or oversized; ignored`);
         }
       } catch (e) { this._endpointFailed(endpoint, ctx.lclSeqNo); this.log(`neighbour ${account} via ${endpoint}: ${String(e && e.message ? e.message : e).slice(0, 120)}`); }
       finally { if (client) { try { await client.close(); } catch (e) { /* ignore */ } } }
     }));
+    if (hello) this._pendingHello = hello; // finishes on its own; the round does not wait for it
     if (Object.keys(mailboxes).length) { out.mailboxes = {}; for (const a of Object.keys(mailboxes).sort()) out.mailboxes[a] = mailboxes[a]; }
   }
   return out;
 };
 
-// A neighbour's mailbox page as read from one of its nodes: kept only if its head and every
-// entry verify under the neighbour's key (the core checks again; this keeps a lying node's page
-// out of the vote), and only up to a size — it rides in an NPL vote.
+// A neighbour's page as read from one of its nodes: kept only if its head and every entry
+// verify under the neighbour's key (the core checks again; this keeps a lying node's page out
+// of the vote), and only up to a size — it rides in an NPL vote.
 const MAILBOX_PAGE_MAX_BYTES = 262144;
 function pageObject(res) {
   if (!res) return null;
@@ -787,7 +792,10 @@ function verifiedMailboxPage(res, { owner, reader, publicKey }) {
   for (const e of Array.isArray(raw.entries) ? raw.entries.slice(0, 100) : []) {
     if (!e || !Number.isInteger(e.seq) || !e.m || typeof e.m !== 'object') continue;
     if (!claims.verifyMailboxEntry({ ownerAccount: owner, readerAccount: reader, seq: e.seq, m: e.m, signature: e.sig, publicKey })) continue;
-    entries.push({ seq: e.seq, m: e.m, sig: String(e.sig).toUpperCase() });
+    const entry = { seq: e.seq, m: e.m, sig: String(e.sig).toUpperCase() };
+    // A claim's own signature rides with the entry (the core verifies it against the channel).
+    if (typeof e.csig === 'string' && /^[0-9A-Fa-f]{128}$/.test(e.csig)) entry.csig = e.csig.toUpperCase();
+    entries.push(entry);
   }
   entries.sort((a, b) => a.seq - b.seq);
   const page = { head, entries };
@@ -795,48 +803,20 @@ function verifiedMailboxPage(res, { owner, reader, publicKey }) {
   return page;
 }
 
-// Our signed messages, to every neighbour with some waiting: one node of theirs per round, in
-// rotation, up to CARRY_MAX_PER_NEIGHBOUR of them; the neighbour takes each once, in order.
-XahauBridge.prototype._carry = async function carry(ctx, state) {
-  const me = this._nodeIndex(ctx);
-  // What this node carried lately: `${account}:${seq}:${id}` -> lcl. Per node, not consensus,
-  // and kept in the node's cache directory since the process lives for one round.
-  const carriedFile = this.cacheDir ? path.join(this.cacheDir, CARRIED_FILE) : null;
-  if (!this._carried) {
-    this._carried = new Map();
-    if (carriedFile) { try { for (const [k, v] of Object.entries(JSON.parse(fs.readFileSync(carriedFile, 'utf8')))) if (Number.isInteger(v)) this._carried.set(k, v); } catch (e) { /* none yet */ } }
-  }
-  const live = new Set();
-  await Promise.all(Object.entries(state.outboxes || {}).map(async ([account, ob]) => {
-    const entries = (ob.entries || []).filter((e) => {
-      if (!e.sigs || !e.sigs.env) return false;
-      const tag = `${account}:${e.seq}:${e.id}`; live.add(tag);
-      const last = this._carried.get(tag);
-      return last === undefined || ctx.lclSeqNo - last >= CARRY_RESEND_ROUNDS;
-    }).slice(0, CARRY_MAX_PER_NEIGHBOUR);
-    const k = state.neighbours && state.neighbours[account];
-    const c = k && state.peers[k] && state.peers[k].cluster;
-    if (!entries.length || !c || !c.endpoints || !c.endpoints.length) return;
-    const endpoint = this._pickEndpoint(c.endpoints, ctx.lclSeqNo, me + 1);
-    let client = null;
-    try {
-      client = await this._neighbourClient(endpoint);
-      if (!client) { this._endpointFailed(endpoint, ctx.lclSeqNo); return; }
-      // All at once, each under its number as the input's nonce, so the neighbour's node has
-      // them in order in one round; the submission promise settles when the input is sent.
-      const lcl = typeof client.getLcl === 'function' ? await client.getLcl() : null;
-      const maxLedger = lcl && lcl.ledgerSeqNo ? lcl.ledgerSeqNo + 10 : null;
-      await Promise.race([Promise.all(entries.map(async (e) => {
-        const wire = { t: 'x', from: this.master, seq: e.seq, ack: e.ack, m: e.m, sig: e.sigs.env };
-        if (e.sigs.claim) wire.csig = e.sigs.claim;
-        await (maxLedger ? client.submitContractInput(JSON.stringify(wire), e.seq, maxLedger, false) : client.submitContractInput(JSON.stringify(wire)));
-        this._carried.set(`${account}:${e.seq}:${e.id}`, ctx.lclSeqNo);
-      })), new Promise((resolve) => setTimeout(resolve, NEIGHBOUR_TIMEOUT_MS))]);
-    } catch (e) { this.log(`carry to ${account} via ${endpoint}: ${String(e && e.message ? e.message : e).slice(0, 120)}`); }
-    finally { if (client) { try { await client.close(); } catch (e) { /* ignore */ } } }
-  }));
-  for (const tag of this._carried.keys()) if (!live.has(tag)) this._carried.delete(tag); // acknowledged, or signed afresh under a new id
-  if (carriedFile) { try { fs.writeFileSync(carriedFile, JSON.stringify(Object.fromEntries(this._carried))); } catch (e) { /* a node that cannot write it carries everything every round, which is only more of the same */ } }
+// The hello: our account, as an input to a node of a neighbour that does not know us, so that
+// it reads our Domain and then our page (the core's handleHello). The node stays connected
+// until the neighbour's ledger has taken it — HotPocket drops the input of a user who has
+// left — or HELLO_STAY_MS, whichever is first; a hello that is dropped is said again by
+// another node next round. Rare: a neighbour knows us for good once it has read our Domain.
+XahauBridge.prototype._hello = async function hello(ctx, client, account, endpoint) {
+  const t0 = Date.now();
+  try {
+    const sub = await client.submitContractInput(JSON.stringify({ t: 'x', from: this.master }));
+    const status = await Promise.race([sub.submissionStatus, new Promise((resolve) => setTimeout(() => resolve(null), HELLO_STAY_MS))]);
+    if (status && status.status === 'accepted') this.log(`hello to ${account} via ${endpoint}: taken in its ledger ${status.ledgerSeqNo} after ${Date.now() - t0} ms`);
+    else this.log(`hello to ${account} via ${endpoint}: ${status ? `${status.status} (${status.reason || '?'})` : `not taken within ${HELLO_STAY_MS} ms`}; said again next round`);
+  } catch (e) { this.log(`hello to ${account} via ${endpoint}: ${String(e && e.message ? e.message : e).slice(0, 120)}`); }
+  finally { try { await client.close(); } catch (e) { /* ignore */ } }
 };
 
 XahauBridge.prototype._reconcile = async function reconcile(ctx, xrpl, state) {
