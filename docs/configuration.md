@@ -48,6 +48,10 @@ Peers can read the values that matter to them with the `info` read request; they
 | `successionNoticeSec` *info* | `604800` | `604800` | The least notice between naming the heir and the hand-over (seven days); the steward may ask for more. `EVERLINK_NOTICE_SEC` overrides it at deployment. |
 | `predecessorAddress` *info* | `null` | the account inherited from, or `null` | The cluster this one inherits from: its `everlink/inherit` payments credit peers here. `EVERLINK_PREDECESSOR` at deployment (`run-mainnet-heir.cmd` reads it from `predecessor.address.txt`). |
 | `lpMinDepositDrops` *info* | `"1000000"` | `"1000000"` | The least a [liquidity provider](money.md#liquidity-providers-shares-of-the-pool) may deposit at a time (1 XAH): keeps share dust out. |
+| `outChannelDrops` | `"5000000"` | `"2000000"` | Payouts by claim ([money.md](money.md#paying-out-by-claim-the-connectors-own-channels)): the connector's channel to a peer that asked for them is opened for this much (or the payout, if larger) and topped up by this much when what is unclaimed falls short of a payout. `"0"`: never. `EVERLINK_OUT_CHANNEL` at deployment. |
+| `outChannelSettleDelaySec` | `1200` | `1200` | The settle delay of those channels: the peer's window to redeem after the connector asks to close one. Kept under two thirds of `lastWillSec` (the connector clamps it), so a wind-down's closes bring the remainders home before the end. |
+| `outChannelIdleRounds` | `20000` | `20000` | A channel of the connector's with no claim for this many rounds is closed (the peer is told, and has the settle delay to redeem). |
+| `maxOutChannels` | `20` | `3` | Channels of the connector's open at once: bounds what a crowd of peers can have the pool lock up (each holds `outChannelDrops` and 0.2 XAH of ledger reserve). |
 | `lpMaxPoolDrops` *info* | `"100000000"` | `"20000000"` | The most the pool may be worth after a deposit (100 XAH; 20 XAH on the mainnet deployments): bounds what is at stake in one cluster while this is new. `EVERLINK_LP_CAP` at deployment; `"0"` takes no deposits at all. |
 
 Failed payouts back off: 20 rounds after the first failure, doubling per failure, at most 2 000

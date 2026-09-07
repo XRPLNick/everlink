@@ -13,14 +13,18 @@
 //
 // Mainnet: Alice opens a channel of amount + 1 XAH, claims exactly `amount`, pays Bob over
 // STREAM; Bob has named his payout address so the cluster pays him out on-ledger; Alice closes
-// her channel afterwards. Reads tenant.<net>.json, peers.<net>.json (mainnet, identities are
-// persisted there) and contract/dist/cluster.json. Writes out/stream-trace.txt and .json.
+// her channel afterwards. With EVERLINK_BOB_CHANNEL=1 Bob asks to be paid by claims instead:
+// the cluster opens a channel to his address under its threshold key, hands him a signed claim,
+// and the script redeems it with Bob's own account (docs/money.md, "Paying out by claim").
+// Reads tenant.<net>.json, peers.<net>.json (mainnet, identities are persisted there) and
+// contract/dist/cluster.json. Writes out/stream-trace.txt and .json.
 
 const fs = require('fs');
 const path = require('path');
 const HotPocket = require('hotpocket-js-client');
 const { createConnection, createServer } = require('ilp-protocol-stream');
-const { HotPocketPlugin, hotPocketClientFactory } = require(path.join(__dirname, '..', '..', 'plugin', 'src'));
+const { HotPocketPlugin, hotPocketClientFactory, claimRedemptionTx } = require(path.join(__dirname, '..', '..', 'plugin', 'src'));
+const BOB_CHANNEL = /^(1|true|yes)$/i.test(process.env.EVERLINK_BOB_CHANNEL || '');
 const { Tracer } = require('./trace-lib');
 const L = require('./lib');
 
@@ -79,9 +83,10 @@ async function main() {
     } else keys = await HotPocket.generateKeys();
     const plugin = new HotPocketPlugin({ keys, servers: [`wss://${node.domain}:${node.userPort}`], createClient: factory, log: (...a) => say(`plugin[${name}]:`, ...a) });
     plugin.on('connector_error', (m) => say(`[${name}] connector says:`, JSON.stringify(m)));
-    plugin.on('payout', (m) => say(`[${name}] payout ${m.status}: ${XAH(m.amt)} ${m.tx || ''} ${m.reason || ''}`));
+    plugin.on('payout', (m) => { if (name === 'bob') bobPayouts.push(m); say(`[${name}] payout ${m.status}: ${m.amt ? XAH(m.amt) : ''} ${m.tx || ''} ${m.ch ? `channel ${m.ch.slice(0, 12)}…` : ''} ${m.total ? `claim total ${XAH(m.total)}` : ''} ${m.reason || m.why || ''}`); });
     return tracer.wrap(plugin, name);
   };
+  const bobPayouts = [];
   const alice = await mk(nodes[0], 'alice'); const bob = await mk(nodes[1 % nodes.length], 'bob');
   await alice.connect(); await bob.connect();
   const info = await alice.getInfo();
@@ -108,7 +113,8 @@ async function main() {
     credit = BigInt((await alice.getBalance()).balance);
   }
   say(`Alice's connector credit: ${XAH(credit)}`);
-  await bob.setPayoutAddress(bobX.address);
+  await bob.setPayoutAddress(bobX.address, null, { channel: BOB_CHANNEL });
+  if (BOB_CHANNEL) say(`Bob asks to be paid by claims on a channel of the cluster's (its key: ${info.thresholdKey ? info.thresholdKey.pub.slice(0, 14) + '…' : 'none yet!'})`);
 
   // The payment. The receiver's shared secret is kept so the trace can decrypt the STREAM frames.
   const server = await createServer({ plugin: bob });
@@ -137,9 +143,30 @@ async function main() {
   say(`trace written to ${path.join(outDir, 'stream-trace.txt')} and stream-trace.json`);
 
   // Settlement, for completeness: Bob's payout (0.5 XAH threshold) and Alice's channel close.
-  say('watching Xahau for Bob\'s payout ...');
   const bobBefore = bobX.xah; let bobNow = bobBefore;
-  for (let i = 0; i < 12 && !(bobNow > bobBefore); i++) { await sleep(10000); bobNow = await L.xahBalance(client, bobX.address); say(`  t+${(i + 1) * 10}s: Bob on-ledger ${bobNow} XAH (was ${bobBefore})`); }
+  if (BOB_CHANNEL) {
+    // By claim: the cluster opens its channel to Bob (one ledger round trip), then signs the claim
+    // in the round that plans the payout; Bob redeems it here with his own account.
+    say('waiting for the cluster\'s channel to Bob and its claim ...');
+    let claim = null;
+    for (let i = 0; i < 24 && !claim; i++) { await sleep(5000); claim = bobPayouts.find((m) => m.status === 'claim'); if (!claim) say(`  t+${(i + 1) * 5}s: ${bobPayouts.map((m) => m.status).join(', ') || 'nothing yet'}`); }
+    if (!claim) say('no claim came (see run-mainnet-status.cmd: Bob keeps his balance)');
+    else {
+      const opened = bobPayouts.find((m) => m.status === 'channel_open');
+      say(`claim: ${XAH(claim.amt)} on channel ${claim.ch} (total ${XAH(claim.total)}, key ${claim.publicKey.slice(0, 14)}…); the channel${opened ? ` was opened with ${XAH(opened.amount)}` : ''}`);
+      const bobWallet = L.xrpl.Wallet.fromSeed(bobX.seed, { algorithm: 'ecdsa-secp256k1' });
+      const tx = claimRedemptionTx({ account: bobWallet.classicAddress, ...claim });
+      say('Bob redeems it on Xahau with his own account ...');
+      const res = await L.submit(client, bobWallet, tx);
+      say(`redeemed: ${res.hash} (${(res.meta && res.meta.TransactionResult) || 'submitted'}, ledger ${res.ledger_index || '?'})`);
+      for (let i = 0; i < 6 && !(bobNow > bobBefore); i++) { await sleep(5000); bobNow = await L.xahBalance(client, bobX.address); say(`  t+${(i + 1) * 5}s: Bob on-ledger ${bobNow} XAH (was ${bobBefore})`); }
+      fs.writeFileSync(path.join(outDir, 'bob-claim.json'), JSON.stringify({ at: new Date().toISOString(), cluster: master, channel: claim.ch, opened: opened || null, claim, redemption: res.hash }, null, 2));
+      say('written deploy/testnet/out/bob-claim.json');
+    }
+  } else {
+    say('watching Xahau for Bob\'s payout ...');
+    for (let i = 0; i < 12 && !(bobNow > bobBefore); i++) { await sleep(10000); bobNow = await L.xahBalance(client, bobX.address); say(`  t+${(i + 1) * 10}s: Bob on-ledger ${bobNow} XAH (was ${bobBefore})`); }
+  }
   if (channelId) {
     say('Alice asks to close her channel ...');
     await L.submit(client, aliceWallet, { TransactionType: 'PaymentChannelClaim', Account: aliceWallet.classicAddress, Channel: channelId, Flags: 0x00020000 });

@@ -28,7 +28,11 @@
     "successionNoticeSec": 604800,
     "predecessorAddress": null,
     "lpMinDepositDrops": "1000000",
-    "lpMaxPoolDrops": "100000000"
+    "lpMaxPoolDrops": "100000000",
+    "outChannelDrops": "5000000",
+    "outChannelSettleDelaySec": 1200,
+    "outChannelIdleRounds": 20000,
+    "maxOutChannels": 20
   },
   "xahau": {
     "enabled": true,

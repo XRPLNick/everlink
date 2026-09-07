@@ -62,7 +62,10 @@ verifier: HotPocket, Xahau's payment channels, another cluster's core.
   twentieth ledger, so the nodes never fall out of step); signing is the two exchanges with
   nonces never written down, the signers being the quorum with the lowest identifiers among
   the nodes that committed. The simulator's clusters make their key in their first round and
-  sign claims with it; the mainnet proof comes with the next cluster.
+  sign claims with it; the mainnet proof comes with the next cluster. *Also built, the same
+  day:* outbound channels to ordinary peers — a peer that asks is paid by claims on a channel
+  the cluster opens to its address under the key ([money.md](money.md#paying-out-by-claim-the-connectors-own-channels)),
+  which is the channel-and-claims mechanism a cluster peer will use, exercised first on people.
 
 With the key, the substitutions of the first draft collapse into the ordinary peer model:
 

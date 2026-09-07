@@ -9,6 +9,7 @@
 const path = require('path');
 const { busFor, majority } = require('../contract/src/adapters/npl-vote');
 const { ThresholdKey } = require('../contract/src/adapters/threshold-key');
+const { signingData: claimSigningData } = require('../contract/src/core/claims');
 const { inheritedPeerFromMemos } = require('../contract/src/core/connector');
 
 const MOCK_LEDGERS_UNTIL_LOST = 6; // ledgers (rounds here) before an unseen submission counts as never made
@@ -49,7 +50,7 @@ class MockBridge {
   _reconcile(state, lcl) {
     const { intentIdFromMemos } = require('../contract/src/core/connector');
     const stale = [];
-    for (const [id, p] of Object.entries(state.payouts || {})) if (p.status === 'planned' && !p.txHash && p.lcl < lcl) stale.push({ id, plannedLedger: p.plannedLedger, payout: p });
+    for (const [id, p] of Object.entries(state.payouts || {})) if (!p.channel && p.status === 'planned' && !p.txHash && p.lcl < lcl) stale.push({ id, plannedLedger: p.plannedLedger, payout: p });
     for (const [chId, ch] of Object.entries(state.channels || {})) {
       for (const key of ['redeemPending', 'closePending']) { const pend = ch[key]; if (pend && pend.intentId && !pend.hash && (pend.lcl || 0) < lcl) stale.push({ id: pend.intentId, plannedLedger: pend.ledger, channel: chId }); }
     }
@@ -69,6 +70,8 @@ class MockBridge {
   _hasLedgerWork(state, lcl) {
     return Object.keys(state.payouts).length > 0
       || Object.values(state.channels).some((c) => c.redeemPending || c.closePending)
+      || Object.values(state.outChannels || {}).some((c) => c.fundPending || c.closePending)
+      || Object.values(state.peers).some((p) => p.outChannelPending)
       || Object.values(state.leases || {}).some((l) => l && (l.pending || (l.extendedLcl && lcl - l.extendedLcl <= 2)))
       || !!state.treasury.offerPending
       || !!(state.succession && state.succession.phase === 'handing-over');
@@ -83,7 +86,7 @@ class MockBridge {
       ledgerIndex: m.ledgerIndex,
       masterBalance: m.balance(this.master).toString(),
       evrBalance: String(m.evr(this.master)),
-      channels: m.accountChannels(this.master),
+      channels: m.accountChannels(this.master, { both: true }),
       channelsComplete: true,
       validatedTxs: seen.filter((v) => v.resultCode === 'tesSUCCESS').map((v) => ({ hash: v.hash, resultCode: v.resultCode })),
       failedTxs: seen.filter((v) => v.resultCode !== 'tesSUCCESS').map((v) => ({ hash: v.hash, resultCode: v.resultCode })),
@@ -123,7 +126,15 @@ class MockBridge {
   }
 
   async submit(ctx, intents) {
-    const local = intents.map((i) => {
+    // Payouts by claim: signed under the cluster's key, as the production bridge does.
+    const claims = intents.filter((i) => i.kind === 'claim');
+    const claimResults = [];
+    if (claims.length) {
+      let sigs = {};
+      try { sigs = await this.signWithKey(ctx, { thresholdKey: claims[0].keyFact }, claims.map((c) => ({ id: c.id, msg: Buffer.from(claimSigningData(c.channel, c.amount), 'hex') }))); } catch (e) { /* no signature this round */ }
+      for (const c of claims) claimResults.push(sigs[c.id] && !this.drop.has(c.id) ? { id: c.id, ok: true, sig: String(sigs[c.id]).toUpperCase() } : { id: c.id, ok: false, error: 'no signature this round' });
+    }
+    const local = claimResults.concat(intents.filter((i) => i.kind !== 'claim').map((i) => {
       // A lease renewal: the EVR payment to the node's host (everpocket's extend flow, in
       // production). Keyed per round so every node's call is the same one submission.
       // everpocket charges the base fee times signers + 2 for a multisigned transaction.
@@ -134,7 +145,7 @@ class MockBridge {
         : this.mock.submitMultisigned(tx, i.id); // idempotent per intent across nodes
       if (this.misreport.has(i.id)) return { id: i.id, ok: false, error: `${i.tx ? i.tx.TransactionType : 'extend'} | Could not consider as a valid submission.` };
       return { id: i.id, ok: r.resultCode === 'tesSUCCESS', hash: r.hash, resultCode: r.resultCode };
-    });
+    }));
     const votes = await busFor(ctx).vote(`submit:${ctx.lclSeqNo}`, local, { expected: ctx.unl.count(), timeoutMs: this.voteTimeoutMs });
     return majority(votes) || local;
   }

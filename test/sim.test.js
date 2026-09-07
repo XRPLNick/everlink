@@ -539,3 +539,102 @@ test('3-node cluster: a submission reported failed is not believed — a payout 
   assert.deepEqual(errors, [], 'no consensus forks');
   assert.equal(cluster.forked, false);
 });
+
+test('3-node cluster: a peer paid by claims on a channel of the cluster\'s — opened on the first payout, signed by the nodes, redeemed by the peer, topped up, and closed when drained', async (t) => {
+  const IlpPacket = require('ilp-packet');
+  const { SimClient, edKeys } = require('../sim/hotpocket-sim');
+  const { HotPocketPlugin, claimRedemptionTx } = require('../plugin/src');
+  const kp = require('ripple-keypairs');
+  // 8 XAH steps, so the first channel outlasts the first payout and the second payout tops it up.
+  let clockOffset = 0;
+  const sim = createSimConnector({ roundTimeMs: 30, config: { feeBps: 100, outChannelDrops: '8000000' }, clock: () => Date.now() + clockOffset });
+  const { cluster, mock, master } = sim;
+  t.after(() => cluster.stop());
+  const FEE = 12n * 5n;
+  const aliceKeys = H.channelKeys();
+  mock.fund(aliceKeys.address, 30_000_000n);
+  const aliceChannel = mock.createChannel({ account: aliceKeys.address, destination: master, amount: 20_000_000n, publicKey: aliceKeys.publicKey });
+  const alice = new HotPocketPlugin({ keys: edKeys(), servers: ['sim://cluster'], createClient: async ({ keys }) => new SimClient(cluster, keys) });
+  const bob = new HotPocketPlugin({ keys: edKeys(), servers: ['sim://cluster'], createClient: async ({ keys }) => new SimClient(cluster, keys) });
+  const bobHome = kp.deriveAddress(H.channelKeys().publicKey);
+  await alice.connect(); await bob.connect();
+  const payouts = []; bob.on('payout', (m) => payouts.push(m));
+  bob.registerDataHandler(async (prepareBuf) => {
+    const p = IlpPacket.deserializeIlpPrepare(prepareBuf);
+    return IlpPacket.serializeIlpFulfill({ fulfillment: fulfillments.get(p.executionCondition.toString('hex')), data: Buffer.alloc(0) });
+  });
+  const fulfillments = new Map();
+  cluster.start();
+  await sleepRounds(cluster, 2);
+  assert.ok((await alice.getInfo()).thresholdKey, 'the cluster has its key');
+  assert.equal((await alice.sendClaim({ channel: aliceChannel, amount: 15_000_000, privateKey: aliceKeys.privateKey })).ok, true);
+  await bob.setPayoutAddress(bobHome, null, { channel: true });
+  await sleepRounds(cluster, 2);
+  assert.equal((await bob.getBalance()).channelPayouts, true);
+
+  const pay = async (drops) => {
+    const { fulfillment, condition } = H.condition();
+    fulfillments.set(condition.toString('hex'), fulfillment);
+    const prepare = IlpPacket.serializeIlpPrepare({ amount: String(drops), destination: `${H.peerAddress(sim.config, bob.publicKey)}.x`, expiresAt: new Date(Date.now() + 30_000), executionCondition: condition, data: Buffer.alloc(0) });
+    const reply = IlpPacket.deserializeIlpPacket(await alice.sendData(prepare));
+    assert.equal(reply.type, IlpPacket.Type.TYPE_ILP_FULFILL, JSON.stringify(reply));
+  };
+  // 1. Alice pays Bob 6 XAH; Bob is owed 5.94 (above the 5 XAH threshold): the cluster opens an
+  //    8 XAH channel to his address, then pays him with a claim the nodes sign together.
+  await pay(6_000_000);
+  await waitFor(cluster, () => payouts.some((m) => m.status === 'claim'), 20);
+  const opened = payouts.find((m) => m.status === 'channel_open');
+  const claim = payouts.find((m) => m.status === 'claim');
+  assert.ok(opened && opened.ch && opened.amount === '8000000', JSON.stringify(payouts));
+  assert.equal(opened.publicKey, (await alice.getInfo()).thresholdKey.pub, 'the channel key is the cluster key');
+  assert.deepEqual([claim.ch, claim.amt, claim.total], [opened.ch, '5940000', '5940000'], JSON.stringify(claim));
+  assert.ok(kp.verify(require('ripple-binary-codec').encodeForSigningClaim({ channel: claim.ch, amount: claim.total }), claim.sig, claim.publicKey), 'a valid claim under the cluster key');
+  const chOnLedger = mock.channels.get(claim.ch);
+  assert.ok(chOnLedger && chOnLedger.account === master && chOnLedger.destination === bobHome && chOnLedger.amount === 8_000_000n);
+  let bal = await bob.getBalance();
+  assert.equal(bal.balance, '0', 'the claim settled his balance');
+  assert.deepEqual([bal.outChannel.id, bal.outChannel.claimed, bal.outChannel.redeemed], [claim.ch, '5940000', '0']);
+  const pool = await alice.getPool();
+  // 50 XAH float - 8 XAH into the channel - the fee of opening it + 15 XAH of Alice's claim
+  // (redeemed: above the 10 XAH threshold, another fee) + 2.06 XAH still unclaimed in Bob's
+  // channel - Alice's 9 XAH - 3 XAH of ledger reserve ... = 45.06 XAH less two fees + the 0.06 fee earned
+  assert.equal(pool.poolValue, String(50_000_000n - 8_000_000n + 15_000_000n + 2_060_000n - 9_000_000n - 3_000_000n - 2n * FEE), JSON.stringify(pool));
+
+  // 2. Bob redeems on the ledger with his own account: 5.94 XAH arrive.
+  const redeem = mock.submitSingle(claimRedemptionTx({ account: bobHome, ...claim }));
+  assert.equal(redeem.resultCode, 'tesSUCCESS');
+  assert.equal(mock.balance(bobHome), 5_940_000n);
+  await waitFor(cluster, () => cluster.forked, 3).catch(() => {});
+  assert.equal(cluster.forked, false);
+
+  // 3. Another 6 XAH: the channel holds 2.06 unclaimed, not enough — topped up by 8 XAH first,
+  //    then the claim for the cumulative 11.88.
+  await pay(6_000_000);
+  await waitFor(cluster, () => payouts.filter((m) => m.status === 'claim').length === 2, 24);
+  const claim2 = payouts.filter((m) => m.status === 'claim')[1];
+  assert.deepEqual([claim2.ch, claim2.amt, claim2.total], [claim.ch, '5940000', '11880000'], JSON.stringify(claim2));
+  assert.equal(mock.channels.get(claim.ch).amount, 16_000_000n, 'funded once more');
+  bal = await bob.getBalance();
+  assert.deepEqual([bal.outChannel.claimed, bal.outChannel.redeemed, bal.outChannel.amount], ['11880000', '5940000', '16000000']);
+  assert.equal(mock.submitSingle(claimRedemptionTx({ account: bobHome, ...claim2 })).resultCode, 'tesSUCCESS');
+  assert.equal(mock.balance(bobHome), 11_880_000n);
+  assert.equal((await alice.getInfo()).outChannels.unclaimed, '4120000');
+
+  // 4. Bob switches back to Payments: the channel is nobody's now and is closed from our side,
+  //    which sets its expiry (he holds nothing unredeemed, so nothing is at stake for him).
+  await bob.setPayoutAddress(bobHome);
+  await waitFor(cluster, () => payouts.some((m) => m.status === 'channel_closing'), 12);
+  assert.equal(payouts.find((m) => m.status === 'channel_closing').why, 'orphan');
+  await waitFor(cluster, () => mock.channels.get(claim.ch) && mock.channels.get(claim.ch).expiration, 6);
+  // ... and once the ledger's clock is past the expiry, the same transaction brings the 4.12 XAH home.
+  const before = mock.balance(master);
+  clockOffset = 3600 * 1000 + 1000;
+  await waitFor(cluster, () => !mock.channels.get(claim.ch), 30);
+  const back = mock.balance(master) - before;
+  // (the hour that passed also made the leases due: each renewal costs the mock 12 drops)
+  assert.ok(back <= 4_120_000n - FEE && back >= 4_120_000n - FEE - 36n, `the remainder came home, less the closing fee: ${back}`);
+  await waitFor(cluster, () => payouts.some((m) => m.status === 'channel_closed'), 6);
+  assert.equal((await bob.getBalance()).outChannel, null);
+  assert.equal(cluster.forked, false);
+  await alice.disconnect(); await bob.disconnect();
+});

@@ -13,8 +13,9 @@
 //        Inbound settlement: a signed Xahau payment-channel claim (RFC "CLM\0" format). `bind`,
 //        the channel key's signature over the presenter's key, is required on a channel's first
 //        claim and ignored after (claims.js).
-//   {"t":"settle_to","addr":"r...","tag":123}
-//        Where outbound payouts for this peer should go (Xahau classic address).
+//   {"t":"settle_to","addr":"r...","tag":123,"channel":true}
+//        Where outbound payouts for this peer should go (Xahau classic address); with
+//        channel: true, by claims on a payment channel the connector opens to that address.
 //   {"t":"withdraw"}
 //        Ask for the whole available balance to be paid out now.
 //   {"t":"lp","deposit":"<drops>"|"all"}   {"t":"lp","withdraw":"<shares>"|"all"}
@@ -30,6 +31,8 @@
 //   {"t":"ilp","id":..,"p":..}          forwarded Prepare, or Fulfill/Reject reply
 //   {"t":"claim_ack","ch":..,"amt":..,"ok":true|false,"reason":..,"credited":..}
 //   {"t":"payout","status":"submitted"|"validated"|"failed","amt":..,"tx":..}
+//   {"t":"payout","status":"claim","amt":..,"ch":..,"total":..,"sig":..,"publicKey":..}   a payout by claim
+//   {"t":"payout","status":"channel_open"|"channel_closing"|"channel_closed","ch":..}     the connector's channel to you
 //   {"t":"last_will","active":true|false,"deadline":..,"balance":..,"payoutTo":..}  winding down / recovered
 //   {"t":"lp","ok":true|false,"reason":..,"deposited":..,"withdrawn":..,"credited":..,"shares":..,"yourShares":..}
 //   {"t":"successor","phase":"announced"|"handing-over"|"done"|"none","addr":..,"nodes":[..],"build":..,"deadline":..}
@@ -93,7 +96,9 @@ function parseTyped(msg) {
         if (!Number.isInteger(msg.tag) || msg.tag < 0 || msg.tag > 0xffffffff) return { error: 'bad tag' };
         tag = msg.tag;
       }
-      return { msg: { t: 'settle_to', address: msg.addr, tag } };
+      // channel: true asks to be paid by claims on a channel of the connector's (money.md).
+      if (msg.channel !== undefined && msg.channel !== null && typeof msg.channel !== 'boolean') return { error: 'bad channel flag' };
+      return { msg: { t: 'settle_to', address: msg.addr, tag, channel: msg.channel === true } };
     }
     case 'withdraw':
       return { msg: { t: 'withdraw' } };

@@ -34,7 +34,7 @@ test('a hanging observe/afterRound is abandoned and recorded; diag read request 
   const t0 = Date.now();
   const { ctx } = fakeCtx({ lclSeqNo: 3 });
   await runRound(ctx, { stateDir: dir, config, bridge, diagFile, timeouts: { observe: 100, after: 100 } });
-  assert.ok(Date.now() - t0 < 2000, 'round completed despite the hanging bridge');
+  assert.ok(Date.now() - t0 < 5000, 'round completed despite the hanging bridge (the suite runs its files at once; the two 100 ms timeouts are what matters)');
   const d = JSON.parse(fs.readFileSync(diagFile, 'utf8'));
   assert.equal(d.rounds.length, 1);
   assert.equal(d.last.lcl, 3);

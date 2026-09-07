@@ -256,6 +256,9 @@ async function runRound(ctx, { stateDir, config, bridge = null, logger = null, d
       results = rc.intents.map((i) => ({ id: i.id, ok: false, error: msg }));
     }
     rc.applyIntentResults(results);
+    // Saved again before the outputs go out: a payout by claim is settled by the signature that
+    // is about to be handed to the peer, and must be on record before the peer can hold it.
+    stateStore.save(stateDir, state);
     diag.phases.submit = clock() - t;
     diag.results = results;
     mark(`submit done: ${JSON.stringify(results)}`);

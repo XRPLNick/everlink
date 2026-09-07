@@ -12,7 +12,8 @@ const { makeConfig } = require('../contract/src/core/connector');
 const MASTER = 'rEverlinkMultisigAccount1234567890'; // the cluster's multisig account (mock)
 
 // `mock` and `masterAddress` let two clusters share one ledger (a predecessor and its heir).
-function createSimConnector({ nodeCount = 3, roundTimeMs = 40, config = {}, factsEvery = 1, leases = true, logger = null, mock = null, masterAddress = MASTER, fund = true } = {}) {
+// `clock` is the consensus clock and the mock ledger's (channel expiries): a test can move it.
+function createSimConnector({ nodeCount = 3, roundTimeMs = 40, config = {}, factsEvery = 1, leases = true, logger = null, mock = null, masterAddress = MASTER, fund = true, clock = null } = {}) {
   const cfg = makeConfig({ masterAddress, ...config });
   mock = mock || new MockXahau();
   if (fund) {
@@ -22,7 +23,8 @@ function createSimConnector({ nodeCount = 3, roundTimeMs = 40, config = {}, fact
 
   const bridge = new MockBridge(mock, { masterAddress, factsEvery, predecessorAddress: cfg.predecessorAddress || null });
   const handler = (ctx) => runRound(ctx, { stateDir: ctx.sim.stateDir, config: cfg, bridge, logger });
-  const cluster = new SimCluster({ nodeCount, roundTimeMs, handler });
+  const cluster = new SimCluster({ nodeCount, roundTimeMs, handler, ...(clock ? { clock } : {}) });
+  if (clock) mock.clock = clock;
 
   if (leases) {
     const now = Date.now();

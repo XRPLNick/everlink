@@ -139,8 +139,14 @@ class HotPocketPlugin extends EventEmitter {
     await this._submit(msg);
     return ack;
   }
-  async setPayoutAddress(address, tag = null) {
-    return this._submit({ t: 'settle_to', addr: address, tag });
+  // Where payouts go. With `channel: true` they come as claims on a payment channel the
+  // connector opens from its account to that address (its threshold key is the channel's key):
+  // `payout` events with status 'claim' carry the cumulative claim, which you redeem on the
+  // ledger when you like (claimRedemptionTx builds the transaction); 'channel_open',
+  // 'channel_closing' and 'channel_closed' tell you about the channel itself. Asked for each
+  // time: a settle_to without the flag goes back to Payments.
+  async setPayoutAddress(address, tag = null, { channel = false } = {}) {
+    return this._submit({ t: 'settle_to', addr: address, tag, channel: !!channel });
   }
   async withdraw() { return this._submit({ t: 'withdraw' }); }
   async getInfo() { return this._read({ t: 'info' }); }
@@ -283,4 +289,16 @@ function hotPocketClientFactory() {
   };
 }
 
-module.exports = { HotPocketPlugin, hotPocketClientFactory, signClaim, signBind };
+// The transaction that redeems a claim payout on the ledger, for you to sign with your own
+// account and submit: a PaymentChannelClaim by the channel's destination for the cumulative
+// amount the connector signed. `account` is your Xahau address (the channel's destination);
+// the rest is the `payout` event with status 'claim' (`ch`, `total`, `sig`, `publicKey`).
+// Add tfClose (Flags 0x00020000) to close the channel at once and return the rest to the
+// connector, which it will thank you for at a wind-down.
+function claimRedemptionTx({ account, ch, total, sig, publicKey, close = false }) {
+  const tx = { TransactionType: 'PaymentChannelClaim', Account: account, Channel: ch, Balance: String(total), Amount: String(total), Signature: String(sig).toUpperCase(), PublicKey: publicKey };
+  if (close) tx.Flags = 0x00020000;
+  return tx;
+}
+
+module.exports = { HotPocketPlugin, hotPocketClientFactory, signClaim, signBind, claimRedemptionTx };

@@ -106,7 +106,15 @@ cluster to vote on facts and to collect signatures for multisigned transactions.
 destination redeems signed claims against it. Everlink's inbound funding mechanism.
 
 **Payout** — A multisigned `Payment` from the master account to a peer's registered address,
-made when the peer's balance reaches the payout threshold or on `withdraw`.
+made when the peer's balance reaches the payout threshold or on `withdraw` — or, for a peer
+that asked (`settle_to` with `channel: true`), a claim on an outbound channel.
+
+**Outbound channel** — A payment channel from the master account to a peer's address whose
+`PublicKey` is the cluster's threshold key: the cluster pays that peer by signing claims on it
+(a quorum of the nodes signs each one), instant and without a transaction; the peer redeems
+on the ledger when it likes. Opened on the first payout, topped up as it is used, closed when
+idle, orphaned, under a retired key, or at the end. What it holds beyond the claims signed is
+the pool's.
 
 **Peer** — Anyone connected to the connector with a HotPocket key: payer, receiver or both.
 

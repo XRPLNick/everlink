@@ -93,11 +93,29 @@ Resolves with the connector's answer: `{ ok: true, credited, balance }` or
 The promise resolves when the ack arrives, typically one round after submission; there is no
 timeout, so wrap it if the cluster might be unreachable. Also emitted as a `claim_ack` event.
 
-### `await plugin.setPayoutAddress(address, tag = null)`
+### `await plugin.setPayoutAddress(address, tag = null, { channel = false } = {})`
 
 Tells the connector where to send your payouts: a Xahau classic address and an optional
 destination tag. Resolves when the input is accepted by the node (not when the round has run);
 the connector's `ack` arrives as an `ack` event.
+
+With `channel: true` you ask to be paid by **claims** on a payment channel the connector opens
+from its account to that address, instead of by Payments ([money.md](money.md#paying-out-by-claim-the-connectors-own-channels)):
+instant, no fee for the connector, and yours to redeem on the ledger when you like. `payout`
+events with status `claim` carry the cumulative claim (`ch`, `total`, `sig`, `publicKey`);
+`channel_open`, `channel_closing` and `channel_closed` tell you about the channel itself, and
+`channel_refused` that the connector gave up opening one to your address. Asked for each time:
+a `setPayoutAddress` without the flag goes back to Payments and closes the channel. **Redeem
+what you hold before an expiry you are told about, and before you change address or tag.**
+
+### `claimRedemptionTx({ account, ch, total, sig, publicKey, close = false }) → tx`
+
+The transaction that redeems a claim payout on the ledger, for you to sign with your own
+account and submit with any XRPL client: a `PaymentChannelClaim` by the channel's destination
+(`account`, your address) for the cumulative `total` the connector signed, with its `sig` and
+`publicKey` — the fields of the `payout` event with status `claim`. Each claim covers all
+before it, so redeem the latest. `close: true` adds `tfClose`, which closes the channel at once
+and returns the rest to the connector.
 
 ### `await plugin.withdraw()`
 
@@ -150,6 +168,7 @@ The `pool` read request: `poolValue`, `liquidValue`, `totalShares`, `ownShares`,
 |---|---|---|
 | `connect` / `disconnect` | — | Connection state changed by your own calls. |
 | `payout` | `{ status: 'submitted' \| 'validated' \| 'failed', amt, tx?, reason?, retryAfterRounds?, lastWill? }` | The connector reports on a payout to you. `lastWill: true` marks a payout made by the connector's last will. |
+| `payout` | `{ status: 'claim', amt, ch, total, sig, publicKey }` and `{ status: 'channel_open' \| 'channel_closing' \| 'channel_closed' \| 'channel_refused', ch?, … }` | A payout by claim on the connector's channel to you (`claimRedemptionTx` turns it into the redeeming transaction), and the channel's life: opened; closing — `why`, `settleDelay` and the `unredeemed` drops you must redeem before the expiry; gone; or never to be opened. |
 | `claim_ack` | `{ ch, amt, ok, credited?, balance?, reason?, … }` | Result of a claim (also resolves the `sendClaim` promise). |
 | `last_will` | `{ active, deadline, balance?, payoutTo?, payoutSource?, hint?, heir? }` | The connector is winding down (`active: true`: its hosting ends at `deadline` and your balance is being paid to `payoutTo`; with an heir named, a homeless balance goes to `heir`) or has recovered (`active: false`). See [money.md](money.md#if-the-cluster-dies-the-last-will). |
 | `successor` | `{ phase, addr?, nodes?, build?, deadline?, announced? }` | The connector has an heir (`announced`: it keeps working until `deadline`; withdraw before then if you do not want to follow), is handing over (`handing-over`: your balance is going to the heir under your key), is done, or the name was withdrawn (`none`). Reconnect to the heir's `nodes` with the same keys; nothing else is needed. See [money.md](money.md#succession-the-heir). |

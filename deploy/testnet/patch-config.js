@@ -52,6 +52,14 @@ if (NETWORK === 'mainnet') {
   cfg.connector.evrTopUpMinEvr = '1';
   // A small pool while this is new: 20 XAH of pool value at most, unless EVERLINK_LP_CAP says otherwise.
   if (process.env.EVERLINK_LP_CAP === undefined || process.env.EVERLINK_LP_CAP === '') cfg.connector.lpMaxPoolDrops = '20000000';
+  // Channels of the cluster's own (docs/money.md, "Paying out by claim"): small on a small
+  // account — 2 XAH steps, three at once; EVERLINK_OUT_CHANNEL (drops) sets the step, 0 turns them off.
+  cfg.connector.outChannelDrops = '2000000';
+  cfg.connector.maxOutChannels = 3;
+}
+if (process.env.EVERLINK_OUT_CHANNEL !== undefined && process.env.EVERLINK_OUT_CHANNEL !== '') {
+  if (!/^\d+$/.test(process.env.EVERLINK_OUT_CHANNEL)) throw new Error(`EVERLINK_OUT_CHANNEL is not a number of drops: ${process.env.EVERLINK_OUT_CHANNEL}`);
+  cfg.connector.outChannelDrops = process.env.EVERLINK_OUT_CHANNEL;
 }
 fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n');
 console.log(`wrote ${cfgPath}`);

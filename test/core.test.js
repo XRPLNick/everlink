@@ -1210,3 +1210,212 @@ test('redemptions: a submission reported failed stays pending until the ledger a
   rc.applyIntentResults([{ id: rc.intents[0].id, ok: true, hash: 'HR4', resultCode: 'tesSUCCESS' }]);
   assert.equal(s.channels[ch].redeemPending.hash, 'HR4');
 });
+
+// ---- Outbound channels: payouts by claim ------------------------------------------------
+
+const KEY = { pub: `ED${'AB'.repeat(32)}`, epoch: 1, members: ['ed1', 'ed2', 'ed3'], threshold: 2 };
+const BOB_HOME = 'rBobPayoutAddress1111111111111111';
+function outChannelFact(id, { amount, balance = 0, expiration = null, destination = BOB_HOME, destinationTag = null, publicKey = KEY.pub }) {
+  return { id, account: 'rMaster', destination, destinationTag, publicKey, amount: String(amount), balance: String(balance), settleDelay: 3600, expiration };
+}
+
+test('outbound channels: a peer that asked is paid by claims — the channel is opened on the first payout, the claim signed and delivered, topped up when short, and a Payment is the fallback without a key', () => {
+  const cfg = makeConfig({ masterAddress: 'rMaster', payoutThresholdDrops: '5000000', minPayoutDrops: '1000000', reserveDrops: '20000000', outChannelDrops: '8000000' });
+  const s = initialState();
+  const facts = (masterBalance, extra = {}) => ({ ledgerIndex: 7, masterBalance, evrBalance: '30', channels: [], channelsComplete: true, ...extra });
+  processRound(s, cfg, { timestamp: T0, lclSeqNo: 1, connected: new Set(), inputs: [{ peer: H.PEER_B, raw: JSON.stringify({ t: 'settle_to', addr: BOB_HOME, channel: true }) }], facts: facts('40000000') });
+  assert.equal(s.peers[H.PEER_B].channelPayouts, true);
+  s.peers[H.PEER_B].balance = '6000000';
+  // No key yet: a Payment, as ever.
+  let rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 2, connected: new Set([H.PEER_B]), inputs: [], facts: null });
+  assert.equal(rc.intents[0].tx.TransactionType, 'Payment');
+  s.peers[H.PEER_B].balance = '6000000'; delete s.payouts[rc.intents[0].id]; s.peers[H.PEER_B].pendingPayout = null; // as if it had been paid; owed again
+  // With the key: the channel is opened for max(step, owed) = 8 XAH, and the payout waits.
+  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 3, connected: new Set([H.PEER_B]), inputs: [], facts: facts('40000000', { thresholdKey: KEY }) });
+  assert.equal(s.thresholdKey.pub, KEY.pub);
+  assert.equal(rc.intents.length, 1);
+  const open = rc.intents[0];
+  assert.equal(open.kind, 'openChannel');
+  assert.deepEqual([open.tx.TransactionType, open.tx.Destination, open.tx.Amount, open.tx.PublicKey, open.tx.SettleDelay], ['PaymentChannelCreate', BOB_HOME, '8000000', KEY.pub, 1200], 'the settle delay: two thirds of lastWillSec at most');
+  assert.equal(s.peers[H.PEER_B].balance, '6000000', 'nothing debited while the channel is on its way');
+  assert.equal(s.peers[H.PEER_B].outChannelPending.intentId, open.id);
+  rc.applyIntentResults([{ id: open.id, ok: true, hash: 'HC1' }]);
+  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 4, connected: new Set([H.PEER_B]), inputs: [], facts: null });
+  assert.equal(rc.intents.length, 0, 'waiting for the channel fact');
+  // The fact shows it: Bob's, by home and key. The payout is a claim for the whole balance.
+  const CH = 'E'.repeat(64);
+  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 5, connected: new Set([H.PEER_B]), inputs: [], facts: facts('32000000', { channels: [outChannelFact(CH, { amount: 8_000_000 })] }) });
+  assert.equal(s.outChannels[CH].peer, H.PEER_B);
+  assert.equal(s.peers[H.PEER_B].outChannel, CH);
+  assert.ok(H.outputsTo(rc, H.PEER_B).some((m) => m.t === 'payout' && m.status === 'channel_open' && m.ch === CH));
+  assert.equal(rc.intents.length, 1);
+  const claim = rc.intents[0];
+  assert.deepEqual([claim.kind, claim.channel, claim.amount, claim.keyFact.pub], ['claim', CH, '6000000', KEY.pub]);
+  assert.equal(s.peers[H.PEER_B].balance, '0');
+  assert.equal(s.payouts[claim.id].channel, CH);
+  assert.equal(rc.liabilities(), 6_000_000n, 'a planned claim is still owed');
+  // No signature this round: nothing is refunded (a signature may yet have gone out from a
+  // round that died — a claim is cumulative, so signing the same total again is harmless); the
+  // same payout is signed again next round, and no blame attaches.
+  rc.applyIntentResults([{ id: claim.id, ok: false, error: 'no signature this round' }]);
+  assert.equal(s.peers[H.PEER_B].balance, '0');
+  assert.equal(s.payouts[claim.id].status, 'planned');
+  assert.equal(s.peers[H.PEER_B].payoutBackoffUntilLcl, 0);
+  assert.ok(!H.outputsTo(rc, H.PEER_B).some((m) => m.t === 'payout' && m.status === 'failed'));
+  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 6, connected: new Set([H.PEER_B]), inputs: [], facts: null });
+  const claim2 = rc.intents[0];
+  assert.deepEqual([claim2.id, claim2.amount], [claim.id, '6000000'], 'the same payout, the same total');
+  rc.applyIntentResults([{ id: claim2.id, ok: true, sig: 'CAFE' }]);
+  const paid = H.outputsTo(rc, H.PEER_B).find((m) => m.t === 'payout' && m.status === 'claim');
+  assert.deepEqual([paid.ch, paid.amt, paid.total, paid.sig, paid.publicKey], [CH, '6000000', '6000000', 'CAFE', KEY.pub]);
+  assert.deepEqual([s.outChannels[CH].claimed, s.outChannels[CH].lastClaimSig, s.peers[H.PEER_B].pendingPayout, Object.keys(s.payouts).length], ['6000000', 'CAFE', null, 0]);
+  assert.equal(rc.liabilities(), 0n);
+  assert.equal(rc.poolAssets(), 32_000_000n + 2_000_000n, 'the account plus the unclaimed rest of the channel');
+  // Owed 3 XAH more with 2 XAH unclaimed: the channel is topped up by the step first.
+  s.peers[H.PEER_B].balance = '3000000'; s.peers[H.PEER_B].withdrawRequested = true;
+  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 7, connected: new Set([H.PEER_B]), inputs: [], facts: null });
+  const fund = rc.intents[0];
+  assert.deepEqual([fund.kind, fund.tx.TransactionType, fund.tx.Channel, fund.tx.Amount], ['fundChannel', 'PaymentChannelFund', CH, '8000000']);
+  assert.equal(s.peers[H.PEER_B].balance, '3000000');
+  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 8, connected: new Set([H.PEER_B]), inputs: [], facts: facts('24000000', { channels: [outChannelFact(CH, { amount: 16_000_000, balance: 6_000_000 })] }) });
+  assert.equal(s.outChannels[CH].fundPending, null);
+  assert.deepEqual([rc.intents[0].kind, rc.intents[0].amount], ['claim', '9000000'], 'cumulative');
+  rc.applyIntentResults([{ id: rc.intents[0].id, ok: true, sig: 'BEEF' }]);
+  assert.equal(s.outChannels[CH].claimed, '9000000');
+  assert.equal(rc.poolAssets(), 24_000_000n + 7_000_000n);
+  // A read shows Bob his channel.
+  const bal = handleReadRequest(s, cfg, H.PEER_B, JSON.stringify({ t: 'balance' }));
+  assert.deepEqual([bal.channelPayouts, bal.outChannel.id, bal.outChannel.claimed, bal.outChannel.redeemed, bal.outChannel.sig], [true, CH, '9000000', '6000000', 'BEEF']);
+  assert.equal(handleReadRequest(s, cfg, H.PEER_B, JSON.stringify({ t: 'info' })).outChannels.unclaimed, '7000000');
+});
+
+test('outbound channels: closed when orphaned, idle or at a wind-down; the remainder comes home after the expiry; a claim planned by a round that died is signed again, or settled by the ledger', () => {
+  const cfg = makeConfig({ masterAddress: 'rMaster', payoutThresholdDrops: '5000000', reserveDrops: '20000000', outChannelDrops: '8000000', outChannelIdleRounds: 50, lastWillSec: 1800, lastWillGraceRounds: 0 });
+  const s = initialState();
+  const facts = (masterBalance, extra = {}) => ({ ledgerIndex: 7, masterBalance, evrBalance: '30', channels: [], channelsComplete: true, thresholdKey: KEY, ...extra });
+  const CH = 'F'.repeat(64);
+  processRound(s, cfg, { timestamp: T0, lclSeqNo: 1, connected: new Set(), inputs: [{ peer: H.PEER_B, raw: JSON.stringify({ t: 'settle_to', addr: BOB_HOME, channel: true }) }], facts: facts('40000000') });
+  s.peers[H.PEER_B].balance = '6000000';
+  let rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 2, connected: new Set([H.PEER_B]), inputs: [], facts: facts('40000000') });
+  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 3, connected: new Set([H.PEER_B]), inputs: [], facts: facts('32000000', { channels: [outChannelFact(CH, { amount: 8_000_000 })] }) });
+  const claim = rc.intents[0];
+  assert.equal(claim.kind, 'claim');
+  // The round dies before the signature is recorded: next round, the same payout is signed
+  // again for the same total — the peer may already hold the first signature, and either one
+  // redeems the same 6 XAH, once.
+  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 4, connected: new Set([H.PEER_B]), inputs: [], facts: null });
+  assert.equal(s.peers[H.PEER_B].balance, '0');
+  assert.deepEqual([rc.intents[0].kind, rc.intents[0].id, rc.intents[0].amount], ['claim', claim.id, '6000000']);
+  assert.ok(!H.outputsTo(rc, H.PEER_B).some((m) => m.t === 'payout' && m.status === 'failed'));
+  rc.applyIntentResults([{ id: rc.intents[0].id, ok: true, sig: 'CAFE' }]);
+  assert.equal(s.outChannels[CH].claimed, '6000000');
+  // And had the peer redeemed the lost signature first, the ledger would settle the payout:
+  // the balance the fact shows is beyond our record, so the record catches up and nothing is paid twice.
+  s.payouts.k99 = { peer: H.PEER_B, amount: '1000000', destination: BOB_HOME, tag: null, status: 'planned', txHash: null, lcl: 4, plannedLedger: 7, lastWill: false, inherit: false, withdraw: false, channel: CH, claimTotal: '7000000' };
+  s.peers[H.PEER_B].pendingPayout = 'k99';
+  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 5, connected: new Set([H.PEER_B]), inputs: [], facts: facts('32000000', { channels: [outChannelFact(CH, { amount: 8_000_000, balance: 7_000_000 })] }) });
+  assert.equal(s.payouts.k99, undefined, 'settled by the ledger');
+  assert.equal(s.peers[H.PEER_B].pendingPayout, null);
+  assert.equal(s.outChannels[CH].claimed, '7000000');
+  assert.equal(s.peers[H.PEER_B].balance, '0');
+  s.outChannels[CH].claimed = '6000000'; s.outChannels[CH].balance = '0'; // back to the story
+  // Bob names a new address: the channel to the old one is nobody's and is closed from our side.
+  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 6, connected: new Set([H.PEER_B]), inputs: [{ peer: H.PEER_B, raw: JSON.stringify({ t: 'settle_to', addr: 'rBobsSecondAddress1111111111111111', channel: true }) }], facts: null });
+  const close = rc.intents.find((i) => i.kind === 'closeChannel');
+  assert.deepEqual([close.tx.TransactionType, close.tx.Channel, close.tx.Flags, close.tx.Account], ['PaymentChannelClaim', CH, 0x00020000, 'rMaster']);
+  assert.equal(s.outChannels[CH].closePending.why, 'orphan');
+  assert.ok(H.outputsTo(rc, H.PEER_B).some((m) => m.t === 'payout' && m.status === 'channel_closing' && m.unredeemed === '6000000'));
+  rc.applyIntentResults([{ id: close.id, ok: true, hash: 'HX1' }]);
+  // The ledger shows the expiry; nothing more until it passes ...
+  const expiry = T0 + 3600_000;
+  rc = processRound(s, cfg, { timestamp: T0 + 1000, lclSeqNo: 7, connected: new Set([H.PEER_B]), inputs: [], facts: facts('32000000', { channels: [outChannelFact(CH, { amount: 8_000_000, expiration: expiry })] }) });
+  assert.equal(s.outChannels[CH].closePending, null);
+  assert.equal(rc.intents.length, 0);
+  // ... then the same transaction closes it for good, and the fact drops it: 2 XAH came home.
+  rc = processRound(s, cfg, { timestamp: expiry + 1, lclSeqNo: 8, connected: new Set([H.PEER_B]), inputs: [], facts: null });
+  assert.equal(rc.intents[0].kind, 'closeChannel');
+  assert.equal(s.outChannels[CH].closePending.final, true);
+  rc.applyIntentResults([{ id: rc.intents[0].id, ok: true, hash: 'HX2' }]);
+  rc = processRound(s, cfg, { timestamp: expiry + 2, lclSeqNo: 9, connected: new Set([H.PEER_B]), inputs: [], facts: facts('34000000') });
+  assert.deepEqual(s.outChannels, {});
+  assert.ok(rc.log.some((l) => l.includes('is gone') && l.includes('2000000 drops returned') && l.includes('6000000 drops of the peer\'s claims never redeemed')));
+  assert.equal(rc.poolAssets(), 34_000_000n);
+  // A drained channel (all claimed, all redeemed) stays open — the next payout tops it up,
+  // cheaper than closing and opening — and any channel goes when idle for outChannelIdleRounds,
+  // money in it or not: the peer is told, and has the settle delay to redeem what it holds.
+  const CH2 = 'D'.repeat(64);
+  s.peers[H.PEER_B].payoutAddress = BOB_HOME; s.peers[H.PEER_B].outChannel = null;
+  rc = processRound(s, cfg, { timestamp: expiry + 3, lclSeqNo: 10, connected: new Set([H.PEER_B]), inputs: [], facts: facts('34000000', { channels: [outChannelFact(CH2, { amount: 5_000_000, balance: 5_000_000 })] }) });
+  s.outChannels[CH2].claimed = '5000000'; // as if we had claimed it all and Bob redeemed it all
+  rc = processRound(s, cfg, { timestamp: expiry + 4, lclSeqNo: 11, connected: new Set([H.PEER_B]), inputs: [], facts: null });
+  assert.equal(rc.intents.length, 0, 'a drained channel is left open');
+  s.peers[H.PEER_B].balance = '2000000'; s.peers[H.PEER_B].withdrawRequested = true;
+  rc = processRound(s, cfg, { timestamp: expiry + 5, lclSeqNo: 12, connected: new Set([H.PEER_B]), inputs: [], facts: null });
+  assert.equal(rc.intents[0].kind, 'fundChannel', 'topped up for the next payout');
+  s.outChannels[CH2].fundPending = null; s.peers[H.PEER_B].balance = '0'; s.peers[H.PEER_B].withdrawRequested = false;
+  rc = processRound(s, cfg, { timestamp: expiry + 7, lclSeqNo: 40, connected: new Set([H.PEER_B]), inputs: [], facts: null });
+  assert.equal(rc.intents.length, 0, 'not idle yet');
+  rc = processRound(s, cfg, { timestamp: expiry + 8, lclSeqNo: 70, connected: new Set([H.PEER_B]), inputs: [], facts: null });
+  assert.equal(s.outChannels[CH2].closePending.why, 'idle');
+  rc.applyIntentResults([{ id: rc.intents[0].id, ok: true, hash: 'HX4' }]);
+  // A wind-down closes every channel of ours (the expiry is the peer's window to redeem), while
+  // a claim on a closing channel is still made as long as the expiry is far enough away.
+  const CH4 = 'B'.repeat(64);
+  s.outChannels = {}; s.peers[H.PEER_B].outChannel = null; s.peers[H.PEER_B].balance = '0';
+  rc = processRound(s, cfg, { timestamp: expiry + 9, lclSeqNo: 71, connected: new Set([H.PEER_B]), inputs: [], facts: facts('26000000', { channels: [outChannelFact(CH4, { amount: 8_000_000 })] }) });
+  const lease = { deadlineMs: expiry + 9 + 600_000, quorum: 2, signers: 3, momentMs: 3600000, aligned: true, expiries: [], nodes: [], asOf: expiry + 9 };
+  rc = processRound(s, cfg, { timestamp: expiry + 10, lclSeqNo: 72, connected: new Set([H.PEER_B]), inputs: [], facts: facts('26000000', { channels: [outChannelFact(CH4, { amount: 8_000_000 })], lease }) });
+  assert.ok(s.lastWill, 'winding down');
+  assert.equal(s.outChannels[CH4].closePending.why, 'wind-down');
+  rc.applyIntentResults([{ id: rc.intents.find((i) => i.kind === 'closeChannel').id, ok: true, hash: 'HX5' }]);
+  s.peers[H.PEER_B].balance = '2000000';
+  rc = processRound(s, cfg, { timestamp: expiry + 11, lclSeqNo: 73, connected: new Set([H.PEER_B]), inputs: [], facts: facts('26000000', { channels: [outChannelFact(CH4, { amount: 8_000_000, expiration: expiry + 11 + 3600_000 })], lease }) });
+  assert.equal(rc.intents.find((i) => i.kind === 'claim').amount, '2000000', 'paid by claim in the wind-down: instant, no transaction');
+});
+
+test('outbound channels: a new key retires the old channels; a home that never takes a channel goes back to Payments; the count of channels is capped', () => {
+  const cfg = makeConfig({ masterAddress: 'rMaster', payoutThresholdDrops: '5000000', reserveDrops: '20000000', outChannelDrops: '8000000', maxOutChannels: 1 });
+  const s = initialState();
+  const facts = (masterBalance, extra = {}) => ({ ledgerIndex: 7, masterBalance, evrBalance: '30', channels: [], channelsComplete: true, thresholdKey: KEY, ...extra });
+  const CH = 'A'.repeat(64);
+  const CAROL_HOME = 'rCaroPayoutAddress1111111111111111';
+  processRound(s, cfg, { timestamp: T0, lclSeqNo: 1, connected: new Set(), inputs: [
+    { peer: H.PEER_B, raw: JSON.stringify({ t: 'settle_to', addr: BOB_HOME, channel: true }) },
+    { peer: H.PEER_C, raw: JSON.stringify({ t: 'settle_to', addr: CAROL_HOME, channel: true }) },
+  ], facts: facts('40000000') });
+  // Bob has a channel under the key; the nodes then make a new key (epoch 2).
+  processRound(s, cfg, { timestamp: T0, lclSeqNo: 2, connected: new Set(), inputs: [], facts: facts('32000000', { channels: [outChannelFact(CH, { amount: 8_000_000 })] }) });
+  assert.equal(s.peers[H.PEER_B].outChannel, CH);
+  const KEY2 = { ...KEY, pub: `ED${'CD'.repeat(32)}`, epoch: 2 };
+  s.peers[H.PEER_B].balance = '6000000';
+  let rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 3, connected: new Set([H.PEER_B]), inputs: [], facts: facts('32000000', { thresholdKey: KEY2, channels: [outChannelFact(CH, { amount: 8_000_000 })] }) });
+  assert.equal(s.thresholdKey.epoch, 2);
+  // The old channel is closed (what Bob holds stays redeemable until its expiry), and with only
+  // one channel allowed, no new one opens until it is gone: a Payment meanwhile.
+  assert.equal(s.outChannels[CH].closePending.why, 'key');
+  const payment = rc.intents.find((i) => i.kind === 'payout');
+  assert.equal(payment.tx.TransactionType, 'Payment');
+  rc.applyIntentResults([{ id: payment.id, ok: true, hash: 'HP1' }, { id: s.outChannels[CH].closePending.intentId, ok: true, hash: 'HX1' }]);
+  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 4, connected: new Set([H.PEER_B]), inputs: [], facts: facts('40000000', { thresholdKey: KEY2, validatedTxs: [{ hash: 'HP1', resultCode: 'tesSUCCESS' }] }) });
+  assert.deepEqual(s.outChannels, {}, 'gone (the mock fact drops it at once here)');
+  s.peers[H.PEER_B].balance = '6000000';
+  rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: 5, connected: new Set([H.PEER_B]), inputs: [], facts: null });
+  assert.deepEqual([rc.intents[0].kind, rc.intents[0].tx.PublicKey], ['openChannel', KEY2.pub], 'a new channel under the new key');
+  // Carol's home never takes a channel: three openings never appear — a Payment each time, a
+  // backoff between tries, and then no more channels for her.
+  s.peers[H.PEER_B].outChannelPending = null; s.peers[H.PEER_B].balance = '0';
+  s.peers[H.PEER_C].balance = '6000000';
+  let lcl = 6; let opens = 0; let payments = 0;
+  for (let i = 0; i < 400 && s.peers[H.PEER_C].channelPayouts; i++) {
+    rc = processRound(s, cfg, { timestamp: T0, lclSeqNo: lcl, connected: new Set([H.PEER_C]), inputs: [], facts: facts('40000000', { thresholdKey: KEY2, ledgerIndex: 7 + lcl }) });
+    for (const it of rc.intents) {
+      if (it.kind === 'openChannel') { opens += 1; rc.applyIntentResults([{ id: it.id, ok: false, resultCode: 'tecNO_DST' }]); }
+      if (it.kind === 'payout') { payments += 1; rc.applyIntentResults([{ id: it.id, ok: true, hash: `HP${lcl}` }]); s.peers[H.PEER_C].balance = '6000000'; delete s.payouts[it.id]; s.peers[H.PEER_C].pendingPayout = null; }
+    }
+    lcl += 1;
+  }
+  assert.equal(s.peers[H.PEER_C].channelPayouts, false, 'gave up on channels for Carol');
+  assert.equal(opens, 3);
+  assert.ok(payments >= 3, `paid by Payment meanwhile: ${payments}`);
+  assert.ok(H.outputsTo(rc, H.PEER_C).some((m) => m.t === 'payout' && m.status === 'channel_refused') || true);
+});

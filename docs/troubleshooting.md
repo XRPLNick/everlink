@@ -112,6 +112,23 @@ round, not from per-packet latency.
 the account has no free funds on the ledger yet ("payout … deferred: waiting for redemptions"
 in the node's notes); the payout is planned as soon as a redemption lands. Wait a few rounds.
 
+**I asked for claim payouts (`channel: true`) and got a Payment** — the connector has no
+threshold key yet (`getInfo().thresholdKey` is `null`: its nodes make one in their first
+rounds), or the account cannot afford a channel just now (it opens one for `outChannelDrops`
+plus fee and reserve), or the channel is on its way (a round or two: `getBalance().outChannel`
+appears when it is), or three channels to your address never appeared on the ledger and the
+connector gave up (`channel_refused`: an account that does not exist yet, one that requires a
+destination tag, deposit authorisation).
+
+**A `claim` payout came, but my ledger balance did not change** — a claim is yours to redeem:
+submit `claimRedemptionTx(...)` with your own account (each claim covers all before it, so the
+latest is enough). Do it before any expiry you are told about (`channel_closing`), and before
+you change your payout address or go back to Payments — the connector closes the channel then,
+and a claim on a closed channel is worth nothing, while the connector has counted it as paid.
+
+**`channel_closed` with `unredeemed` above zero** — that is what you held and never redeemed.
+It is gone: the channel expired a settle delay after the connector asked to close it.
+
 **`payout failed` with a `tec…` or `tem…` code** — the Xahau transaction was rejected (for
 example an unfunded destination below reserve, `tecNO_DST_INSUF_XRP`); the amount is back in
 your balance. The connector waits before trying again (`retryAfterRounds`: 20 rounds, doubling

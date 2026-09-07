@@ -129,6 +129,46 @@ see [proof.md](proof.md).
 A withdrawal that the ledger rejects (a wrong address, an account below its reserve) is refunded
 and tried again after the backoff without a new `withdraw`; a new `settle_to` resets the backoff.
 
+## Paying out by claim: the connector's own channels
+
+Ask for it — `settle_to` with `channel: true` — and, once the cluster has its
+[threshold key](glossary.md#threshold-key), your payouts come as **claims** instead of
+Payments: the cluster opens a payment channel from its account to your address (its threshold
+key is the channel's `PublicKey`, so a claim on it needs a quorum of the nodes to sign), and
+each payout is a claim the nodes sign together for the cumulative total. No transaction, no
+fee, and nothing to wait for beyond the round that plans it: your balance is debited and the
+claim is in your hands in the same round (`payout` with status `claim`: the channel, your
+running total, the signature, the key). You redeem it on the ledger when you like, with your
+own account — a `PaymentChannelClaim` for the total, which the plugin's `claimRedemptionTx`
+builds — paying that transaction's fee yourself. Only the latest claim matters: each one
+covers everything before it.
+
+The channel is opened on your first payout, for `outChannelDrops` (2 XAH on the mainnet
+deployments; 5 XAH default) or the payout if larger, and topped up by the same step whenever
+what is unclaimed in it falls short of a payout; the payout waits the round or two the ledger
+takes and is a Payment instead if the account cannot afford a channel just then. What the
+channel holds beyond your claims is the pool's — money of the connector's held on the ledger,
+like an unredeemed claim — and comes back to the account when the channel closes. The cluster
+closes its channel to you when it has been idle for `outChannelIdleRounds` (about sixteen
+hours at three-second rounds), when you name another address or go back to Payments, when its
+key changes (a fresh key is made whenever a node is replaced; what you hold under the old one
+stays redeemable), and at a wind-down or hand-over. A close from the cluster's side does not
+take anything from you: it sets the channel's expiry a settle delay out
+(`outChannelSettleDelaySec`, 20 minutes), and you are told (`payout` with status
+`channel_closing`, with the delay and what you hold unredeemed). **Redeem what you hold
+before that expiry**, and before you change your `settle_to`: a claim on a channel that has
+closed is worth nothing, and the connector has already counted it as paid.
+
+The other way round, nothing can be paid twice. A claim is cumulative, so a round that dies
+after handing you a signature and before recording it signs the same total again next round;
+and should you redeem a signature the cluster has no record of, the channel's ledger balance
+says so at the next observation and settles the payout. A home that will not take a channel
+(an account not yet created, one requiring a destination tag or deposit authorisation) is paid
+by Payment; after three openings that never appeared the connector stops trying for that
+address and tells you (`channel_refused`). At most `maxOutChannels` channels of the
+connector's are open at once (three on the mainnet deployments), and each holds 0.2 XAH of
+the account's ledger reserve while it lives.
+
 ## Closing a channel
 
 Ask Xahau to close (`PaymentChannelClaim` with `tfClose` from your side). The connector, as the
@@ -320,7 +360,8 @@ the mainnet clusters was the deployer's few XAH. Anyone can add to it — and be
 by turning balance into **shares of the pool**, and back.
 
 **The pool** is the connector's own money: what its account holds on the ledger, plus what
-its unredeemed claims will bring in, **less** everything it owes its peers (balances, holds,
+its unredeemed claims will bring in, plus what its own channels to peers hold beyond the claims
+it has signed on them, **less** everything it owes its peers (balances, holds,
 payouts in flight) and the ledger's own reserve for the account (the smaller of `reserveDrops`
 and `lastWillReserveDrops`, or the reserve the ledger was last seen to require, whichever is
 higher). EVR bought for hosting is not counted: it is spent, not held. `pool` (a read request)

@@ -28,6 +28,7 @@ const fs = require('fs');
 const path = require('path');
 const { majority, strictMajority, digest } = require('./npl-vote');
 const { ThresholdKey } = require('./threshold-key');
+const { signingData: claimSigningData } = require('../core/claims');
 const { intentIdFromMemos, inheritedPeerFromMemos } = require('../core/connector');
 
 const TIMEOUT_MS = 6000;
@@ -166,6 +167,8 @@ class XahauBridge {
   _hasLedgerWork(state, lcl = 0) {
     return Object.keys(state.payouts).length > 0
       || Object.values(state.channels).some((c) => c.redeemPending || c.closePending)
+      || Object.values(state.outChannels || {}).some((c) => c.fundPending || c.closePending)
+      || Object.values(state.peers).some((p) => p.outChannelPending)
       // a renewal in flight, or one just made whose new expiry the lease fact has yet to show
       || Object.values(state.leases || {}).some((l) => l && (l.pending || (l.extendedLcl && lcl - l.extendedLcl <= 2)))
       || !!state.treasury.offerPending
@@ -253,10 +256,12 @@ class XahauBridge {
       if (Number.isFinite(base) && Number.isFinite(inc) && Number.isFinite(Number(info.OwnerCount))) accountReserve = String(Math.round((base + inc * Number(info.OwnerCount)) * 1e6));
     } catch (e) { /* not this round */ }
     const objects = await acc.getAccountObjects({ type: 'payment_channel' });
+    // Every channel of the account: the ones paying in (destination) and ours paying out (source).
     const channels = objects
-      .filter((o) => o.LedgerEntryType === 'PayChannel' && o.Destination === this.master)
+      .filter((o) => o.LedgerEntryType === 'PayChannel' && (o.Destination === this.master || o.Account === this.master))
       .map((o) => ({
-        id: o.index, account: o.Account, publicKey: o.PublicKey, amount: o.Amount, balance: o.Balance || '0',
+        id: o.index, account: o.Account, destination: o.Destination, destinationTag: o.DestinationTag === undefined ? null : o.DestinationTag,
+        publicKey: o.PublicKey, amount: o.Amount, balance: o.Balance || '0',
         settleDelay: o.SettleDelay, expiration: o.Expiration ? rippleToMs(o.Expiration) : null,
       }))
       .sort((a, b) => (a.id < b.id ? -1 : 1));
@@ -323,7 +328,16 @@ class XahauBridge {
   async submit(ctx, intents, { stateDir = null } = {}) {
     const xrpl = await this._xrpl(ctx);
     const results = [];
+    // Payouts by claim: one signing exchange under the cluster's key for the round's batch. A
+    // claim the quorum did not sign this round is reported as such; the core asks again.
+    const claims = intents.filter((i) => i.kind === 'claim');
+    if (claims.length) {
+      let sigs = {};
+      try { sigs = await this.signWithKey(ctx, { thresholdKey: claims[0].keyFact }, claims.map((c) => ({ id: c.id, msg: Buffer.from(claimSigningData(c.channel, c.amount), 'hex') }))); } catch (e) { this.log(`claims lcl ${ctx.lclSeqNo}: signing failed (${String(e && e.message ? e.message : e).slice(0, 120)})`); }
+      for (const c of claims) results.push(sigs[c.id] ? { id: c.id, ok: true, sig: String(sigs[c.id]).toUpperCase() } : { id: c.id, ok: false, error: 'no signature this round' });
+    }
     for (const intent of intents) {
+      if (intent.kind === 'claim') continue;
       if (intent.kind === 'extend') { results.push(await this._extend(ctx, intent, stateDir)); continue; }
       try {
         // everpocket: decides Sequence/LastLedgerSequence by vote, collects signer
@@ -572,7 +586,8 @@ function leaseDeadline({ nodes, signerList, momentSec, baseIdx = null, nowMs, le
 // is on the ledger: found → here is its hash and result; not found after its ledger window →
 // it was never submitted and the core refunds it.
 XahauBridge.prototype._reconcile = async function reconcile(ctx, xrpl, state) {
-  const stale = Object.entries(state.payouts || {}).filter(([, p]) => (p.status === 'planned' || p.status === 'submitted') && !p.txHash && p.lcl < ctx.lclSeqNo);
+  // (payouts by claim never touch the ledger: the core settles them in their own round)
+  const stale = Object.entries(state.payouts || {}).filter(([, p]) => !p.channel && (p.status === 'planned' || p.status === 'submitted') && !p.txHash && p.lcl < ctx.lclSeqNo);
   // Redemptions and closes whose submission was never recorded, or was reported failed: the
   // same question, answered by the same lookup (a PaymentChannelClaim of ours on that channel).
   const channelIntents = new Map(); // intent id -> { channel, pending }

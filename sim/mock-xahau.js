@@ -25,6 +25,9 @@ class MockXahau {
     this.log = [];
   }
 
+  // The ledger's clock, for channel expiries (a test may set `clock`).
+  nowMs() { return this.clock ? this.clock() : Date.now(); }
+
   acct(addr) {
     if (!this.accounts.has(addr)) this.accounts.set(addr, { balance: 0n, evr: 0 });
     return this.accounts.get(addr);
@@ -55,11 +58,24 @@ class MockXahau {
     const ch = this.channels.get(id);
     ch.expiration = nowMs + ch.settleDelay * 1000;
   }
-  accountChannels(destination) {
-    return [...this.channels.values()].filter((c) => c.destination === destination).map((c) => ({
-      id: c.id, account: c.account, destination: c.destination, amount: c.amount.toString(), balance: c.balance.toString(),
+  // The channels paying `address` — and, with `both`, the ones it pays out of (account_objects
+  // lists a channel for its source and its destination alike).
+  accountChannels(address, { both = false } = {}) {
+    return [...this.channels.values()].filter((c) => c.destination === address || (both && c.account === address)).map((c) => ({
+      id: c.id, account: c.account, destination: c.destination, destinationTag: c.destinationTag === undefined ? null : c.destinationTag,
+      amount: c.amount.toString(), balance: c.balance.toString(),
       publicKey: c.publicKey, settleDelay: c.settleDelay, expiration: c.expiration,
     }));
+  }
+  // A single-signed transaction from a peer's own account (its redemption of a claim, say).
+  submitSingle(tx) {
+    const hash = crypto.createHash('sha256').update(JSON.stringify(tx)).update(String(this.ledgerIndex)).update(String(this.txByHash.size)).digest('hex').toUpperCase();
+    let resultCode = 'tesSUCCESS';
+    try { this.apply(tx); } catch (e) { resultCode = e.message; }
+    this.txByHash.set(hash, { tx, resultCode, ledgerIndex: this.ledgerIndex });
+    if (resultCode === 'tesSUCCESS' || resultCode.startsWith('tec')) this.pendingValidation.push({ hash, resultCode });
+    this.log.push({ ledgerIndex: this.ledgerIndex, type: tx.TransactionType, resultCode, hash });
+    return { hash, resultCode };
   }
 
   // The cluster's multisigned submissions. `dedupeKey` (the intent id) makes the call
@@ -95,10 +111,29 @@ class MockXahau {
         } else throw new Error('temBAD_AMOUNT');
         return;
       }
+      case 'PaymentChannelCreate': {
+        const amt = BigInt(tx.Amount);
+        if (from.balance < amt + fee + 200000n) throw new Error('tecUNFUNDED');
+        from.balance -= amt + fee;
+        const id = crypto.createHash('sha256').update(`${tx.Account}|${tx.Destination}|${this.ledgerIndex}|${this.channels.size}|${tx.Memos ? JSON.stringify(tx.Memos) : ''}`).digest('hex').toUpperCase();
+        this.channels.set(id, { id, account: tx.Account, destination: tx.Destination, destinationTag: tx.DestinationTag, amount: amt, balance: 0n, publicKey: tx.PublicKey, settleDelay: tx.SettleDelay, expiration: null });
+        return;
+      }
+      case 'PaymentChannelFund': {
+        const ch = this.channels.get(tx.Channel);
+        if (!ch) throw new Error('tecNO_ENTRY');
+        if (tx.Account !== ch.account) throw new Error('tecNO_PERMISSION');
+        const amt = BigInt(tx.Amount);
+        if (from.balance < amt + fee) throw new Error('tecUNFUNDED');
+        from.balance -= amt + fee; ch.amount += amt;
+        return;
+      }
       case 'PaymentChannelClaim': {
         const ch = this.channels.get(tx.Channel);
         if (!ch) throw new Error('tecNO_ENTRY');
         if (tx.Account !== ch.destination && tx.Account !== ch.account) throw new Error('tecNO_PERMISSION');
+        // An expired channel is closed by any transaction that touches it: the remainder goes home.
+        if (ch.expiration && ch.expiration <= this.nowMs()) { from.balance -= fee; this.acct(ch.account).balance += ch.amount - ch.balance; this.channels.delete(ch.id); return; }
         if (tx.Balance !== undefined) {
           const balance = BigInt(tx.Balance);
           const amount = BigInt(tx.Amount || tx.Balance);
@@ -117,6 +152,10 @@ class MockXahau {
         if ((Number(tx.Flags || 0) & 0x00020000) && tx.Account === ch.destination) {
           this.acct(ch.account).balance += ch.amount - ch.balance;
           this.channels.delete(ch.id);
+        } else if ((Number(tx.Flags || 0) & 0x00020000) && tx.Account === ch.account) {
+          // From the source: at once when drained, else the expiry is set a settle delay out.
+          if (ch.balance === ch.amount) this.channels.delete(ch.id);
+          else if (!ch.expiration) ch.expiration = this.nowMs() + ch.settleDelay * 1000;
         }
         return;
       }
