@@ -16,6 +16,10 @@
 // her channel afterwards. With EVERLINK_BOB_CHANNEL=1 Bob asks to be paid by claims instead:
 // the cluster opens a channel to his address under its threshold key, hands him a signed claim,
 // and the script redeems it with Bob's own account (docs/money.md, "Paying out by claim").
+// With EVERLINK_BOB_CLUSTER=<path to another cluster's cluster.json> Bob connects to that
+// cluster instead, so the payment crosses two clusters that are each other's peers
+// (docs/peering.md): Alice's cluster looks Bob's up by its account's Domain, opens a channel
+// to it, and pays for each packet with a claim; both clusters' books are printed afterwards.
 // Reads tenant.<net>.json, peers.<net>.json (mainnet, identities are persisted there) and
 // contract/dist/cluster.json. Writes out/stream-trace.txt and .json.
 
@@ -25,6 +29,7 @@ const HotPocket = require('hotpocket-js-client');
 const { createConnection, createServer } = require('ilp-protocol-stream');
 const { HotPocketPlugin, hotPocketClientFactory, claimRedemptionTx } = require(path.join(__dirname, '..', '..', 'plugin', 'src'));
 const BOB_CHANNEL = /^(1|true|yes)$/i.test(process.env.EVERLINK_BOB_CHANNEL || '');
+const BOB_CLUSTER = process.env.EVERLINK_BOB_CLUSTER ? path.resolve(process.env.EVERLINK_BOB_CLUSTER) : null;
 const { Tracer } = require('./trace-lib');
 const L = require('./lib');
 
@@ -32,6 +37,8 @@ const net = (process.env.EV_NETWORK || 'testnet').toLowerCase();
 const tenant = JSON.parse(fs.readFileSync(path.join(__dirname, `tenant.${net}.json`), 'utf8'));
 const cluster = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'contract', 'dist', 'cluster.json'), 'utf8'));
 const nodes = cluster.nodes.filter((n) => n.domain && n.userPort);
+const bobNodes = BOB_CLUSTER ? JSON.parse(fs.readFileSync(BOB_CLUSTER, 'utf8')).nodes.filter((n) => n.domain && n.userPort) : nodes;
+if (!bobNodes.length) throw new Error(`no nodes with a domain and user port in ${BOB_CLUSTER || 'cluster.json'}`);
 const AMOUNT = BigInt(process.argv[2] || '1000000');
 const XAH = (d) => `${(Number(d) / 1e6).toFixed(6)} XAH`;
 const { say, sleep } = L;
@@ -43,7 +50,7 @@ async function writeTrace() {
   await tracer.analyse();
   const head = [
     `ILP/STREAM packet trace through the Everlink cluster on Xahau ${net}, ${new Date().toISOString()}`,
-    `cluster account ${tenant.address}; nodes ${nodes.map((n) => `${n.domain}:${n.userPort}`).join(', ')}`,
+    `cluster account ${tenant.address}; nodes ${nodes.map((n) => `${n.domain}:${n.userPort}`).join(', ')}${BOB_CLUSTER ? `; Bob at another cluster: ${bobNodes.map((n) => `${n.domain}:${n.userPort}`).join(', ')}` : ''}`,
     'Every line is a real ILP packet (RFC 27) as seen by the two peers\' plugins, with the STREAM frames inside decrypted (RFC 29).',
     '',
   ].join('\n');
@@ -87,11 +94,22 @@ async function main() {
     return tracer.wrap(plugin, name);
   };
   const bobPayouts = [];
-  const alice = await mk(nodes[0], 'alice'); const bob = await mk(nodes[1 % nodes.length], 'bob');
+  const alice = await mk(nodes[0], 'alice'); const bob = await mk(BOB_CLUSTER ? bobNodes[0] : nodes[1 % nodes.length], 'bob');
   await alice.connect(); await bob.connect();
   const info = await alice.getInfo();
-  say('connector info:', JSON.stringify({ address: info.connectorAddress, master: info.masterAddress, feeBps: info.feeBps, rounds: info.rounds, stats: info.stats }));
-  say(`Alice's ILP address: ${info.connectorAddress}.${alice.publicKey}; Bob's: ${info.connectorAddress}.${bob.publicKey}`);
+  const infoB = BOB_CLUSTER ? await bob.getInfo() : info;
+  say('connector info:', JSON.stringify({ address: info.connectorAddress, master: info.masterAddress, feeBps: info.feeBps, rounds: info.rounds, stats: info.stats, key: info.thresholdKey && info.thresholdKey.pub, domain: info.peering && info.peering.domain }));
+  if (BOB_CLUSTER) say('Bob\'s connector:', JSON.stringify({ address: infoB.connectorAddress, master: infoB.masterAddress, feeBps: infoB.feeBps, rounds: infoB.rounds, key: infoB.thresholdKey && infoB.thresholdKey.pub, domain: infoB.peering && infoB.peering.domain }));
+  say(`Alice's ILP address: ${info.connectorAddress}.${alice.publicKey}; Bob's: ${infoB.connectorAddress}.${bob.publicKey}`);
+  if (BOB_CLUSTER && !(info.peering && info.peering.domain && infoB.peering && infoB.peering.domain)) say('NOTE: a cluster has not published its Domain yet (no key, or the AccountSet still to land): the first packets will be rejected T01 until it has');
+  const books = async (label) => {
+    for (const [name, plugin] of [['Alice\'s cluster', alice], ['Bob\'s cluster', bob]]) {
+      const pe = (await plugin.getInfo()).peering;
+      for (const n of (pe && pe.neighbours) || []) say(`${label} ${name} sees neighbour ${n.account}: ${n.present ? 'present' : 'absent'}; theirs here ${XAH(n.theirBalanceHere)}; ours there usable ${XAH(n.oursThere.balance)}, held ${XAH(n.oursThere.held)}, spent ${XAH(n.oursThere.spent)}, signed ${XAH(n.oursThere.claimed)}, unearned ${XAH(n.oursThere.unearned)}${n.oursThere.writtenDown !== '0' ? `, written down ${XAH(n.oursThere.writtenDown)}` : ''}; channel ${n.channel ? `${n.channel.id.slice(0, 12)}… ${XAH(n.channel.amount)} funded, ${XAH(n.channel.claimed)} claimed, ${XAH(n.channel.acked)} acknowledged` : 'none'}; their word: ${n.reported ? `${XAH(n.reported.balance)} free` : 'none yet'}${n.mismatch ? `; MISMATCH ${n.mismatch}` : ''}`);
+      if (BOB_CLUSTER && !((pe && pe.neighbours) || []).length) say(`${label} ${name} has no neighbour yet`);
+    }
+  };
+  if (BOB_CLUSTER) await books('before:');
 
   // Funding: a channel of amount + 1 XAH and a claim of exactly `amount` (unless credit is left over).
   let credit = BigInt((await alice.getBalance()).balance || 0);
@@ -135,6 +153,7 @@ async function main() {
     stream.on('error', (e) => { clearTimeout(timer); reject(e); });
   });
   say(`Alice paid Bob ${XAH(stream.totalSent)} in ${Date.now() - t1} ms; Bob received ${XAH(received)}`);
+  if (BOB_CLUSTER) { await sleep(12000); await books('after:'); }
   try { await server.close(); } catch (e) { say('note: server close:', e.message); }
   try { await conn.end(); } catch (e) { say('note: connection end:', e.message); }
   await sleep(4000); // let the close packets' replies land in the trace

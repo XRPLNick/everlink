@@ -21,6 +21,12 @@
 // computed from everpocket's cluster.json (consensus state), the account's SignerList and
 // Evernode's moment clock. The core's renewals and its last will (see connector.js) run on it.
 //
+// Peering (docs/peering.md) adds, in the same phases: the Domains of accounts the core asked
+// about (other clusters' phone books), the mailboxes our neighbours keep for us — read by each
+// node from a different node of theirs, as HotPocket users, and voted in with the facts —, the
+// signing of our messages to them under the cluster's key (submit), and their carriage to the
+// neighbours' nodes (afterRound), by every node, until the neighbour acknowledges them.
+//
 // Nothing here is deterministic on its own; that is why every observation goes through a
 // vote before it is allowed to touch state, and why the core never calls this module.
 
@@ -28,7 +34,8 @@ const fs = require('fs');
 const path = require('path');
 const { majority, strictMajority, digest } = require('./npl-vote');
 const { ThresholdKey } = require('./threshold-key');
-const { signingData: claimSigningData } = require('../core/claims');
+const claims = require('../core/claims');
+const { signingData: claimSigningData } = claims;
 const { intentIdFromMemos, inheritedPeerFromMemos } = require('../core/connector');
 
 const TIMEOUT_MS = 6000;
@@ -52,6 +59,15 @@ const EXTEND_TIMEOUT_MS = 90000;
 // 45 ledgers after it. 80 is that with margin, and short enough (some five minutes) that a
 // submission which really never happened is refunded and retried inside a last will's window.
 const LEDGERS_UNTIL_LOST = 80;
+// Peering: a neighbour's node is given this long to answer a mailbox read or take a message;
+// the whole neighbour phase of an observation this long, so that a neighbour that is down never
+// costs the ledger's facts. Mainnet HotPocket user connections take a second or two.
+const NEIGHBOUR_TIMEOUT_MS = 8000;
+const NEIGHBOUR_PHASE_MS = 12000;
+const CARRY_MAX_PER_NEIGHBOUR = 50;
+const CARRY_RESEND_ROUNDS = 2;   // a node carries the same entry to a neighbour again only after this many rounds: the others carry it too, and a neighbour that takes messages but cannot be read would otherwise get every one every round
+const DOMAIN_CACHE_ROUNDS = 20;
+const CARRIED_FILE = 'everlink-carried.json'; // per node, in its cache directory: what it carried to neighbours lately  // the core asks for an account's Domain at most this often (DOMAIN_ASK_ROUNDS there)
 const NETWORK_IDS = { mainnet: 21337, testnet: 21338 };
 // evernode-js-client fetches these from GitHub (https.get without a timeout) every time a
 // context is initialised; a host without outbound HTTPS would hang the round. Same content as
@@ -166,6 +182,7 @@ class XahauBridge {
 
   _hasLedgerWork(state, lcl = 0) {
     return Object.keys(state.payouts).length > 0
+      || !!state.treasury.domainPending
       || Object.values(state.channels).some((c) => c.redeemPending || c.closePending)
       || Object.values(state.outChannels || {}).some((c) => c.fundPending || c.closePending)
       || Object.values(state.peers).some((p) => p.outChannelPending)
@@ -210,10 +227,45 @@ class XahauBridge {
     return out;
   }
 
+  // The round's facts: what the ledger says (every factsEvery rounds, or whenever something is
+  // in flight there) and what the neighbours say (every round there are any) — observed and
+  // voted apart, so that the ledger's facts agree by majority as they always did and a
+  // neighbour's page, which differs from node to node (each reads a different node of it),
+  // never keeps them from it. Each is agreed among the nodes by everpocket's vote.
   async observe(ctx, state, { stateDir = null } = {}) {
-    if (ctx.lclSeqNo % this.factsEvery !== 0 && !this._hasLedgerWork(state, ctx.lclSeqNo)) return null;
+    const ledgerDue = ctx.lclSeqNo % this.factsEvery === 0 || this._hasLedgerWork(state, ctx.lclSeqNo);
+    const peeringDue = Object.keys(state.neighbours || {}).length > 0 || Object.keys(state.domainWanted || {}).length > 0;
+    if (!ledgerDue && !peeringDue) return null;
     const r = this._contexts(ctx);
     const mark = (t) => this.log(`observe lcl ${ctx.lclSeqNo}: ${t}`);
+    const unlCount = r.hpContext.getContractUnl().length;
+    const agree = async (name, local) => {
+      const votes = await r.voteContext.vote(`${name}-${ctx.lclSeqNo}`, [local], new this.evp.AllVoteElector(unlCount, TIMEOUT_MS));
+      mark(`${name}: votes ${votes.length}/${unlCount}`);
+      return majority(votes.map((v) => ({ sender: v.sender.publicKey, data: v.data })));
+    };
+    const [ledger, peering] = await Promise.all([
+      ledgerDue ? this._observeLedger(ctx, state, stateDir, mark).then((local) => agree('everlink-facts', local)) : Promise.resolve(null),
+      peeringDue ? this._observePeering(ctx, state, mark).then((local) => agree('everlink-peering', local)) : Promise.resolve(null),
+    ]);
+    if (ledgerDue && !ledger) throw new Error('no facts agreed this round');
+    return { ...(ledger || {}), ...(peering || {}) };
+  }
+
+  // What the neighbours say, under its own budget: the Domains the core asked about, and every
+  // neighbour's mailbox page for us — signed by its key, verified here before it is proposed.
+  async _observePeering(ctx, state, mark) {
+    const local = {};
+    try {
+      const xrplIfWanted = Object.keys(state.domainWanted || {}).length ? await this._xrpl(ctx) : null;
+      const peering = await Promise.race([this._observeNeighbours(ctx, xrplIfWanted, state), new Promise((resolve) => setTimeout(() => resolve({ timedOut: true }), NEIGHBOUR_PHASE_MS))]);
+      if (peering.timedOut) mark('neighbours: phase abandoned at its budget');
+      else { if (peering.domains) local.domains = peering.domains; if (peering.mailboxes) local.mailboxes = peering.mailboxes; }
+    } catch (e) { mark(`neighbours unavailable: ${String(e && e.message ? e.message : e).slice(0, 160)}`); }
+    return local;
+  }
+
+  async _observeLedger(ctx, state, stateDir, mark) {
     mark('xrpl init');
     const xrpl = await this._xrpl(ctx);
     const acc = xrpl.xrplAcc;
@@ -295,6 +347,11 @@ class XahauBridge {
       channels, channelsComplete: true, validatedTxs, failedTxs, lease, leaseNote, clock, reconciled,
     };
     if (accountReserve !== null) local.accountReserve = accountReserve;
+    // Peering: our own Domain and endpoints, for the core to publish and check (the neighbours
+    // themselves are observed apart, under their own budget).
+    local.ownDomain = info.Domain ? Buffer.from(String(info.Domain), 'hex').toString('utf8') : null;
+    const endpoints = this._endpoints(stateDir);
+    if (endpoints.length) local.endpoints = endpoints;
     // The cluster's key: generated by the nodes among themselves when there is none (or the
     // set of nodes changed), and voted in with the rest of the facts once everyone holds it.
     if (this.keyDir) {
@@ -304,15 +361,8 @@ class XahauBridge {
       } catch (e) { mark(`threshold key unavailable: ${String(e && e.message ? e.message : e).slice(0, 160)}`); }
     }
     if (inherited) { local.inherited = inherited; local.inheritedScannedTo = inheritedScannedTo; }
-
-    // --- agree ---
     mark(`queried: ledger ${local.ledgerIndex}, balance ${local.masterBalance}, ${channels.length} channels, hosting ${lease ? `${Math.round((lease.deadlineMs - ctx.timestamp) / 60000)} min for ${lease.quorum} of ${lease.signers}` : 'unknown'}; voting`);
-    const unlCount = r.hpContext.getContractUnl().length;
-    const votes = await r.voteContext.vote(`everlink-facts-${ctx.lclSeqNo}`, [local], new this.evp.AllVoteElector(unlCount, TIMEOUT_MS));
-    mark(`votes: ${votes.length}/${unlCount}`);
-    const agreed = majority(votes.map((v) => ({ sender: v.sender.publicKey, data: v.data })));
-    if (!agreed) throw new Error('no facts agreed this round');
-    return agreed;
+    return local;
   }
 
   // Xahau transactions carry the network id; multisigned ones have an empty SigningPubKey.
@@ -328,16 +378,25 @@ class XahauBridge {
   async submit(ctx, intents, { stateDir = null } = {}) {
     const xrpl = await this._xrpl(ctx);
     const results = [];
-    // Payouts by claim: one signing exchange under the cluster's key for the round's batch. A
-    // claim the quorum did not sign this round is reported as such; the core asks again.
+    // Payouts by claim, and messages to neighbours: one signing exchange under the cluster's key
+    // for the round's batch. What the quorum did not sign this round is reported as such; the
+    // core asks again.
     const claims = intents.filter((i) => i.kind === 'claim');
-    if (claims.length) {
+    const signs = intents.filter((i) => i.kind === 'sign');
+    if (claims.length || signs.length) {
       let sigs = {};
-      try { sigs = await this.signWithKey(ctx, { thresholdKey: claims[0].keyFact }, claims.map((c) => ({ id: c.id, msg: Buffer.from(claimSigningData(c.channel, c.amount), 'hex') }))); } catch (e) { this.log(`claims lcl ${ctx.lclSeqNo}: signing failed (${String(e && e.message ? e.message : e).slice(0, 120)})`); }
+      const batch = claims.map((c) => ({ id: c.id, msg: Buffer.from(claimSigningData(c.channel, c.amount), 'hex') }))
+        .concat(signs.flatMap((sg) => sg.messages.map((mm) => ({ id: `${sg.id}:${mm.id}`, msg: Buffer.from(mm.msg, 'hex') }))));
+      try { sigs = await this.signWithKey(ctx, { thresholdKey: (claims[0] || signs[0]).keyFact }, batch); } catch (e) { this.log(`signing lcl ${ctx.lclSeqNo}: failed (${String(e && e.message ? e.message : e).slice(0, 120)})`); }
       for (const c of claims) results.push(sigs[c.id] ? { id: c.id, ok: true, sig: String(sigs[c.id]).toUpperCase() } : { id: c.id, ok: false, error: 'no signature this round' });
+      for (const sg of signs) {
+        const got = {}; let all = true;
+        for (const mm of sg.messages) { const sgn = sigs[`${sg.id}:${mm.id}`]; if (sgn) got[mm.id] = String(sgn).toUpperCase(); else all = false; }
+        results.push(all ? { id: sg.id, ok: true, sigs: got } : { id: sg.id, ok: false, error: 'no signature this round' });
+      }
     }
     for (const intent of intents) {
-      if (intent.kind === 'claim') continue;
+      if (intent.kind === 'claim' || intent.kind === 'sign') continue;
       if (intent.kind === 'extend') { results.push(await this._extend(ctx, intent, stateDir)); continue; }
       try {
         // everpocket: decides Sequence/LastLedgerSequence by vote, collects signer
@@ -424,9 +483,13 @@ class XahauBridge {
     }
   }
 
-  async afterRound(ctx) {
+  async afterRound(ctx, state = null) {
     const r = this._contexts(ctx);
     try {
+      // Our signed messages to neighbours go out first (every node carries; they take each once).
+      if (state && state.outboxes && !ctx.readonly) {
+        try { await Promise.race([this._carry(ctx, state), new Promise((resolve) => setTimeout(resolve, NEIGHBOUR_PHASE_MS))]); } catch (e) { this.log(`carry lcl ${ctx.lclSeqNo}: ${String(e && e.message ? e.message : e).slice(0, 160)}`); }
+      }
       if (r.nomadContext && !ctx.readonly && ctx.lclSeqNo % this.nomadEvery === 0) {
         // prune / grow / extend — the cluster pays its own hosts from the multisig account.
         // Housekeeping, not per-packet work: every `nomadEvery` rounds is plenty.
@@ -585,6 +648,160 @@ function leaseDeadline({ nodes, signerList, momentSec, baseIdx = null, nowMs, le
 // Payment may or may not be on the ledger. Every intent carries its id in a memo, so the answer
 // is on the ledger: found → here is its hash and result; not found after its ledger window →
 // it was never submitted and the core refunds it.
+// ---- Peering: the link between two contracts (docs/peering.md) ----------------------------
+
+// Our nodes' user endpoints, from everpocket's cluster record: wss://<domain>:<userPort>, UNL
+// nodes only, sorted — what goes into our account's Domain for other clusters to find us.
+XahauBridge.prototype._endpoints = function endpoints(stateDir) {
+  try {
+    const cluster = JSON.parse(fs.readFileSync(path.join(stateDir || process.cwd(), 'cluster.json'), 'utf8'));
+    return (cluster.nodes || []).filter((n) => n.isUnl !== false && n.domain && n.userPort).map((n) => `wss://${n.domain}:${n.userPort}`).sort().slice(0, 16);
+  } catch (e) { return []; }
+};
+
+// Which of our nodes we are, in the order the core uses: to read a different node of the
+// neighbour than the others do.
+XahauBridge.prototype._nodeIndex = function nodeIndex(ctx) {
+  const members = ctx.unl.list().map((n) => n.publicKey).sort();
+  const i = members.indexOf(ctx.publicKey);
+  return i < 0 ? 0 : i;
+};
+
+// account_info's Domain for another account, decoded; null when the account has none or is not
+// there. Cached per node for a few rounds (the core never asks for one more often than that).
+XahauBridge.prototype._accountDomain = async function accountDomain(ctx, xrpl, address) {
+  if (!this._domainCache) this._domainCache = new Map();
+  const cached = this._domainCache.get(address);
+  if (cached && ctx.lclSeqNo - cached.lcl < DOMAIN_CACHE_ROUNDS) return cached.domain;
+  // No Domain (or no account) is an answer; a query that failed is none — the account stays
+  // wanted and is asked again next round, rather than taken for no cluster.
+  let domain;
+  try {
+    const Account = xrpl.xrplAcc && xrpl.xrplAcc.constructor;
+    const acc = Account && Account !== Object ? new Account(address, null, { xrplApi: xrpl.xrplApi }) : null;
+    if (acc && typeof acc.getInfo === 'function') {
+      let info = null;
+      try { info = await acc.getInfo(); } catch (e) { if (!/actNotFound|Account not found/i.test(String(e && (e.message || e.data && e.data.error || e)))) throw e; }
+      domain = info && info.Domain ? Buffer.from(String(info.Domain), 'hex').toString('utf8') : null;
+    } else if (xrpl.xrplApi && typeof xrpl.xrplApi.accountDomain === 'function') domain = await xrpl.xrplApi.accountDomain(address); // tests
+    else return undefined;
+  } catch (e) { return undefined; }
+  this._domainCache.set(address, { domain, lcl: ctx.lclSeqNo });
+  return domain;
+};
+
+// A HotPocket client to one endpoint of a neighbour, as a throwaway user; null when it cannot connect.
+XahauBridge.prototype._neighbourClient = async function neighbourClient(endpoint) {
+  const HotPocket = require('hotpocket-js-client');
+  const keys = await HotPocket.generateKeys();
+  const client = await HotPocket.createClient([endpoint], keys, { connectionTimeoutMs: NEIGHBOUR_TIMEOUT_MS });
+  const ok = await Promise.race([client.connect(), new Promise((resolve) => setTimeout(() => resolve(false), NEIGHBOUR_TIMEOUT_MS))]);
+  if (!ok) { try { await client.close(); } catch (e) { /* ignore */ } return null; }
+  return client;
+};
+
+// The Domains the core asked about, and every neighbour's mailbox for us — each node reading a
+// different node of the neighbour, in parallel, each under its own timeout.
+XahauBridge.prototype._observeNeighbours = async function observeNeighbours(ctx, xrpl, state) {
+  const out = {};
+  const wanted = Object.keys(state.domainWanted || {}).sort().slice(0, 20);
+  if (wanted.length && xrpl) {
+    const domains = {};
+    await Promise.all(wanted.map(async (a) => { const d = await this._accountDomain(ctx, xrpl, a); if (d !== undefined) domains[a] = d; }));
+    // Sorted, so that honest observations of the same accounts are the same bytes.
+    if (Object.keys(domains).length) { out.domains = {}; for (const a of Object.keys(domains).sort()) out.domains[a] = domains[a]; }
+  }
+  const neighbours = Object.entries(state.neighbours || {}).filter(([, k]) => state.peers[k] && state.peers[k].cluster && state.peers[k].cluster.endpoints && state.peers[k].cluster.endpoints.length).sort(([a], [b]) => (a < b ? -1 : 1));
+  if (neighbours.length) {
+    const mailboxes = {};
+    const me = this._nodeIndex(ctx);
+    await Promise.all(neighbours.map(async ([account, k]) => {
+      const c = state.peers[k].cluster;
+      const endpoint = c.endpoints[(ctx.lclSeqNo + me) % c.endpoints.length];
+      let client = null;
+      try {
+        client = await this._neighbourClient(endpoint);
+        if (!client) return;
+        const res = await Promise.race([client.submitContractReadRequest(JSON.stringify({ t: 'mailbox', for: this.master, after: c.mailboxSeq || 0 })), new Promise((resolve) => setTimeout(() => resolve(null), NEIGHBOUR_TIMEOUT_MS))]);
+        const page = verifiedMailboxPage(res, { owner: account, reader: this.master, publicKey: c.pub });
+        if (page) mailboxes[account] = page;
+        else if (res) this.log(`neighbour ${account} via ${endpoint}: page not signed by its key, or oversized; ignored`);
+      } catch (e) { this.log(`neighbour ${account} via ${endpoint}: ${String(e && e.message ? e.message : e).slice(0, 120)}`); }
+      finally { if (client) { try { await client.close(); } catch (e) { /* ignore */ } } }
+    }));
+    if (Object.keys(mailboxes).length) { out.mailboxes = {}; for (const a of Object.keys(mailboxes).sort()) out.mailboxes[a] = mailboxes[a]; }
+  }
+  return out;
+};
+
+// A neighbour's mailbox page as read from one of its nodes: kept only if its head and every
+// entry verify under the neighbour's key (the core checks again; this keeps a lying node's page
+// out of the vote), and only up to a size — it rides in an NPL vote.
+const MAILBOX_PAGE_MAX_BYTES = 262144;
+function verifiedMailboxPage(res, { owner, reader, publicKey }) {
+  if (!res) return null;
+  let raw = res;
+  if (Buffer.isBuffer(raw)) raw = raw.toString();
+  if (typeof raw === 'string') { if (raw.length > MAILBOX_PAGE_MAX_BYTES) return null; try { raw = JSON.parse(raw); } catch (e) { return null; } }
+  if (!raw || raw.t !== 'mailbox' || !raw.head || typeof raw.head !== 'object') return null;
+  const head = { round: raw.head.round, acked: raw.head.acked, seq: raw.head.seq, balance: raw.head.balance, held: raw.head.held, sig: raw.head.sig };
+  if (!claims.verifyMailboxHead({ ownerAccount: owner, readerAccount: reader, head, signature: head.sig, publicKey })) return null;
+  const entries = [];
+  for (const e of Array.isArray(raw.entries) ? raw.entries.slice(0, 100) : []) {
+    if (!e || !Number.isInteger(e.seq) || !e.m || typeof e.m !== 'object') continue;
+    if (!claims.verifyMailboxEntry({ ownerAccount: owner, readerAccount: reader, seq: e.seq, m: e.m, signature: e.sig, publicKey })) continue;
+    entries.push({ seq: e.seq, m: e.m, sig: String(e.sig).toUpperCase() });
+  }
+  entries.sort((a, b) => a.seq - b.seq);
+  const page = { head, entries };
+  if (JSON.stringify(page).length > MAILBOX_PAGE_MAX_BYTES) return null;
+  return page;
+}
+
+// Our signed messages, to every neighbour with some waiting: one node of theirs per round, in
+// rotation, up to CARRY_MAX_PER_NEIGHBOUR of them; the neighbour takes each once, in order.
+XahauBridge.prototype._carry = async function carry(ctx, state) {
+  const me = this._nodeIndex(ctx);
+  // What this node carried lately: `${account}:${seq}:${id}` -> lcl. Per node, not consensus,
+  // and kept in the node's cache directory since the process lives for one round.
+  const carriedFile = this.cacheDir ? path.join(this.cacheDir, CARRIED_FILE) : null;
+  if (!this._carried) {
+    this._carried = new Map();
+    if (carriedFile) { try { for (const [k, v] of Object.entries(JSON.parse(fs.readFileSync(carriedFile, 'utf8')))) if (Number.isInteger(v)) this._carried.set(k, v); } catch (e) { /* none yet */ } }
+  }
+  const live = new Set();
+  await Promise.all(Object.entries(state.outboxes || {}).map(async ([account, ob]) => {
+    const entries = (ob.entries || []).filter((e) => {
+      if (!e.sigs || !e.sigs.env) return false;
+      const tag = `${account}:${e.seq}:${e.id}`; live.add(tag);
+      const last = this._carried.get(tag);
+      return last === undefined || ctx.lclSeqNo - last >= CARRY_RESEND_ROUNDS;
+    }).slice(0, CARRY_MAX_PER_NEIGHBOUR);
+    const k = state.neighbours && state.neighbours[account];
+    const c = k && state.peers[k] && state.peers[k].cluster;
+    if (!entries.length || !c || !c.endpoints || !c.endpoints.length) return;
+    const endpoint = c.endpoints[(ctx.lclSeqNo + me + 1) % c.endpoints.length];
+    let client = null;
+    try {
+      client = await this._neighbourClient(endpoint);
+      if (!client) return;
+      // All at once, each under its number as the input's nonce, so the neighbour's node has
+      // them in order in one round; the submission promise settles when the input is sent.
+      const lcl = typeof client.getLcl === 'function' ? await client.getLcl() : null;
+      const maxLedger = lcl && lcl.ledgerSeqNo ? lcl.ledgerSeqNo + 10 : null;
+      await Promise.race([Promise.all(entries.map(async (e) => {
+        const wire = { t: 'x', from: this.master, seq: e.seq, ack: e.ack, m: e.m, sig: e.sigs.env };
+        if (e.sigs.claim) wire.csig = e.sigs.claim;
+        await (maxLedger ? client.submitContractInput(JSON.stringify(wire), e.seq, maxLedger, false) : client.submitContractInput(JSON.stringify(wire)));
+        this._carried.set(`${account}:${e.seq}:${e.id}`, ctx.lclSeqNo);
+      })), new Promise((resolve) => setTimeout(resolve, NEIGHBOUR_TIMEOUT_MS))]);
+    } catch (e) { this.log(`carry to ${account} via ${endpoint}: ${String(e && e.message ? e.message : e).slice(0, 120)}`); }
+    finally { if (client) { try { await client.close(); } catch (e) { /* ignore */ } } }
+  }));
+  for (const tag of this._carried.keys()) if (!live.has(tag)) this._carried.delete(tag); // acknowledged, or signed afresh under a new id
+  if (carriedFile) { try { fs.writeFileSync(carriedFile, JSON.stringify(Object.fromEntries(this._carried))); } catch (e) { /* a node that cannot write it carries everything every round, which is only more of the same */ } }
+};
+
 XahauBridge.prototype._reconcile = async function reconcile(ctx, xrpl, state) {
   // (payouts by claim never touch the ledger: the core settles them in their own round)
   const stale = Object.entries(state.payouts || {}).filter(([, p]) => !p.channel && (p.status === 'planned' || p.status === 'submitted') && !p.txHash && p.lcl < ctx.lclSeqNo);

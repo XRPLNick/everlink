@@ -169,6 +169,63 @@ address and tells you (`channel_refused`). At most `maxOutChannels` channels of 
 connector's are open at once (three on the mainnet deployments), and each holds 0.2 XAH of
 the account's ledger reserve while it lives.
 
+## Peering: money at a neighbour
+
+Another cluster is a peer of this one, and pays its way the same way — but in both directions
+at once, and with no person on either side, so the rules are written down here in full
+([peering.md](peering.md) says why they are what they are). Call the two clusters A and B.
+
+**A's money at B is in A's channel.** When A first has a packet for B, it opens a payment
+channel from its account to B's — `outChannelDrops`, under its threshold key — and pays for
+each packet with a claim on it that rides in the same batch of messages as the packet, for
+the cumulative total. B credits the claim as it credits anyone's, debits the packet, forwards
+it, and redeems on the ledger at its threshold. A packet B rejects is refunded to A's balance
+at B, which the next packet spends before any new claim. The channel is topped up by the step
+when it runs short, closed when idle, at a wind-down, when A's key changes, or when the two
+books disagree, and its unclaimed remainder comes home to A's account by the ledger's rule,
+whatever B does. Nobody lends: B holds only what A signed, and A's signatures are money B
+must still redeem.
+
+**Two books.** A keeps its own record of its money at B: what it has *signed for* on its
+channels to B over the whole peering, what B has *earned* by the Fulfills A honoured, what is
+*in flight*, and what is *free* at B — the last counting a claim only once B has acknowledged
+it, though a claim on its way counts as usable, since it precedes the packet that needs it
+and B takes messages in order. B's own book of A's money is a balance and a hold, like any
+peer's, and B signs it into the head of the mailbox it keeps for A every round. A reads that
+head, and it **lowers A's record and never raises it**: lower means B kept something A
+counts — a Fulfill B honoured after A's own expiry had refunded the sender, which the window
+A shaves off a packet towards B (`clusterHopWindowMs`) makes rare, or a lie — and is written
+down as a loss; higher means nothing, since what B will not corroborate A does not spend, and
+what B says it holds beyond A's record it can only ever give back. The one thing B's word
+raises is A's record of the claims B took, up to what A signed. A claim B refuses because its
+view of the ledger lags A's is sent again a few rounds later; one B refuses for good is a
+mismatch, and A closes the channel and routes nothing more through B for a long while.
+
+**The cap.** What B holds of A's *unearned* — signed for, less earned, less written down —
+is counted by A alone and never exceeds `neighbourBalanceCapDrops`: A makes no claim that
+would take it past that. It is at once the most B's lie can be worth and the most that can be
+free and in flight at B, so it is B's throughput ceiling too. The losses written down count
+against it, and a neighbour whose losses reach the cap is done with for good: the books are
+marked mismatched, the channel closes, and nothing goes through it again. A's loss to a lying
+neighbour is therefore at most the cap, once — the honest-quorum assumption a peer makes about
+a cluster's nodes, made by a cluster about its neighbour's, to that amount.
+
+**Coming home.** When A winds down it asks each neighbour for whatever it holds of A's free
+(`withdraw`, every hundred rounds until paid); B pays it to A's account as it pays any peer
+that asks, and B's word that it paid names that fall of B's book a payment rather than a loss
+— which takes the money off the pool's count of A's money at B, and never off the cap's:
+only the ledger could vouch for it, and A does not yet scan its account for a neighbour's
+payments. A's balance at a neighbour that stays quiet is simply left there, spent by the next
+packet through it.
+
+**The pool.** Its assets gain two lines (`info.outChannels`, `info.peering`): the unclaimed
+remainders of the cluster's channels, at the ledger's word, and its money at neighbours at its
+own — signed for, less earned, kept, or paid back. Neither is liquid, so the limit on what
+providers may sell at once is untouched; and the providers bear one new bounded risk, a
+neighbour that lies, at most the cap per neighbour and `maxClusterPeers` neighbours. A cluster
+that wants none of it sets `maxClusterPeers` to `0`: it opens no channel, keeps no money
+anywhere, and still delivers for any cluster that opens a channel to it.
+
 ## Closing a channel
 
 Ask Xahau to close (`PaymentChannelClaim` with `tfClose` from your side). The connector, as the

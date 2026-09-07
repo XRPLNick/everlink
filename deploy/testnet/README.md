@@ -21,6 +21,7 @@ scripts only ever spend from the tenant account when *you* launch the deploy or 
 | `run-mainnet-demo.cmd` | Alice opens a 5 XAH channel to the cluster account, claims 3 XAH, pays Bob 1 XAH over STREAM; the cluster redeems the claim and pays Bob out with multisigned transactions; Alice then asks to close and the cluster closes the channel, returning her unspent 2 XAH | 1 XAH goes Alice -> Bob (fee 0.0025 XAH stays in the cluster account) |
 | `run-mainnet-trace.cmd` | the same payment again (2 XAH channel, 1 XAH claim, 1 XAH over STREAM) with every ILP packet recorded and decoded into `out/stream-trace.txt` / `.json`; Bob is paid out and Alice's channel closed as in the demo | 1 XAH Alice -> Bob (fee 0.0025 XAH) |
 | `run-mainnet-trace-channel.cmd` | the trace with Bob paid **by claim** (`EVERLINK_BOB_CHANNEL=1`): the cluster opens a channel to Bob's address under its threshold key, signs him a claim in the round of the payout, and the script redeems it with Bob's account; records `out/bob-claim.json`. Needs a cluster that has its key (`info.thresholdKey`) | the same 1 XAH; the cluster locks 2 XAH in its channel to Bob until it is idle (16 h) |
+| `run-mainnet-trace-cross.cmd` | the trace **across two clusters** ([peering](../../docs/peering.md)): Bob connects to another cluster whose `cluster.json` is at `deploy\testnet\other.cluster.json` (or `EVERLINK_BOB_CLUSTER`), Alice's cluster looks it up by its account's Domain, opens a channel to it and pays for each packet with a claim; both clusters' books of each other are printed before and after. Needs both clusters on this code, each with its key and its Domain published (`run-mainnet-status.cmd` shows `peering`) | the same 1 XAH; Alice's cluster locks 2 XAH in its channel to Bob's until it is idle |
 | `run-mainnet-2h.cmd` | `run-mainnet.cmd` with `EVERLINK_MOMENTS=2`: two-moment leases, so the contract's own renewals (`leaseExtendAheadMoments` 2) fall due the moment it starts — the self-funding test | lease EVR + what the cluster then spends on renewals (0.000024 EVR per host: 24 moments) |
 | `run-mainnet-2h-known-hosts.cmd` | the same, with `EVERLINK_PREFER_HOSTS` set to hosts known to form a mesh (the three of the 3 September cluster, plus a second host of one of those operators for when one is full), which are put first in `hosts.mainnet.txt` if they are active with a free slot (the ranked list follows) — used after the tenth deployment's hosts never formed a mesh | as above |
 | `run-mainnet-probe.cmd` | from this machine: TCP and WebSocket probes of every node's peer port and user port (`out/probe-peers.log`) — the first thing to run when the nodes report no peers | nothing (read-only) |
@@ -309,6 +310,20 @@ any peer may turn balance into shares of the pool and back. `patch-config.js` ca
 `0` closes the pool) and keeps the 1 XAH minimum deposit. The deployer's own float becomes the
 cluster's own shares when the first provider buys in, so it is never sold to anyone.
 `run-mainnet-status.cmd` prints the pool's value, its liquidity and the shares outstanding.
+
+### Peering: the neighbour cap
+
+Clusters from the thirteenth on peer with each other ([docs/peering.md](../../docs/peering.md)):
+each publishes its threshold key and its nodes' endpoints in its account's `Domain` (an
+`AccountSet` a few rounds after the key exists; `run-mainnet-status.cmd` shows it under
+`peering`), and opens a channel to a neighbour's account on the first packet for it, of
+`outChannelDrops` (2 XAH here). `patch-config.js` caps what a neighbour may hold of the
+cluster's money unearned at 0.2 XAH on mainnet (`neighbourBalanceCapDrops`;
+`EVERLINK_NEIGHBOUR_CAP=<drops>` sets another figure) — the most a lying neighbour could
+cost, once — and `maxClusterPeers` (4) bounds how many such channels there are. Two clusters
+that both run this code meet by themselves: a peer of one pays a peer of the other by its
+address (`g.everlink.<that cluster's account>.<key>`), and the first packet makes the two
+neighbours. The status script lists each neighbour with its books and its channel.
 
 Testnet (`wss://hooks-testnet-v3.xrpl-labs.com`) is blocked at `no-evr`: the foundation's
 `giftBetaEvr` requests are answered by hand. Devnet is not live.

@@ -56,6 +56,13 @@ if (NETWORK === 'mainnet') {
   // account — 2 XAH steps, three at once; EVERLINK_OUT_CHANNEL (drops) sets the step, 0 turns them off.
   cfg.connector.outChannelDrops = '2000000';
   cfg.connector.maxOutChannels = 3;
+  // Peering (docs/peering.md): what a neighbouring cluster may hold of ours unearned — the most
+  // its lie can cost — 0.2 XAH while this is new; EVERLINK_NEIGHBOUR_CAP (drops) overrides.
+  cfg.connector.neighbourBalanceCapDrops = '200000';
+}
+if (process.env.EVERLINK_NEIGHBOUR_CAP !== undefined && process.env.EVERLINK_NEIGHBOUR_CAP !== '') {
+  if (!/^\d+$/.test(process.env.EVERLINK_NEIGHBOUR_CAP)) throw new Error(`EVERLINK_NEIGHBOUR_CAP is not a number of drops: ${process.env.EVERLINK_NEIGHBOUR_CAP}`);
+  cfg.connector.neighbourBalanceCapDrops = process.env.EVERLINK_NEIGHBOUR_CAP;
 }
 if (process.env.EVERLINK_OUT_CHANNEL !== undefined && process.env.EVERLINK_OUT_CHANNEL !== '') {
   if (!/^\d+$/.test(process.env.EVERLINK_OUT_CHANNEL)) throw new Error(`EVERLINK_OUT_CHANNEL is not a number of drops: ${process.env.EVERLINK_OUT_CHANNEL}`);

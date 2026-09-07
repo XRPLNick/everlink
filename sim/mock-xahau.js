@@ -23,7 +23,12 @@ class MockXahau {
     this.validated = [];       // { hash, resultCode, ledgerIndex }
     this.leases = new Map();   // nodePubkey -> { host, expiresAt, evrPerMoment, momentMs }
     this.log = [];
+    // The clusters on this ledger, by account (sim/cluster.js registers them): how one cluster's
+    // nodes reach another's in the simulator — "sim://<account>" endpoints.
+    this.clusters = new Map();
   }
+  // account_info, as far as the bridges need it: the Domain field (a cluster's phone book).
+  accountInfo(addr) { const a = this.accounts.get(addr); return a ? { domain: a.domain || null, balance: a.balance.toString() } : null; }
 
   // The ledger's clock, for channel expiries (a test may set `clock`).
   nowMs() { return this.clock ? this.clock() : Date.now(); }
@@ -157,6 +162,11 @@ class MockXahau {
           if (ch.balance === ch.amount) this.channels.delete(ch.id);
           else if (!ch.expiration) ch.expiration = this.nowMs() + ch.settleDelay * 1000;
         }
+        return;
+      }
+      case 'AccountSet': {
+        if (tx.Domain !== undefined) from.domain = Buffer.from(String(tx.Domain), 'hex').toString('utf8');
+        from.balance -= fee;
         return;
       }
       case 'OfferCreate': {

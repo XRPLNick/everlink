@@ -20,9 +20,16 @@ the plugin implements, and anything that can speak to a HotPocket node can imple
   monotonic one so that packets fired in the same millisecond do not collide.
 - Every message is a JSON object with a string field `t` (type). Inputs larger than 64 KiB are
   refused with `bad size`.
-- Every peer gets an ILP address `<connector prefix>.<public key>`, e.g.
-  `g.everlink.ed7c667b…01ff3e`. Anything after a further dot (`g.everlink.<key>.<anything>`)
-  is delivered to that peer unchanged — STREAM uses that for its connection tokens.
+- Every peer gets an ILP address `<connector prefix>.<public key>`, where the prefix is
+  `<ilpAddress>.<the cluster's account>` — e.g. `g.everlink.rwGj7C…t8a8.ed7c667b…01ff3e` —
+  since the account is unique and verifiable on the ledger. Anything after a further dot
+  (`<prefix>.<key>.<anything>`) is delivered to that peer unchanged — STREAM uses that for its
+  connection tokens. A packet for `<ilpAddress>.<another account>.…` is routed to the cluster
+  with that account, if it is a neighbour of this one ([peering](#peering-another-cluster-as-a-peer));
+  ILDCP tells you your address, so a client never needs to know any of this.
+- **Another cluster is a peer too**, under its threshold key, and speaks through the same
+  messages wrapped in signed envelopes that any of its nodes may carry; the section at the end
+  says how.
 
 ## Inputs (peer → connector)
 
@@ -183,6 +190,7 @@ returns `err: read-only request sent as input`.
 | `{"t":"balance"}` | `balance` (drops available), `held` (drops in flight), `payoutAddress`, `pendingPayout` (the payout record in progress, or `null`), `lastWillTo` (`{ address, tag, source: "settle_to" \| "channel" }` — where the last will would pay you — or `null`), `inherited` (the hand-over payments from the predecessor credited to you: `tx`, `amt`), `lpShares` (your shares of the pool), `channelPayouts` (whether you asked to be paid by claim), `outChannel` (the connector's channel to your address, or `null`: `id`, `publicKey`, `amount` funded, `claimed` — the cumulative total signed for you —, `redeemed` on the ledger, `sig` — the latest claim's signature, in case you lost the output —, `expiration`, `settleDelay`) |
 | `{"t":"pool"}` | the [pool](money.md#liquidity-providers-shares-of-the-pool): `poolValue` (drops the pool is worth: ledger balance plus unredeemed claims, less what is owed and the ledger reserve), `liquidValue` (what could be paid out now beyond everything owed, keeping the operating reserve: the most a sale may turn into balance), `totalShares`, `ownShares` (the cluster's own, for the float it began with), `providerShares`, `yourShares`, `yourValue` (what they are worth now), `sellableShares` (how many of yours would sell now), `minDeposit`, `cap`, `startedLcl` (the round the pool began, or `null`), `open` (`false` once a wind-down or hand-over has begun: no deposits, no sales, a cash-out to come) |
 | `{"t":"channels"}` | the channels bound to you — `id`, `owner`, `publicKey`, `fundedAmount`, `ledgerBalance` (already redeemed on-ledger), `lastClaimAmount`, `expiration`, `settleDelay`, `redeemPending`, `closePending` |
+| `{"t":"mailbox","for":"r…","after":k}` | The mailbox this cluster keeps for the cluster with account `for` ([peering](#peering-another-cluster-as-a-peer)): `head` (`round`, `acked` — how far this cluster has taken that cluster's messages —, `seq` of the newest entry, that cluster's `balance` and `held` here, and `sig`, this cluster's key's signature over it all; `null` until the key has signed one), `entries` (up to a hundred of the signed entries with `seq` > `after` and ≤ `head.seq`, each `{ seq, m, sig }`), `known` (whether that cluster is a neighbour here). Public, like a balance read: nothing in it moves money, and everything in it is signed. |
 
 Amounts are decimal strings of drops throughout. `balance` can dip below zero by at most the
 probe credit (0.01 XAH) while a probe packet is in flight; it is never charged beyond what you
@@ -224,9 +232,14 @@ prepaid.
 | `R00` | `transfer timed out` | The forwarded packet expired without a reply. |
 | `R02` | `insufficient timeout` | Your `expiresAt` leaves less than two expiry windows. |
 | `T01` | `peer is not connected` / `peer disconnected` | The destination peer has no connection to the cluster (now, or it dropped while your packet was pending). |
+| `T01` | `no route to that cluster yet: looking it up` / `neighbour is not present` | The destination is another cluster: this one is reading its account's `Domain` for the first time (retry in a few rounds), or has not heard from it lately. |
+| `F02` | `that account is not a cluster this connector can reach` | The account in the destination has no Everlink `Domain` (checked within the last thousand rounds). |
 | `T03` | `too many packets in flight` | More than `maxPendingPerPeer` (500) of your Prepares are pending. |
+| `T03` | `too many messages waiting for the neighbour` | Five hundred messages to that cluster await its acknowledgement; it is slow or away. |
 | `T04` | `insufficient prepaid balance; send a payment-channel claim` | Amount exceeds your balance plus the 0.01 XAH probe credit. |
 | `T04` | `insufficient prepaid balance and the probe credit is used up; send a payment-channel claim` | The cluster's lifetime probe-credit budget is spent (`info.probeCredit`); fund a balance. |
+| `T04` | `no float at the neighbour yet: …` / `the float at the neighbour is being topped up` / `the cap on what the neighbour may hold of ours is reached` / `neighbour's books do not match ours (…)` | The packet's next hop is another cluster and this one cannot pay for it there right now: it is opening or funding its channel to that cluster (retry in a few rounds), the cap on what it lets that cluster hold of its money is reached (`info.peering.caps`), or the two clusters' books disagree and nothing goes through until they are reconciled ([money.md](money.md#peering-money-at-a-neighbour)). |
+| `T04` | `insufficient balance here for that cluster; a claim must precede the packet` | Sent to a neighbouring cluster whose packet outran its claim; never to a person. |
 
 Rejects generated by the *destination* (for example STREAM's `F99` on its rate probes, or `T99`
 when a server shuts down) are relayed as they are, `triggeredBy` filled in if empty. The
@@ -234,6 +247,41 @@ plugin itself produces two local rejects that never went through the cluster: `R
 from connector before expiry` (from `local.plugin`) when a reply has not arrived by the
 packet's expiry plus a 2-second grace, and `T00 plugin disconnected` for packets pending when
 you disconnect.
+
+## Peering: another cluster as a peer
+
+Another Everlink cluster is a peer of this one under its threshold key (`info.thresholdKey`,
+in HotPocket's form: `ed` + the hex of the `ED…` key), identified by its Xahau account. It is
+found by its account's `Domain` field, `everlink:<ED key>;<endpoint>,<endpoint>…` — the key
+it signs with and its nodes' user endpoints — which this cluster reads when a packet names
+the account, when a channel from the account appears under an ed25519 key, or when a message
+arrives from it. The whole of it is in [peering.md](peering.md); on the wire it is three things:
+
+- **Envelopes** — `{"t":"x","from":"r…","seq":n,"ack":k,"m":{…},"sig":"<hex>","csig":"<hex>"}`,
+  submitted as an input by *any* HotPocket user (the sender's nodes, as throwaway users; the
+  carrier is nobody). `m` is an ordinary input of the sending cluster's — `ilp`, `claim`,
+  `settle_to`, `withdraw`, `ack` — and `sig` its key's signature over `EVLX` ‖ its account ‖ `>` ‖
+  this cluster's account ‖ `seq` (8 bytes) ‖ `ack` (8 bytes) ‖ SHA-256 of `m`'s canonical JSON;
+  `csig`, present when `m` is a claim, is the claim's own signature. Taken once, in order
+  (`seq` must be the next), verified under the key the account's `Domain` names; `ack` says
+  how far the sender has read this cluster's mailbox for it, which is pruned to that. One that
+  does not verify has the account's `Domain` read again, at most once in twenty rounds. A
+  cluster's message that is not an envelope is refused (`err: a cluster speaks through signed
+  envelopes`).
+- **The mailbox** (the read request above): the answers wait there, signed, until the sender
+  acknowledges them; nothing unacknowledged is ever dropped, and a mailbox that is full
+  (`mailboxMaxEntries`) takes no new envelope of that cluster's that needs an answer until it
+  reads — the sender keeps the message and sends it again.
+- **`{"t":"ack"}`** — a bare heartbeat inside an envelope: presence, and the `ack` it carries.
+
+Both clusters keep a channel to the other's account for their own packets, claim on it with
+every packet (the claim precedes the packet in the sequence), and keep two books of the money
+each holds of the other's ([money.md](money.md#peering-money-at-a-neighbour)). `info.peering`
+shows this cluster's `domain`, `endpoints`, and `neighbours` (`account`, `key`, `endpoints`,
+`present`, `theirBalanceHere`, `oursThere` — `balance` usable there, `held`, `spent`,
+`claimed`, `paidOut`, `unearned`, `writtenDown` —, `channel` — this cluster's channel to it:
+`id`, `amount`, `claimed`, `acked` —, `reported` — its last signed word about our money there —,
+`mismatch`) and the `caps`.
 
 ## Limits and timing
 

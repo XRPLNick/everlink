@@ -1,11 +1,46 @@
 # Peering: from a hub to a network
 
-*A design, not yet built. Written on 6–7 September 2026, while the fourth mainnet cluster
-waited for its unattended renewals, and revised twice as it was written: once after a review
-of the first draft found that its money model lent, and again after a review of the second
-found four ways in which the remaining exposure was larger than it claimed. Nothing here is in the code; everything
-here is meant to be built on top of the code as it is, changing as little as possible of what
-peers already do.*
+*Written on 6–7 September 2026, while the fourth mainnet cluster waited for its unattended
+renewals, and revised twice as it was written: once after a review of the first draft found
+that its money model lent, and again after a review of the second found four ways in which the
+remaining exposure was larger than it claimed. Built on 7 September, in four stages — the
+claim-binding rule, the key, outbound channels, the link — on top of the code as it was,
+changing as little as possible of what peers already do. Where the built thing differs from
+the design as written, the section "Built" says how, and the paragraphs below say what the
+code does; the mainnet proof waits for two clusters that both run it.*
+
+## Built
+
+Everything in this note is in the code except three things: a neighbour's succession carrying
+over by itself (its `successor` notice is noted and nothing more; a neighbour that hands over
+is, for now, a neighbour that goes quiet), routes beyond direct neighbours, and a neighbour's
+payout to us being booked from the ledger (its word about a payment it made lowers the pool's
+count of our money at it, never the cap's; §"Two books"). The simulator runs two clusters on
+one mock ledger, Alice at one paying Bob at the other, with the channel opening on demand, the
+claims riding with the packets, a rejection refunding both books and the pool counting what
+is at the neighbour; the production bridge is exercised over the same two clusters through an
+in-process HotPocket client (`test/peering.test.js`, `test/xahau-bridge.test.js`), and the
+rules of the link are pinned one by one on a single core with the neighbour played by hand
+(`test/peering-rules.test.js`). Two reviews of the built code, on the day, changed it in ways
+the design had not foreseen, and those are the paragraphs below marked *built*:
+
+- The mailbox is signed per entry and per head, not as one digest, so that a page of it can be
+  served and verified whole (one signature per entry and one per neighbour per round, all in
+  the round's one signing batch), and the bridges verify a page under the neighbour's key
+  before proposing it; the ledger's facts and the neighbours' pages are voted apart, so that
+  pages, which differ from node to node, never keep the ledger's facts from their majority.
+- A cluster's own record of its money at a neighbour counts a claim only once the neighbour
+  has acknowledged it; the neighbour's signed head lowers that record and never raises it;
+  what is written down is a loss counted against the cap, and past the cap the neighbour is
+  done with. The design's "no drift is ever accepted" was too strong for one honest case — a
+  Fulfill that arrives after our own expiry — and this is the rule that bounds the dishonest
+  ones the same way.
+- A key names one cluster: an account whose Domain copies a neighbour's key is ignored once
+  that neighbour has signed anything to us, and displaces it only before.
+- A packet towards a neighbour is held for the whole of the window shaved off it, and a
+  neighbour that goes quiet keeps its packets until they expire; an outbox entry that grew
+  stale becomes a bare acknowledgement under the same number, so the sequence has no hole; a
+  mailbox that is full takes nothing that needs an answer instead of dropping one.
 
 ## Why
 
@@ -124,16 +159,22 @@ and from the key.
   B's mailbox acknowledges its number, so a node of B being unreachable for a round costs a
   round, not the packet.
 - **B → A: a mailbox, signed each round, read as a fact.** B keeps a mailbox for A in its
-  state — the Fulfill or Reject for each of A's packets, the numbers it has received, its
-  totals for A over the packets both sides have acknowledged (claimed, spent, refunded) with
-  B's round number, a `successor` notice — bounded, each entry living as long as the packet it
-  answers. After every round B's bridge signs the mailbox's digest with B's key, and any node
-  of B answers a read request with the mailbox and that signature. Every round, A's nodes
-  read it — each from a different node of B, by rotation — verify the signature, and vote what
-  they read into A's next round as a fact, the newest validly signed round winning, by the
-  same door the account balance and the lease fact use. A node of B can serve a stale
-  mailbox; it cannot invent one. A acknowledges what it has taken in its next message, and B
-  prunes by that and by expiry.
+  state — the Fulfill or Reject for each of A's packets, the acknowledgements of A's claims,
+  the status of a payment to A — and a *head* for it: B's round, how far B has taken A's
+  messages, the number of the newest entry, and A's balance and hold at B as B sees them. Each
+  entry is signed by B's key once, when it is written, and the head is signed each round A is
+  present, all in the round's one signing batch; any node of B answers a read request with the
+  head and a page of the entries after the number A names, and serves nothing the key has not
+  signed. Every round, A's nodes read it — each from a different node of B, by rotation —
+  verify the head and the entries under B's key, propose what verified, and vote it into A's
+  next round as a fact (a vote of its own, apart from the ledger's facts, which the pages —
+  different at every node — must never hold up), the newest validly signed head winning. A
+  node of B can serve a stale page; it cannot invent one, or one for another cluster, since
+  both accounts are under the signature. A acknowledges what it has taken in its next message
+  (and, if that message has waited a while, signs it again with the newer acknowledgement), and
+  B prunes by that — never otherwise: an entry unacknowledged is money on one book that would
+  be refunded on the other, so a mailbox that is full takes no new message of A's that needs
+  an answer until A reads, and A, whose own copy waits until B takes it, loses nothing.
 
 What leaves a cluster is an agreed, signed output; what enters is a signed input at one end
 and a signed, voted fact at the other. No node of either cluster can invent a message;
@@ -152,15 +193,26 @@ diagnostics are served today. The vote on what A's nodes read is reduced per fie
 order, from the votes received, under the timeout rule of the facts vote — a node that misses
 the vote takes nothing that round, as today.
 
-Two books, and no drift. A's own record of its money at B — claimed, spent, refunded — is A's,
-kept by A's core as it forwards and as B's answers arrive; every message between the two is
-numbered and acknowledged, so over the packets both have acknowledged the two records are
-equal or one of them is lying. B's totals, read with the mailbox, carry B's round, are applied
-only when newer than the last, and **never change A's record**: they corroborate it or they
-do not. Any difference is a mismatch, and on a mismatch A stops routing through B, asks for
-its balance back (below), and closes the channel; the ledger then says who was right. There is
-no such thing as a lower balance that A accepts as drift, because that acceptance is exactly
-what a lying neighbour would farm.
+Two books. A's own record of its money at B is A's, kept by A's core as it forwards and as
+B's answers arrive, in four numbers per neighbour: what it has *signed for* on its channels
+to B over the whole peering, what B has *earned* by the Fulfills A honoured, what is *in
+flight*, and what is *free* at B — the last counting a claim only once B has acknowledged it
+(a claim on its way counts as usable, since it precedes the packet that needs it and B takes
+messages in order, and no more). B's signed head, read with the mailbox, carries B's round and
+is applied only when newer than the last; its word about what it holds of A's free is compared
+with A's record once every answer up to that head is in, and **lowers A's record and never
+raises it**. Lower means B kept something A counts: a Fulfill B honoured after A's own expiry
+had refunded Alice — the one honest case, which the shave makes rare — or a lie; either is
+written down as a loss, and the losses count against the cap (below) as money B holds
+unearned. Higher means nothing: what B will not corroborate A does not spend, and what B says
+it holds beyond A's record it can only ever give back. The one thing B's word raises is the
+record of the claims B took, up to what A signed — that is B's word about A's own signature.
+A claim B refuses because its channel fact lags A's is sent again a few rounds later, for the
+channel's whole watermark (a claim is cumulative); one B refuses for good, or a loss past the
+cap, is a mismatch: A routes nothing more through B, closes the channel — the remainder comes
+home — and, for the loss, for good. *(Built as here; the design said no lower balance would
+ever be accepted, which the honest late Fulfill made impossible, and this rule bounds the
+dishonest ones the same way.)*
 
 ## Addresses
 
@@ -174,7 +226,7 @@ if we have a channel to it, and is rejected `F02` otherwise.
 
 A can forward to B only what A has paid for at B, the rule every peer lives under, and it
 pays the way every peer pays: by claim. The channel A opens to B holds A's **float** —
-`peerFloatDrops`, 2 XAH say — on the ledger, in A's channel, in A's name. Each Prepare A
+`outChannelDrops`, 2 XAH on the mainnet deployments — on the ledger, in A's channel, in A's name. Each Prepare A
 forwards carries a claim for as much of the channel as A has spent so far; the money reaches
 B's account only when B redeems, and only up to what A's key signed. A tops the channel up
 with a multisigned `PaymentChannelFund` when less than half of it is unclaimed, and opens it
@@ -189,25 +241,26 @@ returns to A's account after the settle delay by the ledger's rule, whether B is
 or lying. A neighbour that dies fast, the one case the first draft could not cover, takes
 nothing of the float. What remains exposed is smaller, and named:
 
-- **What A has signed for and B has not yet answered.** A claim is money the moment it is
-  signed: a lying B can deliver a packet, keep the claim that paid for it, and show A a Reject,
-  so that A refunds Alice and believes B still holds the money as A's balance. Every such lie
-  is bounded by what A had signed for and not yet seen answered, and A bounds that *before*
-  signing: the claims it has made beyond the totals B last corroborated never exceed
-  `neighbourBalanceCapDrops` (a quarter of the float, say). The cap is at once the most a
-  neighbour's lie can be worth and the most that can be in flight to it — the cap every
-  three rounds or so, which is the throughput ceiling of a neighbour, and the operator's to
-  set.
+- **What B holds of A's unearned.** A claim is money the moment it is signed: a lying B can
+  deliver a packet, keep the claim that paid for it, and show A a Reject, so that A refunds
+  Alice and believes B still holds the money as A's balance. What B holds of A's that it has
+  not earned — signed for, less earned by the Fulfills A honoured, less what B kept and A
+  wrote down — is counted by A alone, never by B's word, and A bounds it *before* signing: no
+  claim is made that would take it past `neighbourBalanceCapDrops` (a quarter of the float,
+  say). The cap is at once the most a neighbour's lie can be worth and the most that can be
+  free and in flight at it — the cap every three rounds or so, which is the throughput ceiling
+  of a neighbour, and the operator's to set. *(Built: the losses written down count against
+  the cap, so an honest neighbour's late Fulfill costs headroom once and not for ever; a
+  neighbour whose losses reach the cap is done with, for good.)*
 - **A's balance at B** — the refunds of packets B rejected, which B holds against A's next
-  claim. In honest operation the next packet spends it and it stays near zero; only lies make
-  it grow. Past the cap A asks B to pay it out — a `withdraw` in the outbox, B's ordinary
-  payout to A's account, an observed fact when it lands, which A's bridge books by scanning
-  its own account's incoming Payments from the few accounts it has channels to, as the heir
-  books its predecessor's hand-over today — and routes nothing more through B until it has.
-  A payout B refuses, or totals B cannot corroborate, end the peering: A closes the channel,
-  its remainder comes home, and the loss is at most the cap, once. The honest-quorum
-  assumption that peers make about a cluster's nodes, a cluster now makes about its
-  neighbour's nodes, to that amount.
+  claim. In honest operation the next packet spends it and it stays near zero. It comes home
+  when A winds down: a `withdraw` in the outbox, B's ordinary payout to A's account, asked for
+  every hundred rounds until B's head shows it paid. B's word that it paid names that fall of
+  its book a payment rather than a loss, and takes the money off the pool's count of A's money
+  at B; it never lowers the cap's count — only the ledger could vouch for it, and A's bridge
+  does not yet scan its own account's incoming Payments for a neighbour's, as the heir's does
+  for its predecessor's. The honest-quorum assumption that peers make about a cluster's nodes,
+  a cluster now makes about its neighbour's nodes, to the amount of the cap.
 - **B's unredeemed claims** — the mirror image, B's exposure to A, bounded by B's
   `redeemThresholdDrops` and backed by the channel: an owner closing a channel must wait the
   settle delay, and B accepts claims only from channels with `minSettleDelaySec` or more, as
@@ -248,22 +301,29 @@ declaration: its `Account` is A's account, and so A's identity, A's prefix and A
 multisigned `AccountSet` when the cluster starts and again when Nomad replaces a node, a
 cluster's phone book, readable by anyone from `account_info`. B sees the new channel in the
 channel fact it already votes, reads the source's account once, and, finding a `Domain` that
-names Everlink endpoints, records the channel's owner as a cluster peer with the channel's
-`PublicKey` for its key — a later channel from the same account with a new key replaces the
-key, not the peer. From then on A's messages reach B's core under A's key, and B's
+names an Everlink key and endpoints, records the account as a cluster peer under that key — a
+later `Domain` from the same account with a new key moves the record, whole, to the new key,
+packets in flight included. From then on A's messages reach B's core under A's key, and B's
 answers wait in a mailbox for A. B opens no channel in return; it opens one when it has
 something to send. A declaration from an account is as authentic as the account, and a
-cluster's channel is as authentic as its signers. A neighbour that finds an endpoint dead reads
-the cluster's `info`, which lists them, from any endpoint still alive, and the `Domain` when
-it changes.
+cluster's channel is as authentic as its signers. *(Built:)* a `Domain` is read again when an
+envelope from the account fails to verify under the key we know, when a channel of the
+account's appears under another key, and every thousand rounds regardless — at most once in
+twenty rounds per account, whoever asks; and **a key names one cluster**: an account whose
+`Domain` copies a neighbour's key is ignored once that neighbour has signed anything to us —
+an envelope, a head — and displaces it only before, since a `Domain` is cheap and anyone can
+copy a key into one, but only the cluster can sign with it, and both accounts are under every
+signature it makes.
 
 **Presence.** Three places in the core equate a peer with a HotPocket user connection, and a
 cluster peer is never connected: it submits and leaves. So a cluster peer is *present* while
-its channel is open and its mailbox was read within a few rounds — a voted fact — and is
-exempt from the sweep that refunds a disconnected peer's packets; its outputs go to its
-mailbox instead of a connection; and the limits meant for a stranger who is one person —
-`maxPendingPerPeer`, the probe credit — do not apply to a neighbour, which has prepaid by
-claim and carries the packets of many. A neighbour's limit is its channel.
+a signed word of its — an envelope, a head — arrived within `clusterPresenceRounds`; a packet
+towards it is never swept for its absence (quiet is not gone: it may still be fulfilling, and
+its answer is money on both books) but expires on its own clock, at the sender's expiry or
+the window after its own; its outputs go to its mailbox instead of a connection; and the
+limits meant for a stranger who is one person — `maxPendingPerPeer`, the probe credit — do
+not apply to a neighbour, which has prepaid by claim and carries the packets of many. A
+neighbour's limit is its channel, and the mailbox its answers wait in.
 
 **Admission.** Anyone may open a channel to a cluster and be its neighbour inbound. That costs
 the cluster a peer record, bounded by `maxPeers` and pruned by idleness like any other, and
@@ -283,13 +343,15 @@ act of the rule — idleness, a mismatch, a wind-down — not of a person, and n
 neighbour's balance is capped. Nobody chooses a cluster's neighbours; demand does, on both
 sides.
 
-A neighbour's succession carries over by itself. B's `successor` notice arrives in the mailbox
-and enters as a fact with the heir's account; A's balance at B goes to the heir under A's key
-by the hand-over that exists; A closes its channel to B — the heir is not its destination — and
-opens one to the heir when it next has a packet for it. A's own succession does the reverse in
-the notice period: A closes its channels, their remainders come home, and A's bequest carries
-them to its heir with the rest. The heir has its own key and its own account and declares
-itself afresh, as it does to every peer through ILDCP.
+A neighbour's succession is meant to carry over by itself: B's `successor` notice arrives in
+the mailbox and enters as a fact with the heir's account; A's balance at B goes to the heir
+under A's key by the hand-over that exists; A closes its channel to B — the heir is not its
+destination — and opens one to the heir when it next has a packet for it. *(Not built: the
+notice is noted and nothing more; a neighbour that hands over is, for now, one that goes
+quiet, and its channel closes when idle.)* A's own succession does the reverse in the notice
+period: A closes its channels, their remainders come home, its balances at neighbours are
+asked back, and A's bequest carries them to its heir with the rest. The heir has its own key
+and its own account and declares itself afresh, as it does to every peer through ILDCP.
 
 Closing a channel has a clock, and the clock is the fourth thing that changes. The owner of a
 channel cannot take its money back at once: its close sets an expiry one settle delay out —
@@ -373,8 +435,9 @@ there is one, the steward's naming of an heir; the note now says so.
   ledger, under their own budget, so a neighbour that does not answer costs that neighbour's
   facts for the round and never the ledger's. A vote carries the mailbox's bodies (one
   neighbour's Fulfills and Rejects for a round, kilobytes), bounded per neighbour per round;
-  what does not fit waits a round. Signing is one exchange over NPL per round for the round's
-  batch.
+  what does not fit waits a round (a page is at most a hundred entries, and a quarter of a
+  megabyte). Signing is two exchanges over NPL per round for the round's batch — every
+  message to a neighbour, every entry of every mailbox, and a head per present neighbour.
 - Liveness: a neighbour that cannot be reached gets its packets rejected (`T01`); its channel
   waits. A cluster with one node down still speaks and signs (2 of 3); with two down it can do
   neither, which is consistent.
@@ -399,7 +462,7 @@ there is one, the steward's naming of an heir; the note now says so.
 
 What would prove it: threshold signing in the simulator first, then a mainnet cluster paying
 an ordinary peer through an outbound channel, which is worth having on its own; then two
-clusters on one mock ledger in the simulator (the succession test already has that), Alice at
-one paying Bob at the other, a channel opening on demand, claims riding with packets, the
-balance cap forcing a payout, and the channel coming home through a last will; then on
-mainnet between two clusters that both run it — the heir of the present one and one more.
+clusters on one mock ledger in the simulator, Alice at one paying Bob at the other, a channel
+opening on demand, claims riding with packets, a rejection refunding both books — *done, 7
+September 2026, and the rules of the link pinned one by one besides* — then on mainnet
+between two clusters that both run it — the heir of the present one and one more.

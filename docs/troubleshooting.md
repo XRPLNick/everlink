@@ -72,6 +72,23 @@ packets accordingly.
 consensus timestamp (16 s as deployed). Use expiries of 30 s or more (STREAM's default), and
 make sure your clock is roughly right: expiry is judged against the cluster's agreed time.
 
+**`T01 no route to that cluster yet: looking it up`** — the destination names another
+cluster's account (`g.everlink.<account>.…`) that this cluster has not met: it is reading the
+account's `Domain` for its key and endpoints, which takes a round or two. STREAM retries by
+itself. **`F02 that account is not a cluster this connector can reach`** — the account has no
+Everlink `Domain` (or the lookup found none; it is tried again after a thousand rounds).
+**`T01 neighbour is not present`** — the cluster is known but has not been heard from within
+`clusterPresenceRounds`: its nodes are down, unreachable, or it has not read this cluster's
+mailbox for it lately. **`T04 no float at the neighbour yet …`** / **`… being topped up`** —
+this cluster is opening or funding its channel to that cluster, a ledger transaction away:
+retry in a few rounds. **`T04 the cap on what the neighbour may hold of ours is reached`** —
+`neighbourBalanceCapDrops` of this cluster's money is free or in flight at that cluster (or
+was kept by it); smaller packets, or wait for the ones in flight. **`T04 neighbour's books do
+not match ours (…)`** — that cluster refused a claim for good, or kept more of this cluster's
+money than the cap allows: nothing goes through it for four hundred rounds, or ever. `info`'s
+`peering.neighbours` shows each neighbour's books, channel and any mismatch
+([money.md](money.md#peering-money-at-a-neighbour)).
+
 **`R00 transfer timed out`** (from the connector) — the destination never answered before the
 outgoing expiry. Usually the receiver's data handler was slow or its connection dropped; nothing
 was charged.
@@ -233,6 +250,20 @@ predecessor's steward is not this machine's user key. `not the steward` from the
 the same. `too late: payments to the heir are in flight` on a cancel: wait a round or two and
 try again; `too late: N payment(s) have reached the heir` means the hand-over is past undoing.
 The status script prints each cluster's build, steward, heir and predecessor.
+
+**Two clusters do not find each other** — each publishes `everlink:<ED key>;<endpoints>` in
+its account's `Domain` (`info.peering.domain`; `null` until the threshold key exists, the
+endpoints are known from `cluster.json` and the `AccountSet` has landed, a few rounds after
+the key). A neighbour is looked up when a packet names its account, when a channel from it
+appears, or when its envelope arrives; `info.peering.neighbours` lists what was found, with
+`present` — false while no signed envelope or mailbox head of its has arrived within
+`clusterPresenceRounds`. Endpoints must be reachable from the other cluster's hosts
+(`wss://<domain>:<userPort>`, the same ports peers use); a neighbour whose nodes have moved is
+read again when its envelope fails to verify, when a channel of its appears under another key,
+and every thousand rounds. A mailbox head or entry that does not verify is dropped by the
+bridge before the vote and by the core after it, so a lying node of a neighbour's costs a
+round, never a fact. Each node's diagnostics (`{"t":"diag","events":200,"filter":"neighbour|carry|peering"}`)
+show the reads and carries and why they failed.
 
 The contract keeps per-node diagnostics outside consensus state and answers a read request
 `{"t":"diag","probe":true,"layers":true}` with the last rounds' timings and phases, crash

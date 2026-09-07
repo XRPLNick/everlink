@@ -36,9 +36,9 @@ redeem a claim twice — so submission reports are now voted and never believed 
 Every mainnet transaction, with hashes and signers, is laid out for independent checking in
 [docs/proof.md](docs/proof.md), with a packet-level trace of a payment through the cluster
 ([docs/proof/stream-trace.txt](docs/proof/stream-trace.txt)); the deployment transcript is in
-[deploy/testnet/README.md](deploy/testnet/README.md). 56 tests (`npm test`) cover the core, the
-simulator, the plugin with STREAM end-to-end and the production bridge; the local `hpdevkit`
-run is in `deploy/local/`.
+[deploy/testnet/README.md](deploy/testnet/README.md). 65 tests (`npm test`) cover the core, the
+simulator, the plugin with STREAM end-to-end, the production bridge and two clusters peering;
+the local `hpdevkit` run is in `deploy/local/`.
 
 ```
 npm install --ignore-scripts      # blake3 (a hotpocket-js-client dep) tries to download a native build otherwise
@@ -48,9 +48,12 @@ npm run demo                       # narrated run: pay, settle, pay the hosts
 
 **Documentation** for developers connecting a peer — getting started, the peer protocol, the
 plugin API, the money model, configuration, troubleshooting — is in [docs/](docs/README.md).
-The design for the next shape — clusters as each other's peers, a network instead of a hub,
-each cluster signing as one key and funding the other through a payment channel — is written
-down in [docs/peering.md](docs/peering.md) and §12 of the design note; nothing of it is built.
+The next shape — clusters as each other's peers, a network instead of a hub, each cluster
+signing as one key and funding the other through a payment channel — is designed in
+[docs/peering.md](docs/peering.md) and §12 of the design note, and built: two simulated
+clusters on one mock ledger carry a payment from Alice at one to Bob at the other, settling
+between themselves by claims that ride with the packets. The mainnet proof waits for two
+clusters that both run it.
 
 ## What it does
 
@@ -116,8 +119,19 @@ down in [docs/peering.md](docs/peering.md) and §12 of the design note; nothing 
   (FROST, RFC 9591 — the `@noble/curves` implementation the contract already bundles), two of
   three to sign, the public half voted into state and reported by `info`, a fresh key whenever
   the set of nodes changes. Its signatures verify as any Ed25519 signature does, so the cluster
-  can sign a Xahau payment-channel claim of its own — the first stage of
-  [peering](docs/peering.md); clusters as peers follow. Simulator only so far.
+  can sign a Xahau payment-channel claim of its own: a peer that asks is paid by claims on a
+  channel the cluster opens to its address, instant and fee-free
+  ([docs/money.md](docs/money.md#paying-out-by-claim-the-connectors-own-channels)). Simulator only so far.
+* **Clusters as each other's peers.** With the key, another cluster is a peer like anyone:
+  known by its account, whose `Domain` names its key and its nodes; funded here by a channel
+  from its account and a claim that rides with every packet; its messages in envelopes its key
+  signs and any of its nodes carries, this cluster's answers in a mailbox its key signs and
+  the neighbour's nodes read and vote in as facts. Each keeps its own book of its money at the
+  other, which the other's signed word can lower and never raise, and what a neighbour holds
+  unearned is capped — the most its lie could cost, once. Addresses carry the account
+  (`g.everlink.<account>.<key>`); a packet for another account's peers goes to that cluster.
+  Proven in the simulator, two clusters on one ledger, Alice at one paying Bob at the other
+  ([docs/peering.md](docs/peering.md)); mainnet next.
 
 ## Layout
 

@@ -394,12 +394,13 @@ test('3-node cluster: a liquidity provider buys into the pool, earns the fees, s
   await sleepRounds(cluster, 2);
 
   // The pool before anyone buys in: 50 XAH of float + 6 XAH redeemed - the redemption's fee
-  // + 3 XAH still in Carol's claim - 9 XAH owed - 3 XAH of ledger reserve = 47 XAH less a fee.
+  // + 3 XAH still in Carol's claim - 9 XAH owed - 3 XAH of ledger reserve = 47 XAH less a fee —
+  // and less the fee of the AccountSet every cluster makes once to publish its Domain (peering).
   let pool = await alice.getPool();
-  assert.equal(pool.poolValue, String(47_000_000n - FEE), JSON.stringify(pool));
+  assert.equal(pool.poolValue, String(47_000_000n - 2n * FEE), JSON.stringify(pool));
   assert.equal(pool.totalShares, '0');
   assert.equal(pool.open, true);
-  assert.equal(pool.liquidValue, String(56_000_000n - FEE - 20_000_000n - 9_000_000n), 'what could be paid out now, keeping the 20 XAH operating reserve');
+  assert.equal(pool.liquidValue, String(56_000_000n - 2n * FEE - 20_000_000n - 9_000_000n), 'what could be paid out now, keeping the 20 XAH operating reserve');
   const V0 = BigInt(pool.poolValue);
   // Alice deposits 4 XAH of her 6: the pool begins — one share per drop of the cluster's own
   // float, and 4 M shares for her. Carol's 2 XAH buy in at the same price.
@@ -597,8 +598,9 @@ test('3-node cluster: a peer paid by claims on a channel of the cluster\'s — o
   const pool = await alice.getPool();
   // 50 XAH float - 8 XAH into the channel - the fee of opening it + 15 XAH of Alice's claim
   // (redeemed: above the 10 XAH threshold, another fee) + 2.06 XAH still unclaimed in Bob's
-  // channel - Alice's 9 XAH - 3 XAH of ledger reserve ... = 45.06 XAH less two fees + the 0.06 fee earned
-  assert.equal(pool.poolValue, String(50_000_000n - 8_000_000n + 15_000_000n + 2_060_000n - 9_000_000n - 3_000_000n - 2n * FEE), JSON.stringify(pool));
+  // channel - Alice's 9 XAH - 3 XAH of ledger reserve ... = 45.06 XAH less two fees + the 0.06 fee earned,
+  // and less the fee of the cluster's Domain AccountSet.
+  assert.equal(pool.poolValue, String(50_000_000n - 8_000_000n + 15_000_000n + 2_060_000n - 9_000_000n - 3_000_000n - 3n * FEE), JSON.stringify(pool));
 
   // 2. Bob redeems on the ledger with his own account: 5.94 XAH arrive.
   const redeem = mock.submitSingle(claimRedemptionTx({ account: bobHome, ...claim }));

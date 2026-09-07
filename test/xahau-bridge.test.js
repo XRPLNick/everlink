@@ -79,6 +79,8 @@ function fakeEverpocket(mock, calls, forgotten = new Set(), { diverge = null } =
       this.hpContext = hpContext; this.voteContext = hpContext.voteContext; this.address = address;
       this.xrplApi = {
         get ledgerIndex() { return mock.ledgerIndex; },
+        // another account's Domain (the bridge's peering lookup; the real one goes through XrplAccount)
+        accountDomain: async (a) => { const i = mock.accountInfo(a); return i ? i.domain : null; },
         // rippled `tx`: the ledger's own record, whatever everpocket remembers.
         getTxnInfo: async (hash) => {
           const v = mock.validated.find((x) => x.hash === hash);
@@ -87,12 +89,12 @@ function fakeEverpocket(mock, calls, forgotten = new Set(), { diverge = null } =
         },
       };
       this.xrplAcc = {
-        getInfo: async () => ({ Balance: mock.balance(address).toString() }),
+        getInfo: async () => { const info = mock.accountInfo(address) || { balance: '0', domain: null }; return { Balance: info.balance, ...(info.domain ? { Domain: Buffer.from(info.domain, 'utf8').toString('hex').toUpperCase() } : {}) }; },
         getAccountObjects: async ({ type }) => {
           if (type === 'signer_list') return [SIGNER_LIST];
           if (type !== 'payment_channel') return [];
-          return mock.accountChannels(address).map((c) => ({
-            LedgerEntryType: 'PayChannel', index: c.id, Account: c.account, Destination: c.destination, PublicKey: c.publicKey,
+          return mock.accountChannels(address, { both: true }).map((c) => ({ // account_objects lists a channel for its source and its destination alike
+            LedgerEntryType: 'PayChannel', index: c.id, Account: c.account, Destination: c.destination, DestinationTag: c.destinationTag === null ? undefined : c.destinationTag, PublicKey: c.publicKey,
             Amount: c.amount, Balance: c.balance, SettleDelay: c.settleDelay, Expiration: c.expiration ? Math.floor((c.expiration - 946684800000) / 1000) : undefined,
           }));
         },
@@ -502,4 +504,98 @@ test('inheritance scan under a dust flood: a page-filling ledger is read whole a
   const s3 = await bridge._inherited(xrpl, st);
   assert.equal(s3.scannedTo, 6);
   assert.deepEqual(s3.inherited, []);
+});
+
+
+// ---- Peering through the production bridge ----------------------------------------------
+
+// Two clusters, each driven by its own XahauBridge over fake everpocket, on one mock ledger.
+// The HotPocket client the bridge would open to a neighbour's node is stood in for by a wrapper
+// over the other simulated cluster; everything else — Domains, mailboxes, signing, carriage,
+// the core — is the production path.
+test('XahauBridge peering: two clusters find each other by Domain, one pays the other by a signed claim, the answer comes back through the mailbox', async (t) => {
+  const { clusterPeerKey } = require('../contract/src/core/connector');
+  const A_ACCOUNT = 'rC1usterAAAAAAAAAAAAAAAAAAAAAAAAAA'; const B_ACCOUNT = 'rC1usterBBBBBBBBBBBBBBBBBBBBBBBBBB';
+  const mock = new MockXahau();
+  const clustersByEndpoint = new Map();
+  const mk = (account, tag) => {
+    mock.fund(account, 60_000_000n); mock.fundEvr(account, 25);
+    const calls = [];
+    const config = makeConfig({ masterAddress: account, feeBps: 100, minExpiryWindowMs: 300, clusterHopWindowMs: 2000, redeemThresholdDrops: '1000000', payoutThresholdDrops: '1000000', lastWillGraceRounds: 3, outChannelDrops: '3000000', neighbourBalanceCapDrops: '2000000' });
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), `everlink-peer-${tag}-`));
+    const bridge = new XahauBridge({
+      masterAddress: account, network: 'testnet', evrIssuer: config.evrIssuer, factsEvery: 1, nomadEvery: 1000,
+      nomad: { targetNodeCount: 3, lifeIncrMomentMinLimit: 2 }, evp: fakeEverpocket(mock, calls, new Set()), cacheDir,
+      keyDir: (ctx) => path.join(cacheDir, ctx.publicKey.slice(0, 12)),
+    });
+    const cluster = new SimCluster({ nodeCount: 3, roundTimeMs: 30, handler: (ctx) => runRound(ctx, { stateDir: ctx.sim.stateDir, config, bridge }) });
+    // The bridge's client to a neighbour: the other cluster, in process.
+    bridge._neighbourClient = async (endpoint) => {
+      const target = clustersByEndpoint.get(endpoint);
+      if (!target) return null;
+      const me = `ed${require('crypto').createHash('sha256').update(`${tag}|${endpoint}|${Math.random()}`).digest('hex')}`;
+      target.connectUser(me, { emit() {} });
+      return {
+        submitContractReadRequest: (text) => target.readRequest(me, text),
+        submitContractInput: (text) => { target.queueInput(me, text).catch(() => {}); return { hash: 'x' }; },
+        close: async () => target.disconnectUser(me),
+      };
+    };
+    // Three nodes with domains, so the bridge finds endpoints for the account's Domain.
+    const nodes = cluster.nodes.map((n, i) => ({ pubkey: n.publicKey, signerAddress: SIGNERS[i], isUnl: true, isQuorum: true, lifeMoments: 20, targetLifeMoments: 20, maxLifeMoments: 0, createdOnTimestamp: Date.now(), host: `rHost${i}`, name: n.publicKey, owner: 0, status: { status: 1, onLcl: 0 }, domain: `node${i}.${tag}.test`, userPort: 26201 }));
+    for (const n of cluster.nodes) fs.writeFileSync(path.join(n.stateDir, 'cluster.json'), JSON.stringify({ initialized: true, nodes, pendingNodes: [] }));
+    for (const n of nodes) clustersByEndpoint.set(`wss://${n.domain}:${n.userPort}`, cluster);
+    for (const [i, n] of cluster.nodes.entries()) mock.addLease(n.publicKey, { host: `rHost${i}`, expiresAt: Date.now() + 20 * MOMENT * 1000, evrPerMoment: 0.000001 });
+    cluster.on('error', (e) => { throw e; });
+    return { cluster, bridge, config, account };
+  };
+  const A = mk(A_ACCOUNT, 'a'); const B = mk(B_ACCOUNT, 'b');
+  t.after(async () => { await A.cluster.stop(); await B.cluster.stop(); });
+
+  const alice = new SimClient(A.cluster, edKeys()); const bob = new SimClient(B.cluster, edKeys());
+  await alice.connect(); await bob.connect();
+  const aOut = []; const bOut = [];
+  alice.on('contract_output', ({ outputs }) => outputs.forEach((o) => aOut.push(JSON.parse(o))));
+  bob.on('contract_output', ({ outputs }) => outputs.forEach((o) => bOut.push(JSON.parse(o))));
+  const aliceX = H.channelKeys(); mock.fund(aliceX.address, 20_000_000n);
+  const channel = mock.createChannel({ account: aliceX.address, destination: A_ACCOUNT, amount: 10_000_000n, publicKey: aliceX.publicKey });
+  A.cluster.start(); B.cluster.start();
+  const rounds = (n) => new Promise((resolve) => { let c = 0; const h = () => { if (++c >= n) { A.cluster.off('round', h); resolve(); } }; A.cluster.on('round', h); });
+  await rounds(4);
+  await alice.submitContractInput(H.claimInput(channel, 5_000_000, aliceX.privateKey, { peer: alice.publicKey }));
+  await bob.submitContractInput(JSON.stringify({ t: 'settle_to', addr: 'rBobPayoutAddress1111111111111111' }));
+  await rounds(3);
+  assert.equal(aOut.find((m) => m.t === 'claim_ack').ok, true);
+  const info = async (c, who) => JSON.parse(await c.readRequest(who.publicKey, JSON.stringify({ t: 'info' })));
+  let infoA = await info(A.cluster, alice); let infoB = await info(B.cluster, bob);
+  assert.ok(infoA.thresholdKey && infoB.thresholdKey);
+  // Each cluster published its Domain through the bridge's multisign: the key and three endpoints.
+  for (let i = 0; i < 30 && !(mock.accountInfo(A_ACCOUNT).domain && mock.accountInfo(B_ACCOUNT).domain); i++) await rounds(1);
+  assert.equal(mock.accountInfo(B_ACCOUNT).domain, `everlink:${infoB.thresholdKey.pub};wss://node0.b.test:26201,wss://node1.b.test:26201,wss://node2.b.test:26201`);
+  // Alice pays Bob at B, retrying as the route comes up: a lookup, a channel, then the payment.
+  const bobAddress = infoB.ilpAddress;
+  let fulfilled = false; const tries = [];
+  for (let i = 0; i < 40 && !fulfilled; i++) {
+    const { fulfillment, condition } = H.condition();
+    const id = `p${i}`;
+    await alice.submitContractInput(H.prepareInput(id, { amount: 400_000, destination: `${bobAddress}.x`, expiresAt: Date.now() + 30_000, condition }));
+    let reply = null;
+    for (let r = 0; r < 40 && !reply; r++) { await rounds(1); reply = aOut.find((m) => m.t === 'ilp' && m.id === id); const fwd = bOut.find((m) => m.t === 'ilp' && !m.done && H.decodeOut(m).type === 12); if (fwd) { fwd.done = true; await bob.submitContractInput(H.fulfillInput(fwd.id, fulfillment)); } }
+    if (!reply) { tries.push('no reply'); continue; }
+    const d = H.decodeOut(reply);
+    tries.push(d.type === 13 ? 'FULFILL' : `${d.data.code} ${d.data.message}`);
+    if (d.type === 13) fulfilled = true; else await rounds(2);
+  }
+  assert.ok(fulfilled, tries.join(' | '));
+  await rounds(3);
+  infoA = await info(A.cluster, alice); infoB = await info(B.cluster, bob);
+  const nb = infoA.peering.neighbours.find((n) => n.account === B_ACCOUNT); const na = infoB.peering.neighbours.find((n) => n.account === A_ACCOUNT);
+  assert.ok(nb && na, JSON.stringify([infoA.peering, infoB.peering]));
+  assert.equal(nb.key, clusterPeerKey(infoB.thresholdKey.pub));
+  assert.deepEqual([nb.channel.claimed, nb.oursThere.balance, na.theirBalanceHere], ['396000', '0', '0'], JSON.stringify([nb, na]));
+  const chan = [...mock.channels.values()].find((c) => c.account === A_ACCOUNT && c.destination === B_ACCOUNT);
+  assert.ok(chan && chan.amount === 3_000_000n && chan.publicKey === infoA.thresholdKey.pub);
+  const bobBal = JSON.parse(await B.cluster.readRequest(bob.publicKey, JSON.stringify({ t: 'balance' })));
+  assert.equal(bobBal.balance, '392040');
+  assert.equal(A.cluster.forked || B.cluster.forked, false);
 });

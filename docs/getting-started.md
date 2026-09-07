@@ -63,7 +63,7 @@ const plugin = new HotPocketPlugin({
 await plugin.connect();
 
 const info = await plugin.getInfo();
-console.log(info.ilpAddress);      // your ILP address: <prefix>.<your public key>
+console.log(info.ilpAddress);      // your ILP address: g.everlink.<the cluster's account>.<your public key>
 console.log(info.masterAddress);   // the cluster's Xahau account: open your channel TO this
 console.log(info.feeBps, info.minExpiryWindowMs, info.payoutThresholdDrops);
 ```

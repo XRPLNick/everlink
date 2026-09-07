@@ -9,13 +9,14 @@
 const path = require('path');
 const { busFor, majority } = require('../contract/src/adapters/npl-vote');
 const { ThresholdKey } = require('../contract/src/adapters/threshold-key');
-const { signingData: claimSigningData } = require('../contract/src/core/claims');
+const claims = require('../contract/src/core/claims');
+const { signingData: claimSigningData } = claims;
 const { inheritedPeerFromMemos } = require('../contract/src/core/connector');
 
 const MOCK_LEDGERS_UNTIL_LOST = 6; // ledgers (rounds here) before an unseen submission counts as never made
 
 class MockBridge {
-  constructor(mock, { masterAddress, factsEvery = 1, voteTimeoutMs = 25, predecessorAddress = null }) {
+  constructor(mock, { masterAddress, factsEvery = 1, voteTimeoutMs = 1500, predecessorAddress = null }) {
     this.mock = mock;
     this.master = masterAddress;
     this.factsEvery = factsEvery;
@@ -78,7 +79,44 @@ class MockBridge {
   }
 
   async observe(ctx, state) {
-    if (ctx.lclSeqNo % this.factsEvery !== 0 && !this._hasLedgerWork(state, ctx.lclSeqNo)) return null;
+    // As the production bridge: the ledger's facts and the neighbours' pages are observed and
+    // voted apart — a page differs from node to node and must not keep the ledger's facts from
+    // their majority.
+    const ledgerDue = ctx.lclSeqNo % this.factsEvery === 0 || this._hasLedgerWork(state, ctx.lclSeqNo);
+    const peeringDue = Object.keys(state.neighbours || {}).length > 0 || Object.keys(state.domainWanted || {}).length > 0;
+    if (!ledgerDue && !peeringDue) return null;
+    const [ledger, peering] = await Promise.all([ledgerDue ? this._observeLedger(ctx, state) : null, peeringDue ? this._observePeering(ctx, state) : null]);
+    if (ledgerDue && !ledger) return null;
+    return { ...(ledger || {}), ...(peering || {}) };
+  }
+
+  async _observePeering(ctx, state) {
+    const m = this.mock;
+    const local = {};
+    const domains = {};
+    for (const account of Object.keys(state.domainWanted || {}).sort().slice(0, 20)) { const info = m.accountInfo(account); domains[account] = info ? info.domain : null; }
+    if (Object.keys(domains).length) local.domains = domains;
+    const mailboxes = {};
+    for (const [account, key] of Object.entries(state.neighbours || {}).sort(([a], [b]) => (a < b ? -1 : 1))) {
+      const p = state.peers[key];
+      const target = p && p.cluster && m.clusters.get(account);
+      if (!target) continue;
+      try {
+        const res = await target.readRequest(`ed${require('crypto').createHash('sha256').update(`reader|${this.master}|${ctx.sim.node}`).digest('hex')}`, JSON.stringify({ t: 'mailbox', for: this.master, after: p.cluster.mailboxSeq || 0 }));
+        const mb = typeof res === 'string' ? JSON.parse(res) : res;
+        // Verified under the neighbour's key before it is proposed, as the production bridge does.
+        if (mb && mb.t === 'mailbox' && mb.head && claims.verifyMailboxHead({ ownerAccount: account, readerAccount: this.master, head: mb.head, signature: mb.head.sig, publicKey: p.cluster.pub })) {
+          const entries = (mb.entries || []).filter((e) => claims.verifyMailboxEntry({ ownerAccount: account, readerAccount: this.master, seq: e.seq, m: e.m, signature: e.sig, publicKey: p.cluster.pub }));
+          mailboxes[account] = { head: mb.head, entries };
+        }
+      } catch (e) { /* not this round */ }
+    }
+    if (Object.keys(mailboxes).length) local.mailboxes = mailboxes;
+    const votes = await busFor(ctx).vote(`peering:${ctx.lclSeqNo}`, local, { expected: ctx.unl.count(), timeoutMs: this.voteTimeoutMs });
+    return majority(votes);
+  }
+
+  async _observeLedger(ctx, state) {
     const m = this.mock;
     const since = state.treasury.ledgerIndex || 0;
     const seen = m.validatedSince(since);
@@ -107,6 +145,10 @@ class MockBridge {
       const tk = await this._keyFor(ctx).ensure(ctx, state, this._voter(ctx));
       if (tk) local.thresholdKey = tk;
     }
+    // Peering (docs/peering.md): our own Domain and endpoints (the neighbours are observed apart).
+    const own = m.accountInfo(this.master);
+    local.ownDomain = own ? own.domain : null;
+    local.endpoints = [`sim://${this.master}`];
     const votes = await busFor(ctx).vote(`facts:${ctx.lclSeqNo}`, local, { expected: ctx.unl.count(), timeoutMs: this.voteTimeoutMs });
     return majority(votes);
   }
@@ -126,15 +168,24 @@ class MockBridge {
   }
 
   async submit(ctx, intents) {
-    // Payouts by claim: signed under the cluster's key, as the production bridge does.
+    // Payouts by claim, and messages to neighbours: signed under the cluster's key in one batch,
+    // as the production bridge does.
     const claims = intents.filter((i) => i.kind === 'claim');
+    const signs = intents.filter((i) => i.kind === 'sign');
     const claimResults = [];
-    if (claims.length) {
+    if (claims.length || signs.length) {
       let sigs = {};
-      try { sigs = await this.signWithKey(ctx, { thresholdKey: claims[0].keyFact }, claims.map((c) => ({ id: c.id, msg: Buffer.from(claimSigningData(c.channel, c.amount), 'hex') }))); } catch (e) { /* no signature this round */ }
+      const batch = claims.map((c) => ({ id: c.id, msg: Buffer.from(claimSigningData(c.channel, c.amount), 'hex') }))
+        .concat(signs.flatMap((sg) => sg.messages.map((mm) => ({ id: `${sg.id}:${mm.id}`, msg: Buffer.from(mm.msg, 'hex') }))));
+      try { sigs = await this.signWithKey(ctx, { thresholdKey: (claims[0] || signs[0]).keyFact }, batch); } catch (e) { /* no signature this round */ }
       for (const c of claims) claimResults.push(sigs[c.id] && !this.drop.has(c.id) ? { id: c.id, ok: true, sig: String(sigs[c.id]).toUpperCase() } : { id: c.id, ok: false, error: 'no signature this round' });
+      for (const sg of signs) {
+        const got = {}; let all = true;
+        for (const mm of sg.messages) { const sgn = sigs[`${sg.id}:${mm.id}`]; if (sgn) got[mm.id] = String(sgn).toUpperCase(); else all = false; }
+        claimResults.push(all ? { id: sg.id, ok: true, sigs: got } : { id: sg.id, ok: false, error: 'no signature this round' });
+      }
     }
-    const local = claimResults.concat(intents.filter((i) => i.kind !== 'claim').map((i) => {
+    const local = claimResults.concat(intents.filter((i) => i.kind !== 'claim' && i.kind !== 'sign').map((i) => {
       // A lease renewal: the EVR payment to the node's host (everpocket's extend flow, in
       // production). Keyed per round so every node's call is the same one submission.
       // everpocket charges the base fee times signers + 2 for a multisigned transaction.
@@ -142,7 +193,7 @@ class MockBridge {
       if (this.drop.has(i.id)) return { id: i.id, ok: false, error: 'No enough signatures: Total weight: 1, Quorum: 2' };
       const r = i.kind === 'extend'
         ? this.mock.extendLease(this.master, i.node, i.moments, `extend:${i.node}:${ctx.lclSeqNo}`)
-        : this.mock.submitMultisigned(tx, i.id); // idempotent per intent across nodes
+        : this.mock.submitMultisigned(tx, `${this.master}:${i.id}`); // idempotent per intent across nodes (and per cluster: two clusters share a ledger here)
       if (this.misreport.has(i.id)) return { id: i.id, ok: false, error: `${i.tx ? i.tx.TransactionType : 'extend'} | Could not consider as a valid submission.` };
       return { id: i.id, ok: r.resultCode === 'tesSUCCESS', hash: r.hash, resultCode: r.resultCode };
     }));
@@ -155,6 +206,21 @@ class MockBridge {
   // node arrived at is kept in `signatures` (node public key -> { id: hex }).
   async afterRound(ctx, state) {
     if (this._closedForRound !== ctx.lclSeqNo) { this._closedForRound = ctx.lclSeqNo; this.mock.close(); }
+    // Carry our signed messages to the neighbours' clusters (every node does; they take each
+    // once), as the production bridge does through a HotPocket client.
+    if (state && state.outboxes) {
+      for (const [account, ob] of Object.entries(state.outboxes)) {
+        const target = this.mock.clusters.get(account);
+        if (!target) continue;
+        const carrier = `ed${require('crypto').createHash('sha256').update(`carrier|${this.master}|${ctx.sim.node}`).digest('hex')}`; // a throwaway identity per node, as in production
+        if (!target.users.has(carrier)) target.connectUser(carrier, { emit() {} });
+        for (const e of ob.entries.filter((x) => x.sigs).slice(0, 50)) {
+          const wire = { t: 'x', from: this.master, seq: e.seq, ack: e.ack, m: e.m, sig: e.sigs.env };
+          if (e.sigs.claim) wire.csig = e.sigs.claim;
+          target.queueInput(carrier, JSON.stringify(wire)).catch(() => {});
+        }
+      }
+    }
     if (this.signRequests && this.signRequests.length && state && state.thresholdKey) {
       const sigs = await this.signWithKey(ctx, state, this.signRequests);
       if (!this.signatures) this.signatures = new Map();

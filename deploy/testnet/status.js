@@ -50,6 +50,11 @@ async function probe(node) {
       }
     } else if (info && info.leaseNote) say(`  hosting: no lease fact (${info.leaseNote})`);
     if (info && info.pool) say(`  pool: worth ${(Number(info.pool.poolValue) / 1e6).toFixed(6)} XAH (${(Number(info.pool.liquidValue) / 1e6).toFixed(6)} liquid), ${info.pool.totalShares} shares of which ${info.pool.ownShares} the cluster's own; deposits of ${Number(info.pool.minDeposit) / 1e6} XAH and up, cap ${Number(info.pool.cap) / 1e6} XAH`);
+    if (info && info.thresholdKey) say(`  key: ${info.thresholdKey.pub} (epoch ${info.thresholdKey.epoch}, ${info.thresholdKey.threshold} of ${info.thresholdKey.nodes}); own channels ${info.outChannels ? `${info.outChannels.count}, ${(Number(info.outChannels.unclaimed) / 1e6).toFixed(6)} XAH unclaimed` : 'none'}`);
+    if (info && info.peering) {
+      say(`  peering: domain ${info.peering.domain || 'not published yet'}; endpoints ${(info.peering.endpoints || []).join(', ') || 'unknown'}; cap ${Number(info.peering.caps.neighbourBalanceCapDrops) / 1e6} XAH, at most ${info.peering.caps.maxClusterPeers} channels`);
+      for (const n of info.peering.neighbours || []) say(`    neighbour ${n.account} key ${n.key.slice(0, 12)}… ${n.present ? 'present' : 'absent'} at ${(n.endpoints || []).join(', ')}; theirs here ${n.theirBalanceHere}; ours there: usable ${n.oursThere.balance} held ${n.oursThere.held} spent ${n.oursThere.spent} signed ${n.oursThere.claimed} unearned ${n.oursThere.unearned}${n.oursThere.writtenDown !== '0' ? ` written down ${n.oursThere.writtenDown}` : ''}; channel ${n.channel ? `${n.channel.id.slice(0, 8)}… ${n.channel.amount} funded, ${n.channel.claimed} claimed, ${n.channel.acked} acknowledged` : 'none'}; their word ${n.reported ? `${n.reported.balance} free (round ${n.reported.round})` : 'none yet'}${n.mismatch ? `; MISMATCH ${n.mismatch}` : ''}`);
+    }
     if (info && info.build !== undefined) say(`  build ${info.build || 'unknown'}; steward ${info.stewardKey ? info.stewardKey.slice(0, 12) + '…' : 'none'}; heir ${info.successor ? `${info.successor.address} (${info.successor.phase}, hand-over ${new Date(info.successor.deadline).toISOString()})` : 'none'}; predecessor ${info.predecessorAddress || 'none'}${info.inherited ? `, ${info.inherited} balance(s) inherited` : ''}`);
     if (diag && diag.last) {
       const l = diag.last;

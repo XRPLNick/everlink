@@ -143,7 +143,13 @@ class SimCluster extends EventEmitter {
 
   // ---- users -----------------------------------------------------------------------
   connectUser(pub, emitter) { this.users.set(pub, { queue: [], emitter, connected: true }); }
-  disconnectUser(pub) { this.users.delete(pub); }
+  // A user that leaves with inputs queued: a real node has already taken them into its next
+  // proposal, so they still go into the next round here; the record goes once they have.
+  disconnectUser(pub) {
+    const u = this.users.get(pub);
+    if (!u) return;
+    if (u.queue.length) u.connected = false; else this.users.delete(pub);
+  }
   queueInput(pub, text) {
     const u = this.users.get(pub);
     if (!u) throw new Error('user not connected');
@@ -192,6 +198,7 @@ class SimCluster extends EventEmitter {
       usersObj[pub] = inputs;
     }
     const buffer = Buffer.concat(chunks);
+    for (const [pub, u] of [...this.users.entries()]) if (!u.connected && !u.queue.length) this.users.delete(pub);
 
     const bus = new NplBus(this.nodes);
     const perNode = this.nodes.map((node) => {

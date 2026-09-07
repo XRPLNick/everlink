@@ -32,6 +32,7 @@ function createSimConnector({ nodeCount = 3, roundTimeMs = 40, config = {}, fact
   }
 
   const peerClient = (keys) => new SimClient(cluster, keys || edKeys());
+  mock.clusters.set(masterAddress, cluster); // reachable by other clusters on this ledger as sim://<account>
 
   return { cluster, mock, bridge, config: cfg, master: masterAddress, peerClient };
 }

@@ -126,10 +126,14 @@ Asks for your whole balance to be paid out now (if it is at least the connector'
 ### `await plugin.getInfo()` / `await plugin.getBalance()`
 
 Read requests, answered by the connected node without a consensus round. `getInfo()` returns
-your ILP address, the connector's prefix and account, fees, limits and counters; `getBalance()`
-returns `{ balance, held, payoutAddress, pendingPayout, lpShares, … }`. Field lists are in
+your ILP address, the connector's prefix and account, fees, limits and counters — and, under
+`peering`, the clusters this one is a neighbour of; `getBalance()` returns
+`{ balance, held, payoutAddress, pendingPayout, lpShares, … }`. Field lists are in
 [peer-protocol.md](peer-protocol.md#read-requests-peer--node-answered-immediately). Amounts are
-strings of drops.
+strings of drops. Your ILP address carries the cluster's account
+(`g.everlink.<account>.<your key>`); the plugin learns it by ILDCP, so nothing changes for you
+when you pay a peer of another cluster — its address carries that cluster's account, and the
+packet is routed there if the two clusters are neighbours ([money.md](money.md#peering-money-at-a-neighbour)).
 
 ## Liquidity calls
 

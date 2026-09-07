@@ -41,7 +41,7 @@ test('ILDCP tells a peer its address and the asset', () => {
   const outMsg = H.outputsTo(rc, H.PEER_A)[0];
   assert.equal(H.decodeOut(outMsg).type, 13);
   const info = ILDCP.deserializeIldcpResponse(Buffer.from(outMsg.p, 'base64'));
-  assert.equal(info.clientAddress, `${CFG.ilpAddress}.${H.PEER_A}`);
+  assert.equal(info.clientAddress, `${CFG.ilpAddress}.rMaster.${H.PEER_A}`, 'the prefix carries the account');
   assert.equal(info.assetCode, 'XAH');
   assert.equal(info.assetScale, 6);
 });
@@ -303,7 +303,8 @@ test('read requests answer from state without mutating it', () => {
   const { s } = fundedState({ a: 123_456 });
   const before = stableStringify(s);
   const info = handleReadRequest(s, CFG, H.PEER_A, JSON.stringify({ t: 'info' }));
-  assert.equal(info.ilpAddress, `${CFG.ilpAddress}.${H.PEER_A}`);
+  assert.equal(info.ilpAddress, `${CFG.ilpAddress}.rMaster.${H.PEER_A}`);
+  assert.equal(info.connectorAddress, `${CFG.ilpAddress}.rMaster`);
   const bal = handleReadRequest(s, CFG, H.PEER_A, JSON.stringify({ t: 'balance' }));
   assert.equal(bal.balance, '123456');
   assert.equal(handleReadRequest(s, CFG, H.PEER_A, 'garbage').t, 'err');

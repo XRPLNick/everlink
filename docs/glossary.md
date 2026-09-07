@@ -61,8 +61,10 @@ amount, destination, condition, expiry, data) answered by Fulfill (with the prei
 (with a code). Everlink is an ILP connector: it forwards Prepares between its peers and relays
 the answers.
 
-**ILP address** — Hierarchical name of an ILP node, e.g. `g.everlink.<public key>`. The connector's
-prefix plus the peer's HotPocket public key; anything after a further dot is passed through.
+**ILP address** — Hierarchical name of an ILP node, e.g. `g.everlink.<account>.<public key>`. The
+connector's prefix — `g.everlink` plus its own Xahau account, unique and verifiable on the ledger —
+plus the peer's HotPocket public key; anything after a further dot is passed through. A packet
+for another account's prefix goes to the cluster with that account, if it is a neighbour.
 
 **Inheritance** — A hand-over payment: XAH from the predecessor's account to the heir's carrying a
 peer's public key in an `everlink/inherit` memo, which the heir credits to that key once.
@@ -114,7 +116,19 @@ that asked (`settle_to` with `channel: true`), a claim on an outbound channel.
 (a quorum of the nodes signs each one), instant and without a transaction; the peer redeems
 on the ledger when it likes. Opened on the first payout, topped up as it is used, closed when
 idle, orphaned, under a retired key, or at the end. What it holds beyond the claims signed is
-the pool's.
+the pool's. The channel to a neighbouring cluster is one of these: it holds the cluster's
+float there, spent by a claim with every packet.
+
+**Neighbour (cluster peer)** — Another Everlink cluster that is a peer of this one: known by
+its Xahau account, whose `Domain` field names the key it signs with and its nodes' endpoints;
+a peer record under that key like anyone's, funded by the claims that ride with its packets on
+its channel to this account. Its messages arrive in signed **envelopes** (`x`) that any of its
+nodes carries as a throwaway HotPocket user, taken once and in order; this cluster's answers
+wait, signed, in the **mailbox** it keeps for it, read by its nodes and voted in as facts. What
+this cluster holds of a neighbour's, and what a neighbour holds of this cluster's, are two
+books that the neighbour's signed word can lower and never raise; what a neighbour holds of
+this cluster's unearned is capped (`neighbourBalanceCapDrops`), which is what its lie could
+cost, once. [peering.md](peering.md).
 
 **Peer** — Anyone connected to the connector with a HotPocket key: payer, receiver or both.
 
@@ -152,7 +166,9 @@ under any Ed25519 verifier — a Xahau payment channel's `PublicKey`, another cl
 generate it among themselves over NPL; the public half is voted into state (`info` reports it as
 `thresholdKey`); a fresh key is made whenever the set of nodes changes, since a share cannot be
 struck off the way a signer can. It is what lets the cluster sign channel claims of its own —
-the step towards outbound channels and [peering](peering.md).
+outbound channels — and speak as one peer to another cluster: its envelopes, its mailbox's
+entries and heads ([peering](peering.md)). In HotPocket's form (`ed` + the hex of the `ED…`
+key) it is the peer key a neighbour knows the cluster by.
 
 **STREAM** — The Interledger transport protocol (RFC 29) used by `ilp-protocol-stream`: connection
 set-up, rate probing, splitting a payment into packets, encrypted frames inside the ILP packet
