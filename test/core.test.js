@@ -580,25 +580,30 @@ test('lease renewals: most urgent node first, one per round, per-node backoff, n
   assert.deepEqual(handleReadRequest(s, cfg, H.PEER_A, JSON.stringify({ t: 'info' })).leases, s.leases);
 });
 
-test('a packet whose next hop disconnects is rejected T01 and refunded, unless it was fulfilled that round', () => {
+test('a packet whose next hop disconnects is not swept: it expires on its own clock (a Fulfill arrives the round after its packet, and a round can miss a connected peer)', () => {
   const { s } = fundedState({ a: 1_000_000 });
   const dest = H.peerAddress(CFG, H.PEER_B);
   const c1 = H.condition();
   let rc = round(s, [{ peer: H.PEER_A, raw: H.prepareInput('d1', { amount: 1_000, destination: dest, expiresAt: T0 + 30_000, condition: c1.condition }) }]);
   const outId = H.outputsTo(rc, H.PEER_B)[0].id;
-  // Bob gone next round: refund.
+  // Bob missing from the next round's users: nothing happens to the packet.
   rc = round(s, [], { lcl: 4, connected: [H.PEER_A] });
-  const rej = H.decodeOut(H.outputsTo(rc, H.PEER_A)[0]);
-  assert.equal(rej.data.code, 'T01');
-  assert.equal(s.peers[H.PEER_A].balance, '1000000');
-  assert.deepEqual(s.pending, {});
-  // Fulfill arriving in the very round Bob drops out still counts.
-  const c2 = H.condition();
-  rc = round(s, [{ peer: H.PEER_A, raw: H.prepareInput('d2', { amount: 1_000, destination: dest, expiresAt: T0 + 30_000, condition: c2.condition }) }], { lcl: 5 });
-  const outId2 = H.outputsTo(rc, H.PEER_B)[0].id;
-  rc = round(s, [{ peer: H.PEER_B, raw: H.fulfillInput(outId2, c2.fulfillment) }], { lcl: 6, connected: [H.PEER_A] });
+  assert.equal(H.outputsTo(rc, H.PEER_A).length, 0);
+  assert.ok(s.pending[outId], 'still pending');
+  assert.equal(s.peers[H.PEER_A].balance, '999000');
+  // His Fulfill, a round later, is honoured — his application already counted the money.
+  rc = round(s, [{ peer: H.PEER_B, raw: H.fulfillInput(outId, c1.fulfillment) }], { lcl: 5, connected: [H.PEER_A] });
   assert.equal(H.decodeOut(H.outputsTo(rc, H.PEER_A)[0]).type, 13);
   assert.equal(s.peers[H.PEER_B].balance, '990');
+  // Gone for good: the packet expires on its own clock and the sender is refunded then (R00).
+  const c2 = H.condition();
+  rc = round(s, [{ peer: H.PEER_A, raw: H.prepareInput('d2', { amount: 1_000, destination: dest, expiresAt: T0 + 30_000, condition: c2.condition }) }], { lcl: 6 });
+  const outId2 = H.outputsTo(rc, H.PEER_B)[0].id;
+  rc = round(s, [], { lcl: 7, connected: [H.PEER_A], ts: T0 + 20_000 });
+  assert.ok(s.pending[outId2], 'held until its outgoing expiry');
+  rc = round(s, [], { lcl: 8, connected: [H.PEER_A], ts: T0 + 30_001 });
+  assert.equal(H.decodeOut(H.outputsTo(rc, H.PEER_A)[0]).data.code, 'R00');
+  assert.deepEqual([s.pending[outId2], s.peers[H.PEER_A].balance], [undefined, '999000']);
   assert.equal(String(outId).startsWith('n'), true);
 });
 

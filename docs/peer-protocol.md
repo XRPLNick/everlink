@@ -72,8 +72,11 @@ destination peer with the amount minus the fee, the same condition and data, and
   connector's address if the destination left it empty.
 - Nothing before the outgoing expiry: at the start of the round after it, the hold is refunded
   and you receive `R00 transfer timed out`.
-- The destination disconnects while the packet is pending: the hold is refunded and you
-  receive `T01 peer disconnected` in that round.
+- The destination disconnects while the packet is pending: nothing, until the outgoing
+  expiry — its Fulfill may be on its way (it arrives the round after the packet), and a round
+  can miss a connected peer. Then `R00` as above. (Until 7 September 2026 the packet was
+  rejected `T01 peer disconnected` in the round the peer was missing; the sixteenth mainnet
+  cluster did that to a packet its receiver had just fulfilled.)
 
 ### `claim` — fund your balance
 
@@ -231,7 +234,7 @@ prepaid.
 | `F08` | `packet exceeds maximum amount` | Amount above `maxPacketAmount`; the data field carries the received and maximum amounts (RFC 27 F08 format), which STREAM uses to size its packets. |
 | `R00` | `transfer timed out` | The forwarded packet expired without a reply. |
 | `R02` | `insufficient timeout` | Your `expiresAt` leaves less than two expiry windows (towards another cluster: the cluster-hop window plus one ordinary one). |
-| `T01` | `peer is not connected` / `peer disconnected` | The destination peer has no connection to the cluster (now, or it dropped while your packet was pending). |
+| `T01` | `peer is not connected` | The destination peer has no connection to the cluster in this round. |
 | `T01` | `no route to that cluster yet: looking it up` / `neighbour is not present` | The destination is another cluster: this one is reading its account's `Domain` for the first time (retry in a few rounds), or has not heard from it lately. |
 | `F02` | `that account is not a cluster this connector can reach` | The account in the destination has no Everlink `Domain` (checked within the last thousand rounds). |
 | `T03` | `too many packets in flight` | More than `maxPendingPerPeer` (500) of your Prepares are pending. |

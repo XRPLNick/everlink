@@ -1202,20 +1202,14 @@ class RoundContext {
     }
   }
 
-  // A packet whose next hop went away would otherwise hold the sender's funds until expiry.
-  // Runs after inputs so a Fulfill that arrived in the same round as the disconnect still wins.
-  // Not for a packet at a neighbour: quiet is not gone — it may still be fulfilling, and its
-  // answer is money on both books; the packet expires on its own clock.
-  sweepDisconnected() {
-    const { state } = this;
-    for (const [outId, pend] of Object.entries(state.pending)) {
-      if (pend.cluster || this.connected.has(pend.to)) continue;
-      this.releaseHold(pend, true);
-      delete state.pending[outId];
-      state.stats.rejects += 1;
-      this.out(pend.from, codec.ilpOut(pend.inId, ilp.reject('T01', 'peer disconnected', this.config.ilpAddress)));
-    }
-  }
+  // A packet whose next hop went away is NOT swept: it expires on its own clock, like one at a
+  // neighbour. It used to be rejected and refunded in the round the peer was missing from,
+  // which freed the sender's hold a few seconds early — and gave a receiver's Fulfill away:
+  // a Fulfill arrives the round after its packet, and HotPocket's list of a round's users can
+  // miss a connected peer for one round (the sixteenth mainnet cluster, 7 September 2026, swept
+  // a packet its receiver had fulfilled a second earlier; the receiver's application counted
+  // the money, the connector refunded the sender, and STREAM sent the packet again). A packet
+  // forwarded is a promise to the receiver until the expiry the receiver was given.
 
   releaseHold(pend, refund) {
     const from = this.state.peers[pend.from];
@@ -2282,7 +2276,6 @@ function processRound(state, config, input) {
   rc.handOver();
   rc.sweepExpired();
   for (const { peer, raw } of input.inputs || []) rc.handleInput(peer, raw);
-  rc.sweepDisconnected();
   rc.plan();
   return rc;
 }

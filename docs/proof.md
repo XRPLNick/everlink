@@ -364,6 +364,51 @@ was pinned by a probe anyone can rerun against any cluster. Alice's two channels
 0.5 XAH claimed by each cluster) stay open until those clusters go quiet or close them; the
 fourteenth's and fifteenth's accounts keep their master keys and their 9.99 XAH each.
 
+## Day five, night: the sixteenth and seventeenth clusters, and the first payment across two clusters
+
+The link turned around (peering.md §"The carry that never was") went out on two more clusters
+from the same machine, an hour after the probe, each with 10 XAH and 1 EVR and its master key
+kept, build `164b3af62f121b3cbebd4a229a0ff25eb89e176917925d91c7a9896ea809d2c1`:
+
+| Cluster | Account | Nodes (`cluster-create`, UTC) | Key |
+|---|---|---|---|
+| sixteenth (Bob's) | `rLEd1JbPcAMPzXnBKMj5hztx43kt7fVL8S` | 06:12–06:16: `evernode13.laurenka.nl:26322`, `xrp-arnie1.com:26202`, `zeb-b-nodew-09.xahaud.xyz:26225` | `ED094F19461622B97069ABDBADE7EBD6521C3A6A32D47C1BF48CEFFFB984A6DFE8`, epoch 1, 2 of 3; Domain published by 06:18 |
+| seventeenth (Alice's) | `rpJRzugW4XjGhc1m8QANBSXUa1MEovyJyw` | 06:29–06:32: `xrp-arnie14.monster.xrp-arnie1.com:26203`, `evernode11.laurenka.nl:26301`, `ashburn-va.evernode.solonation.io:26202` | `EDCE4649EC7816154CB8D9060FB3905A1005683F726872FC901138CA7B56982D49`, epoch 1, 2 of 3; Domain published by 06:35 |
+
+Then `run-mainnet-trace-cross.cmd`, three times, Alice at the seventeenth paying Bob at the
+sixteenth, 0.5 XAH:
+
+| UTC | What happened |
+|---|---|
+| 06:43:04–06:43:48 | Alice's 1.5 XAH channel `7178F29B…` to the seventeenth's account (`1E18019F768087FC9AF708921EEBDF32C4D3973B496A579EAF559608AB4ED88E`); her 0.5 XAH claim accepted on the second try (the first came before the cluster's ledger fact had the channel). |
+| 06:44:15 | Probe 1: `T01 no route to that cluster yet: looking it up` — the seventeenth read the sixteenth's Domain in one round. |
+| 06:44:42 | Probe 2: `T01 neighbour is not present` — the seventeenth's node said hello to the sixteenth, which read the seventeenth's Domain and its page and signed a head for it. |
+| 06:45:09 | Probe 3: `T04 no float at the neighbour yet: a channel to it is being opened` — present; the seventeenth's multisigned `PaymentChannelCreate` of 2 XAH to the sixteenth's account under its threshold key, channel `7B0117AA0F56980DB4959F8C5B1CB8C0492361E3E0DCA9CD3FC07C3B64BBD3CA`. |
+| 06:45:45 | Probe 4: a claim of 99 drops on that channel, written into the seventeenth's page, read and taken by the sixteenth (its head acknowledged it: "theirs here 0.000099 XAH"), and the probe packet refused `R02 insufficient timeout` by the sixteenth — a 40-second packet had 6 seconds left when it got there. The first money to cross the link. |
+| 06:46–06:48 | STREAM could not connect: its test packets time out at thirty seconds, a reply from the other cluster takes fifty, and its packet sizes met the 0.2 XAH neighbour cap one round trip at a time (`T04 the cap on what the neighbour may hold of ours is reached`, twice). The trace script was changed, not the clusters: sixty-second packets, a sender-side maximum of 195,000 drops answered F08 by Alice's own plugin, and the exchange rate given to STREAM (XAH to XAH less two fees) instead of found. |
+| 07:03:35–07:04:30 | The third run. Probe 1: `F02 no data handler registered` from Bob's plugin — across both clusters and back in 55 s, before Bob's STREAM server was up. |
+| 07:05:12 | STREAM connected in 22 s (ILDCP each side). |
+| 07:05:12–07:06:12 | Packet 1, 195,000 drops: forwarded to the sixteenth for 194,512 with a claim, delivered to Bob for 194,025 at 07:05:44, **fulfilled by Bob within 2 ms** — and rejected to Alice `T01 peer disconnected` sixty seconds after she sent it: the sixteenth's round at 07:05:55 listed no users at all for one round, its disconnected-peer sweep refunded the packet, and Bob's Fulfill arrived in the round after ("no such pending packet"). Bob's application counted the money; the connector never credited him; nobody paid. The sweep is gone from the code that night (below). |
+| 07:06:12–07:07:00 | Packet 2, 195,000 drops: fulfilled in 47.9 s. |
+| 07:07:00–07:07:45 | Packet 3, 195,000 drops: fulfilled in 45.0 s. |
+| 07:07:45–07:08:30 | Packet 4, 110,000 drops: fulfilled in 45.0 s. **Alice paid Bob 0.5 XAH in 198 s.** |
+| 07:08:43 | The books: the seventeenth's record of its money at the sixteenth — usable 0, held 0, spent 498,749, signed 498,749, unearned 0, the channel 2 XAH funded, 498,749 claimed, 498,749 acknowledged; the sixteenth's record of the seventeenth's money — 0, and its own signed word to the seventeenth: 0 free. Fees: 1,251 drops to the seventeenth's pool, 1,246 to the sixteenth's; Bob's balance at the sixteenth 497,503 drops, under his payout threshold, his to withdraw. |
+| 07:08:44–07:10 | Bob's STREAM server, closing, sent its own test packets towards Alice: the sixteenth looked the seventeenth up (already a neighbour), and opened a 2 XAH channel of its own to the seventeenth (`7B057EAF…`) — the design's symmetry, unasked. |
+
+What is on the ledger: Alice's channel `7178F29B…` (1.5 XAH, 0.5 claimed), the seventeenth's
+channel `7B0117AA…` to the sixteenth (2 XAH; 0.498749 claimed and acknowledged, redeemable by the
+sixteenth whenever it likes), the sixteenth's channel `7B057EAF…` to the seventeenth (2 XAH,
+unused). What is in the two contracts' pages: nothing waiting — the seventeenth had taken 28
+entries of the sixteenth's page, the sixteenth the seventeenth's claim and its four packets.
+
+The sweep that gave a packet away: a packet forwarded to a peer was rejected and refunded the
+moment the peer was missing from a round's list of users, to free the sender's hold early. A
+Fulfill arrives the round after its packet, and HotPocket's list can miss a connected peer for
+a round (the sixteenth's round 491 had none, with Bob's plugin connected throughout). The rule
+is gone: a packet forwarded is held until the expiry the receiver was given, whatever the
+receiver's connection does in between — the promise a connector makes when it forwards. The
+sixteenth and seventeenth run without the fix; the next clusters will have it.
+
 ## What this does and does not prove
 
 It proves that a HotPocket contract running on three Evernode hosts observed the ledger,
@@ -371,8 +416,10 @@ verified an off-ledger payment-channel claim, routed an ILP/STREAM payment, prod
 multisigned Xahau transactions under 2-of-3 consensus, paid for its own hosting from its own
 account — sixteen times across three clusters, seven of them with no one watching — took a
 provider's deposit into its pool and paid her out again at the pool's value, carried a
-second STREAM payment on a fourth cluster, and generated a threshold key and published it on
-three more — and
+second STREAM payment on a fourth cluster, generated a threshold key and published it on five
+more, and — the sixteenth and seventeenth — carried a STREAM payment from a peer of one
+cluster to a peer of the other, settled between the clusters by claims on a channel one had
+opened to the other under its threshold key, with both clusters' books agreeing afterwards — and
 that no person could sign for the first cluster's account after 20:43 UTC on 3 September: no
 operator process anywhere, no human signing anything after the cluster was created, and no
 key left that could. (The second cluster's account still has its master key, on purpose, until

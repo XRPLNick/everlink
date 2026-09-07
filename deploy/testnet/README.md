@@ -334,10 +334,44 @@ has the accounts, hosts, keys and hashes):
   is a hello, for which a node stays connected up to nine seconds in the background of its
   round. The simulator drops a leaving user's inputs now, as HotPocket does.
 
-None of the three clusters runs the turned-around link: the proof of it needs two fresh
-clusters, the sixteenth and seventeenth. The fourteenth's and fifteenth's accounts keep their
-master keys and about 9.99 XAH each; Alice's two 1.5 XAH channels (0.5 XAH claimed by each
-cluster) close when those clusters go quiet or on her own request.
+None of the three clusters runs the turned-around link. The fourteenth's and fifteenth's
+accounts keep their master keys and about 9.99 XAH each; Alice's two 1.5 XAH channels (0.5 XAH
+claimed by each cluster) close when those clusters go quiet or on her own request.
+
+### Day five, night: the sixteenth and seventeenth, and the payment across two clusters
+
+An hour after the probe the turned-around link went out twice more, on the build of that hour
+(`164b3af6…`): the **sixteenth**, 06:12–06:16 UTC, `rLEd1JbPcAMPzXnBKMj5hztx43kt7fVL8S`
+(evernode13.laurenka.nl, xrp-arnie1.com, zeb-b-nodew-09), set aside at once as Bob's side
+(`clusters/cluster16.json`, `other.cluster.json`, `run-mainnet-status-16.cmd`); the
+**seventeenth**, 06:29–06:32, `rpJRzugW4XjGhc1m8QANBSXUa1MEovyJyw` (xrp-arnie14,
+evernode11.laurenka.nl, ashburn-va.evernode.solonation.io), Alice's. Each had its key and its
+Domain within six minutes of its deploy. Then `run-mainnet-trace-cross.cmd`, three times
+([proof.md](../../docs/proof.md#day-five-night-the-sixteenth-and-seventeenth-clusters-and-the-first-payment-across-two-clusters)
+has the table):
+
+- 06:43: the link came up by itself — the lookup by Domain in one round, the hello, presence,
+  the seventeenth's 2 XAH channel to the sixteenth (`7B0117AA…`) and a first claim taken — and
+  STREAM could not connect through it: its test packets time out after thirty seconds, a reply
+  from the other cluster takes fifty (six consensus rounds and back, each some seven seconds),
+  and its packet sizes found the 0.2 XAH neighbour cap by halving, a round trip at a time.
+- The trace script changed, not the clusters (`trace-stream.js`): across two clusters the
+  packets are given sixty seconds (`maxHoldMs`), Alice's own plugin answers F08 for any packet
+  above `EVERLINK_MAX_PACKET` (195,000 drops, under the cap after the fee) so STREAM sizes its
+  packets at once, and STREAM is given the exchange rate (0.995: XAH to XAH less two fees of
+  25 bps) instead of finding it with test packets; and Alice's ledger balance is checked only
+  when she needs a new channel.
+- 07:03–07:08: **Alice at the seventeenth paid Bob at the sixteenth 0.5 XAH in 198 s** — three
+  packets fulfilled in 45–48 s each, one more that the sixteenth swept as "peer disconnected"
+  eleven seconds after Bob had fulfilled it (its round had listed no users for one round; the
+  sweep is gone from the core since, and the next clusters will carry the fix), settled by
+  claims on the seventeenth's channel, the two books agreeing afterwards. Bob's balance at the
+  sixteenth (0.497503 XAH) is under his payout threshold and stays his; the sixteenth opened a
+  channel of its own to the seventeenth (`7B057EAF…`, 2 XAH) when Bob's closing STREAM server
+  sent packets the other way.
+
+Both clusters keep their master keys; their accounts hold about 8 XAH each with 2 XAH more in
+each one's channel to the other.
 
 ### Succession: replacing a running cluster without a key to it
 

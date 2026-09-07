@@ -99,8 +99,9 @@ was charged.
 waiting for the cluster's reply. The round carrying your packet did not complete in time —
 the cluster is slow or stalled. Nothing was charged; check the cluster's status.
 
-**`T01 peer is not connected` / `T01 peer disconnected`** — the destination peer has no live
-connection to the cluster. The receiver must stay connected while being paid.
+**`T01 peer is not connected`** — the destination peer had no connection to the cluster in
+the round your packet arrived. The receiver must be connected to be paid; a packet already
+forwarded to it is held until its expiry whatever its connection does in between.
 
 **`F02 destination not reachable through this connector` / `unknown peer`** — the destination
 address does not start with the connector's prefix, or names a public key the connector has

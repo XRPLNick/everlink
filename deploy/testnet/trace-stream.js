@@ -26,6 +26,7 @@
 const fs = require('fs');
 const path = require('path');
 const HotPocket = require('hotpocket-js-client');
+const IlpPacket = require('ilp-packet');
 const { createConnection, createServer } = require('ilp-protocol-stream');
 const { HotPocketPlugin, hotPocketClientFactory, claimRedemptionTx } = require(path.join(__dirname, '..', '..', 'plugin', 'src'));
 const BOB_CHANNEL = /^(1|true|yes)$/i.test(process.env.EVERLINK_BOB_CHANNEL || '');
@@ -40,6 +41,14 @@ const nodes = cluster.nodes.filter((n) => n.domain && n.userPort);
 const bobNodes = BOB_CLUSTER ? JSON.parse(fs.readFileSync(BOB_CLUSTER, 'utf8')).nodes.filter((n) => n.domain && n.userPort) : nodes;
 if (!bobNodes.length) throw new Error(`no nodes with a domain and user port in ${BOB_CLUSTER || 'cluster.json'}`);
 const AMOUNT = BigInt(process.argv[2] || '1000000');
+// Across two clusters a packet crosses six consensus rounds and back — twenty to thirty seconds
+// on mainnet — so the packets are given sixty seconds (the most a connector holds one,
+// maxHoldMs) instead of STREAM's thirty, and Alice's own plugin answers F08 for any packet
+// larger than EVERLINK_MAX_PACKET (195,000 drops: under the 0.2 XAH neighbour cap after the
+// fee) so STREAM sizes its packets to the link at once instead of finding the cap by halving,
+// a round trip at a time.
+const PACKET_EXPIRY_MS = BOB_CLUSTER ? 60_000 : 30_000;
+const MAX_PACKET = BigInt(process.env.EVERLINK_MAX_PACKET || (BOB_CLUSTER ? '195000' : '0'));
 const XAH = (d) => `${(Number(d) / 1e6).toFixed(6)} XAH`;
 const { say, sleep } = L;
 const outDir = path.join(__dirname, 'out');
@@ -70,7 +79,9 @@ async function main() {
     const peers = JSON.parse(fs.readFileSync(peersFile, 'utf8'));
     const kp = require('ripple-keypairs');
     const load = async (p, name, min) => { const bal = await L.xahBalance(client, p.address); if (bal < min) throw new Error(`${name} ${p.address} needs at least ${min} XAH (has ${bal})`); const pair = kp.deriveKeypair(p.seed); return { ...p, publicKey: pair.publicKey, privateKey: pair.privateKey, xah: bal }; };
-    aliceX = await load(peers.alice, 'alice', Number(AMOUNT) / 1e6 + 2.4); bobX = await load(peers.bob, 'bob', 1.2);
+    // Alice needs the amount plus a channel's worth on the ledger only if she has no credit at
+    // the cluster yet (checked below, once the plugin has asked).
+    aliceX = await load(peers.alice, 'alice', 0); bobX = await load(peers.bob, 'bob', 1.2);
   } else {
     aliceX = await L.faucetAccount(client, tenant.server); bobX = await L.faucetAccount(client, tenant.server);
   }
@@ -95,6 +106,20 @@ async function main() {
   };
   const bobPayouts = [];
   const alice = await mk(nodes[0], 'alice'); const bob = await mk(BOB_CLUSTER ? bobNodes[0] : nodes[1 % nodes.length], 'bob');
+  if (MAX_PACKET > 0n) {
+    // Alice's own limit: a packet above it is answered F08 here, with the limit as the maximum,
+    // and never sent — what a sender's plugin may do for any path it knows the size of.
+    const sendData = alice.sendData.bind(alice);
+    alice.sendData = async (buf) => {
+      let prepare = null;
+      try { const d = IlpPacket.deserializeIlpPacket(buf); if (d.type === IlpPacket.Type.TYPE_ILP_PREPARE) prepare = d.data; } catch (e) { /* not a prepare */ }
+      if (prepare && BigInt(prepare.amount) > MAX_PACKET) {
+        const data = Buffer.alloc(16); data.writeBigUInt64BE(BigInt(prepare.amount), 0); data.writeBigUInt64BE(MAX_PACKET, 8);
+        return IlpPacket.serializeIlpReject({ code: 'F08', triggeredBy: 'local.plugin', message: `packet exceeds the sender's own maximum of ${MAX_PACKET} drops for this path`, data });
+      }
+      return sendData(buf);
+    };
+  }
   await alice.connect(); await bob.connect();
   const info = await alice.getInfo();
   const infoB = BOB_CLUSTER ? await bob.getInfo() : info;
@@ -115,6 +140,7 @@ async function main() {
   let credit = BigInt((await alice.getBalance()).balance || 0);
   let channelId = null;
   if (credit < AMOUNT) {
+    if (net === 'mainnet' && aliceX.xah < Number(AMOUNT) / 1e6 + 2.4) throw new Error(`alice ${aliceX.address} needs at least ${Number(AMOUNT) / 1e6 + 2.4} XAH on the ledger to open a channel (has ${aliceX.xah}; her credit at the cluster is ${XAH(credit)})`);
     const chanDrops = AMOUNT + 1_000_000n;
     say(`Alice opens a ${XAH(chanDrops)} payment channel to the cluster account ...`);
     const c = await L.createChannel(client, aliceWallet, master, Number(chanDrops), 3600);
@@ -139,13 +165,12 @@ async function main() {
   // probe every few seconds until the route is there, so that STREAM meets a ready link and the
   // trace shows the link being made.
   if (BOB_CLUSTER) {
-    const IlpPacket = require('ilp-packet');
     const crypto = require('crypto');
     const dest = `${infoB.connectorAddress}.${bob.publicKey}.warm`;
     say(`warming the link: probes to ${dest} until Alice's cluster can pay Bob's for them ...`);
     let ready = false;
     for (let i = 0; i < 40 && !ready; i++) {
-      const probe = IlpPacket.serializeIlpPrepare({ amount: '100', destination: dest, expiresAt: new Date(Date.now() + 40_000), executionCondition: crypto.randomBytes(32), data: Buffer.alloc(0) });
+      const probe = IlpPacket.serializeIlpPrepare({ amount: '100', destination: dest, expiresAt: new Date(Date.now() + PACKET_EXPIRY_MS), executionCondition: crypto.randomBytes(32), data: Buffer.alloc(0) });
       let code = '?'; let message = '';
       try { const r = IlpPacket.deserializeIlpPacket(await alice.sendData(probe)); if (r.type === IlpPacket.Type.TYPE_ILP_REJECT) { code = r.data.code; message = r.data.message; } else code = 'FULFILL'; } catch (e) { message = String(e && e.message ? e.message : e); }
       say(`  probe ${i + 1}: ${code} ${message}`.trimEnd());
@@ -166,13 +191,17 @@ async function main() {
   await tracer.useSharedSecret(sharedSecret);
   say(`Bob's STREAM destination: ${destinationAccount}`);
   const t0 = Date.now();
-  const conn = await createConnection({ plugin: alice, destinationAccount, sharedSecret, slippage: 0.02 });
+  // STREAM finds the exchange rate with test packets that time out after thirty seconds
+  // whatever the expiry says; across two clusters a reply takes some fifty (a round trip is
+  // six consensus rounds, each some seven seconds on mainnet), so the rate is given: XAH to
+  // XAH less two fees of 25 bps, within the slippage allowed.
+  const conn = await createConnection({ plugin: alice, destinationAccount, sharedSecret, slippage: 0.02, getExpiry: () => new Date(Date.now() + PACKET_EXPIRY_MS), ...(BOB_CLUSTER ? { exchangeRate: 0.995 } : {}) });
   say(`STREAM connection established in ${Date.now() - t0} ms`);
   const stream = conn.createStream();
   const t1 = Date.now();
   stream.setSendMax(AMOUNT.toString());
   await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`stalled: sent ${stream.totalSent}`)), 240000);
+    const timer = setTimeout(() => reject(new Error(`stalled: sent ${stream.totalSent}`)), BOB_CLUSTER ? 600000 : 240000);
     stream.on('outgoing_money', (a) => { say(`  packet fulfilled: +${XAH(a)}`); if (BigInt(stream.totalSent) >= AMOUNT) { clearTimeout(timer); resolve(); } });
     stream.on('error', (e) => { clearTimeout(timer); reject(e); });
   });

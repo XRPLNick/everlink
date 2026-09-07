@@ -40,7 +40,7 @@ async function probe(node) {
     try { nomadLog = await read({ t: 'diag', events: 4, filter: 'nomad lcl' }, 30000); } catch (e) { nomadLog = null; }
     // The link to other clusters: what the bridge carried, signed, read and could not read.
     let peerLog = null;
-    try { peerLog = await read({ t: 'diag', events: Number(process.env.EVERLINK_PEER_EVENTS || 40), filter: process.env.EVERLINK_PEER_FILTER || 'carry|submit done|domain|mailbox|does not verify|envelope' }, 30000); } catch (e) { peerLog = null; }
+    try { peerLog = await read({ t: 'diag', events: Number(process.env.EVERLINK_PEER_EVENTS || 60), filter: process.env.EVERLINK_PEER_FILTER || 'hello|neighbour r|does not verify|payout|inputs collected: 1|inputs collected: 2' }, 30000); } catch (e) { peerLog = null; }
     const adv = s2.ledgerSeqNo > s1.ledgerSeqNo;
     say(`${node.domain}:${node.userPort} ${node.host}  connected in ${Date.now() - t0} ms; hp ${s2.hpVersion}; ledger ${s1.ledgerSeqNo} -> ${s2.ledgerSeqNo} after 7 s (${adv ? 'ADVANCING' : 'STUCK'}); vote ${s2.voteStatus}; unl ${s2.currentUnl.length} [${s2.currentUnl.map((u) => String(u).slice(0, 10)).join(' ')}]; peers ${(s2.peers || []).length}`);
     say(`  contract: ${info && info.connectorAddress ? `${info.connectorAddress} master ${info.masterAddress} rounds ${info.rounds} stats ${JSON.stringify(info.stats)}` : JSON.stringify(info)}`);

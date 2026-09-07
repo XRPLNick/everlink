@@ -9,7 +9,10 @@ changing as little as possible of what peers already do; and rebuilt in a fifth 
 when the first two mainnet clusters to try the link showed that its A → B half could not work
 on HotPocket at all (§"The carry that never was"). Where the built thing differs from the
 design as written, the section "Built" says how, and the paragraphs below say what the code
-does; the mainnet proof waits for two clusters that both run it.*
+does. Proved on mainnet at 07:08 UTC on 7 September 2026: Alice at the seventeenth cluster
+paid Bob at the sixteenth 0.5 XAH over STREAM, three packets across the two clusters, settled
+by claims on the channel the seventeenth had opened to the sixteenth, both books agreeing
+after ([proof.md](proof.md#day-five-night-the-sixteenth-and-seventeenth-clusters-and-the-first-payment-across-two-clusters)).*
 
 ## Built
 
@@ -195,7 +198,11 @@ node of either cluster can invent a message; forging one takes a quorum of the o
 which is to say the other cluster. That is the property the whole design is built around, and
 it costs one round of latency per direction per cluster: an entry written in A's round is
 signed in that round's batch, read by B's nodes in B's next round and taken then, and B's
-answer comes back the same way.
+answer comes back the same way. On mainnet, where a cluster's rounds are some seven seconds
+apart and an input takes two of them to become an output, a packet from Alice at A to Bob at
+B and back took 45–48 seconds on the night of the proof: STREAM's thirty-second packets
+cannot cross two clusters there, sixty-second ones can (`maxHoldMs`), and a sender is well
+advised to size its packets to the neighbour cap itself rather than find it by halving.
 
 ### The carry that never was
 

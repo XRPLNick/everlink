@@ -41,8 +41,13 @@ The first cross-cluster payment did not go through: the first attempt found that
 cluster spoke first, the second that HotPocket drops the input of a user who leaves before a
 ledger takes it — which a one-round contract process always does — so the link's pushing half
 had never delivered anything. Pinned by a probe, rebuilt the same night as a page the
-neighbour reads ([peering.md](docs/peering.md#the-carry-that-never-was)); the proof waits for
-two clusters that both run it.
+neighbour reads ([peering.md](docs/peering.md#the-carry-that-never-was)), and two more clusters
+went up on that: **at 07:08 UTC Alice at the seventeenth cluster paid Bob at the sixteenth
+0.5 XAH over STREAM** — three packets across the two clusters, each a claim on the channel one
+cluster had opened to the other under its threshold key, both clusters' books agreeing after
+([the night](docs/proof.md#day-five-night-the-sixteenth-and-seventeenth-clusters-and-the-first-payment-across-two-clusters)).
+The payment also caught a rule that gave a fulfilled packet away when a round missed the
+receiver's connection; that sweep is gone.
 
 Every mainnet transaction, with hashes and signers, is laid out for independent checking in
 [docs/proof.md](docs/proof.md), with a packet-level trace of a payment through the cluster
