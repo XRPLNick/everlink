@@ -79,7 +79,9 @@ itself. **`F02 that account is not a cluster this connector can reach`** — the
 Everlink `Domain` (or the lookup found none; it is tried again after a thousand rounds).
 **`T01 neighbour is not present`** — the cluster is known but has not been heard from within
 `clusterPresenceRounds`: its nodes are down, unreachable, or it has not read this cluster's
-mailbox for it lately. **`T04 no float at the neighbour yet …`** / **`… being topped up`** —
+mailbox for it lately. Right after a lookup this is normal for a few rounds: the two clusters
+greet each other with signed heartbeats and each becomes present to the other when its greeting
+verifies (about ten rounds in all); STREAM retries by itself. **`T04 no float at the neighbour yet …`** / **`… being topped up`** —
 this cluster is opening or funding its channel to that cluster, a ledger transaction away:
 retry in a few rounds. **`T04 the cap on what the neighbour may hold of ours is reached`** —
 `neighbourBalanceCapDrops` of this cluster's money is free or in flight at that cluster (or

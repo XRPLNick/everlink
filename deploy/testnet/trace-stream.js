@@ -134,6 +134,28 @@ async function main() {
   await bob.setPayoutAddress(bobX.address, null, { channel: BOB_CHANNEL });
   if (BOB_CHANNEL) say(`Bob asks to be paid by claims on a channel of the cluster's (its key: ${info.thresholdKey ? info.thresholdKey.pub.slice(0, 14) + '…' : 'none yet!'})`);
 
+  // Across two clusters, the first packets are refused while Alice's cluster looks Bob's up by
+  // its account's Domain (T01), opens a channel to it and signs the first claim (T04): a small
+  // probe every few seconds until the route is there, so that STREAM meets a ready link and the
+  // trace shows the link being made.
+  if (BOB_CLUSTER) {
+    const IlpPacket = require('ilp-packet');
+    const crypto = require('crypto');
+    const dest = `${infoB.connectorAddress}.${bob.publicKey}.warm`;
+    say(`warming the link: probes to ${dest} until Alice's cluster can pay Bob's for them ...`);
+    let ready = false;
+    for (let i = 0; i < 40 && !ready; i++) {
+      const probe = IlpPacket.serializeIlpPrepare({ amount: '100', destination: dest, expiresAt: new Date(Date.now() + 40_000), executionCondition: crypto.randomBytes(32), data: Buffer.alloc(0) });
+      let code = '?'; let message = '';
+      try { const r = IlpPacket.deserializeIlpPacket(await alice.sendData(probe)); if (r.type === IlpPacket.Type.TYPE_ILP_REJECT) { code = r.data.code; message = r.data.message; } else code = 'FULFILL'; } catch (e) { message = String(e && e.message ? e.message : e); }
+      say(`  probe ${i + 1}: ${code} ${message}`.trimEnd());
+      ready = !(code === 'T01' || (code === 'T04' && /neighbour|float|cluster/i.test(message)) || code === '?');
+      if (!ready) await sleep(5000);
+    }
+    say(ready ? 'the link is up: Bob\'s cluster answers through it' : 'NOTE: the link did not come up in time; STREAM will keep trying');
+    await books('link:');
+  }
+
   // The payment. The receiver's shared secret is kept so the trace can decrypt the STREAM frames.
   const server = await createServer({ plugin: bob });
   let received = 0n;

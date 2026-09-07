@@ -62,8 +62,10 @@ const LEDGERS_UNTIL_LOST = 80;
 // Peering: a neighbour's node is given this long to answer a mailbox read or take a message;
 // the whole neighbour phase of an observation this long, so that a neighbour that is down never
 // costs the ledger's facts. Mainnet HotPocket user connections take a second or two.
-const NEIGHBOUR_TIMEOUT_MS = 8000;
-const NEIGHBOUR_PHASE_MS = 12000;
+const NEIGHBOUR_TIMEOUT_MS = 3000;   // a connection or a read to one node of a neighbour: a node that takes longer is skipped this round (the first mainnet pair stretched every round to the phase budget on one slow node)
+const NEIGHBOUR_PHASE_MS = 4000;     // the whole neighbour phase: never more than a round's worth, whatever the neighbours do
+const NEIGHBOUR_SKIP_ROUNDS = 10;    // a node of a neighbour's that failed is not tried again by this node for this many rounds (its siblings take the turn)
+const ENDPOINTS_FILE = 'everlink-endpoints.json'; // per node, in its cache directory: which of the neighbours' nodes failed lately
 const CARRY_MAX_PER_NEIGHBOUR = 50;
 const CARRY_RESEND_ROUNDS = 2;   // a node carries the same entry to a neighbour again only after this many rounds: the others carry it too, and a neighbour that takes messages but cannot be read would otherwise get every one every round
 const DOMAIN_CACHE_ROUNDS = 20;
@@ -690,6 +692,32 @@ XahauBridge.prototype._accountDomain = async function accountDomain(ctx, xrpl, a
   return domain;
 };
 
+// Which of the neighbours' nodes failed this node lately: per node, outside consensus, kept in the
+// cache directory since the process lives for one round. A failed endpoint is skipped for a while
+// and the neighbour's next node takes the turn, so one dead node never costs a round each round.
+XahauBridge.prototype._endpointMemory = function endpointMemory() {
+  if (this._endpointFails) return this._endpointFails;
+  this._endpointFails = new Map();
+  if (this.cacheDir) { try { for (const [k, v] of Object.entries(JSON.parse(fs.readFileSync(path.join(this.cacheDir, ENDPOINTS_FILE), 'utf8')))) if (Number.isInteger(v)) this._endpointFails.set(k, v); } catch (e) { /* none yet */ } }
+  return this._endpointFails;
+};
+XahauBridge.prototype._endpointFailed = function endpointFailed(endpoint, lcl) {
+  this._endpointMemory().set(endpoint, lcl);
+  if (this.cacheDir) { try { fs.writeFileSync(path.join(this.cacheDir, ENDPOINTS_FILE), JSON.stringify(Object.fromEntries(this._endpointFails))); } catch (e) { /* remembered for this process only */ } }
+};
+// The neighbour's node for this node this round: the one the rotation names, unless it failed
+// lately, in which case the next that did not; when all did, the rotation's own.
+XahauBridge.prototype._pickEndpoint = function pickEndpoint(endpoints, lcl, offset) {
+  const fails = this._endpointMemory();
+  const n = endpoints.length;
+  for (let i = 0; i < n; i++) {
+    const e = endpoints[(lcl + offset + i) % n];
+    const failed = fails.get(e);
+    if (failed === undefined || lcl - failed > NEIGHBOUR_SKIP_ROUNDS) return e;
+  }
+  return endpoints[(lcl + offset) % n];
+};
+
 // A HotPocket client to one endpoint of a neighbour, as a throwaway user; null when it cannot connect.
 XahauBridge.prototype._neighbourClient = async function neighbourClient(endpoint) {
   const HotPocket = require('hotpocket-js-client');
@@ -717,16 +745,21 @@ XahauBridge.prototype._observeNeighbours = async function observeNeighbours(ctx,
     const me = this._nodeIndex(ctx);
     await Promise.all(neighbours.map(async ([account, k]) => {
       const c = state.peers[k].cluster;
-      const endpoint = c.endpoints[(ctx.lclSeqNo + me) % c.endpoints.length];
+      const endpoint = this._pickEndpoint(c.endpoints, ctx.lclSeqNo, me);
       let client = null;
       try {
         client = await this._neighbourClient(endpoint);
-        if (!client) return;
+        if (!client) { this._endpointFailed(endpoint, ctx.lclSeqNo); this.log(`neighbour ${account} via ${endpoint}: no connection; skipped for a while`); return; }
         const res = await Promise.race([client.submitContractReadRequest(JSON.stringify({ t: 'mailbox', for: this.master, after: c.mailboxSeq || 0 })), new Promise((resolve) => setTimeout(() => resolve(null), NEIGHBOUR_TIMEOUT_MS))]);
+        if (!res) { this._endpointFailed(endpoint, ctx.lclSeqNo); this.log(`neighbour ${account} via ${endpoint}: no answer in time; skipped for a while`); return; }
         const page = verifiedMailboxPage(res, { owner: account, reader: this.master, publicKey: c.pub });
         if (page) mailboxes[account] = page;
-        else if (res) this.log(`neighbour ${account} via ${endpoint}: page not signed by its key, or oversized; ignored`);
-      } catch (e) { this.log(`neighbour ${account} via ${endpoint}: ${String(e && e.message ? e.message : e).slice(0, 120)}`); }
+        else {
+          const raw = pageObject(res);
+          if (raw && raw.t === 'mailbox' && !raw.head) this.log(`neighbour ${account} via ${endpoint}: ${raw.known ? 'no signed head yet' : 'does not know us yet'}`);
+          else this.log(`neighbour ${account} via ${endpoint}: page not signed by its key, or oversized; ignored`);
+        }
+      } catch (e) { this._endpointFailed(endpoint, ctx.lclSeqNo); this.log(`neighbour ${account} via ${endpoint}: ${String(e && e.message ? e.message : e).slice(0, 120)}`); }
       finally { if (client) { try { await client.close(); } catch (e) { /* ignore */ } } }
     }));
     if (Object.keys(mailboxes).length) { out.mailboxes = {}; for (const a of Object.keys(mailboxes).sort()) out.mailboxes[a] = mailboxes[a]; }
@@ -738,11 +771,15 @@ XahauBridge.prototype._observeNeighbours = async function observeNeighbours(ctx,
 // entry verify under the neighbour's key (the core checks again; this keeps a lying node's page
 // out of the vote), and only up to a size — it rides in an NPL vote.
 const MAILBOX_PAGE_MAX_BYTES = 262144;
-function verifiedMailboxPage(res, { owner, reader, publicKey }) {
+function pageObject(res) {
   if (!res) return null;
   let raw = res;
   if (Buffer.isBuffer(raw)) raw = raw.toString();
   if (typeof raw === 'string') { if (raw.length > MAILBOX_PAGE_MAX_BYTES) return null; try { raw = JSON.parse(raw); } catch (e) { return null; } }
+  return raw && typeof raw === 'object' ? raw : null;
+}
+function verifiedMailboxPage(res, { owner, reader, publicKey }) {
+  const raw = pageObject(res);
   if (!raw || raw.t !== 'mailbox' || !raw.head || typeof raw.head !== 'object') return null;
   const head = { round: raw.head.round, acked: raw.head.acked, seq: raw.head.seq, balance: raw.head.balance, held: raw.head.held, sig: raw.head.sig };
   if (!claims.verifyMailboxHead({ ownerAccount: owner, readerAccount: reader, head, signature: head.sig, publicKey })) return null;
@@ -780,11 +817,11 @@ XahauBridge.prototype._carry = async function carry(ctx, state) {
     const k = state.neighbours && state.neighbours[account];
     const c = k && state.peers[k] && state.peers[k].cluster;
     if (!entries.length || !c || !c.endpoints || !c.endpoints.length) return;
-    const endpoint = c.endpoints[(ctx.lclSeqNo + me + 1) % c.endpoints.length];
+    const endpoint = this._pickEndpoint(c.endpoints, ctx.lclSeqNo, me + 1);
     let client = null;
     try {
       client = await this._neighbourClient(endpoint);
-      if (!client) return;
+      if (!client) { this._endpointFailed(endpoint, ctx.lclSeqNo); return; }
       // All at once, each under its number as the input's nonce, so the neighbour's node has
       // them in order in one round; the submission promise settles when the input is sent.
       const lcl = typeof client.getLcl === 'function' ? await client.getLcl() : null;

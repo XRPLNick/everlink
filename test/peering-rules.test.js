@@ -75,6 +75,42 @@ function neighbourhood(configOverrides = {}) {
   return { s, cfg, b, bKey, alice, go, at, outbox, prepare, from, lcl: () => lcl };
 }
 
+test('peering: the first word — a neighbour just learnt, or one somebody wants to route through, is greeted until it answers; nobody is present before a signed word of theirs', () => {
+  // Learnt at ledger 500 from its Domain (a packet named it): a signed greeting goes out at once,
+  // its mailbox here exists and gets a signed head, and it is not present until it signs back.
+  const cfg = makeConfig({ masterAddress: A_ACCOUNT, feeBps: 100, minExpiryWindowMs: 1000, outChannelDrops: '5000000', reserveDrops: '20000000' });
+  const s = initialState();
+  const b = edKeys(); const bKey = clusterPeerKey(b.publicKey);
+  const alice = H.channelKeys(); const chA = 'A'.repeat(64);
+  let lcl = 500;
+  const go = (ts, inputs = [], f = null) => processRound(s, cfg, { timestamp: ts, lclSeqNo: ++lcl, connected: new Set([H.PEER_A]), inputs, facts: f });
+  const outbox = () => (s.outboxes[B_ACCOUNT] ? s.outboxes[B_ACCOUNT].entries : []);
+  const prepare = (id, ts) => { const { condition } = H.condition(); return H.prepareInput(id, { amount: 1000, destination: `${cfg.ilpAddress}.${B_ACCOUNT}.bob`, expiresAt: ts + 40_000, condition }); };
+  go(T0, [{ peer: H.PEER_A, raw: H.claimInput(chA, 10_000_000, alice.privateKey) }], { ledgerIndex: 7, masterBalance: '40000000', evrBalance: '30', channelsComplete: true, thresholdKey: KEY, endpoints: ['sim://a'], channels: [H.channelFact(chA, { account: alice.address, publicKey: alice.publicKey, amount: 20_000_000 })] });
+  let rc = go(T0 + 1, [{ peer: H.PEER_A, raw: prepare('a0', T0 + 1) }]);
+  assert.equal(H.decodeOut(H.outputsTo(rc, H.PEER_A)[0]).data.message, 'no route to that cluster yet: looking it up');
+  rc = go(T0 + 2, [], { domains: { [B_ACCOUNT]: domainOf(b.publicKey) } });
+  assert.equal(s.neighbours[B_ACCOUNT], bKey);
+  assert.deepEqual(outbox().map((e) => e.m), [{ t: 'ack' }], 'greeted the moment it is known, ledger 500 or not');
+  assert.ok(s.mailboxes[B_ACCOUNT] && s.mailboxes[B_ACCOUNT].headPending, 'its mailbox here exists, its head is being signed');
+  assert.ok(rc.intents.some((i) => i.kind === 'sign' && i.id.startsWith('h')), 'the head sign intent');
+  const info = () => handleReadRequest(s, cfg, H.PEER_A, JSON.stringify({ t: 'info' })).peering.neighbours[0];
+  assert.equal(info().present, false, 'never heard from: not present');
+  rc = go(T0 + 3, [{ peer: H.PEER_A, raw: prepare('a1', T0 + 3) }]);
+  assert.equal(H.decodeOut(H.outputsTo(rc, H.PEER_A)[0]).data.message, 'neighbour is not present');
+  assert.ok(s.peers[bKey].cluster.wanted, 'and wanted');
+  // Greeted again every few rounds while wanted; then it answers (a signed heartbeat): present.
+  signAll(rc);
+  s.outboxes[B_ACCOUNT].entries = []; // as if taken
+  for (let i = 0; i < 4; i++) rc = go(T0 + 4 + i);
+  assert.deepEqual(outbox().map((e) => e.m), [{ t: 'ack' }], 'another greeting');
+  rc = go(T0 + 9, [{ peer: H.PEER_C, raw: envelope({ seq: 1, m: { t: 'ack' }, privateKey: b.privateKey }) }]);
+  assert.equal(info().present, true);
+  rc = go(T0 + 10, [{ peer: H.PEER_A, raw: prepare('a2', T0 + 10) }]);
+  assert.match(H.decodeOut(H.outputsTo(rc, H.PEER_A)[0]).data.message, /no float at the neighbour yet/, 'present: the packet now wants the channel');
+  assert.ok(s.peers[bKey].cluster.wantChannel);
+});
+
 test('peering: a neighbour\'s Fulfill is honoured past the packet\'s own expiry, for the whole of the window shaved off it; a quiet neighbour never has its packets swept', () => {
   const n = neighbourhood();
   const { s, go, at, outbox, prepare, from } = n;

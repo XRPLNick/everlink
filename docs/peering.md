@@ -317,7 +317,11 @@ signature it makes.
 
 **Presence.** Three places in the core equate a peer with a HotPocket user connection, and a
 cluster peer is never connected: it submits and leaves. So a cluster peer is *present* while
-a signed word of its — an envelope, a head — arrived within `clusterPresenceRounds`; a packet
+a signed word of its — an envelope, a head — arrived within `clusterPresenceRounds`, and never
+before the first; and since a cluster that waited for the other to speak first would wait for
+ever (the first mainnet pair did, for a round of probes, until this was written), a neighbour
+just learnt from its Domain, or one somebody wants to route through, is greeted with a signed
+heartbeat every few rounds until it answers, and answers a greeting the same way; a packet
 towards it is never swept for its absence (quiet is not gone: it may still be fulfilling, and
 its answer is money on both books) but expires on its own clock, at the sender's expiry or
 the window after its own; its outputs go to its mailbox instead of a connection; and the

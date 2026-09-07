@@ -28,8 +28,10 @@ const waitFor = (cluster, pred, maxRounds) => new Promise((resolve, reject) => {
 
 test('two clusters peer over the ledger and the link: Alice at A pays Bob at B by a claim that rides with the packet; a second payment spends the float; a rejection refunds both books', async (t) => {
   const mock = new MockXahau();
-  const A = createSimConnector({ mock, masterAddress: A_ACCOUNT, roundTimeMs: 30, config: { feeBps: 100, outChannelDrops: '5000000', neighbourBalanceCapDrops: '1000000' } });
-  const B = createSimConnector({ mock, masterAddress: B_ACCOUNT, roundTimeMs: 30, config: { feeBps: 100 } });
+  // Both clusters have run a while (a young ledger hid the greeting rule: a neighbour never heard
+  // from counted as present in a cluster's first rounds, and the first mainnet pair waited on each other).
+  const A = createSimConnector({ mock, masterAddress: A_ACCOUNT, roundTimeMs: 30, startLcl: 1000, config: { feeBps: 100, outChannelDrops: '5000000', neighbourBalanceCapDrops: '1000000' } });
+  const B = createSimConnector({ mock, masterAddress: B_ACCOUNT, roundTimeMs: 30, startLcl: 2000, config: { feeBps: 100 } });
   t.after(async () => { await A.cluster.stop(); await B.cluster.stop(); });
   const FEE = 12n * 5n;
   const aliceKeys = H.channelKeys(); mock.fund(aliceKeys.address, 30_000_000n);

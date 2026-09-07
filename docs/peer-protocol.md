@@ -230,7 +230,7 @@ prepaid.
 | `F02` | `connector has handed over to its successor at r…: reconnect there (see the info read request)` | This connector has been succeeded ([money.md](money.md#succession-the-heir)); your balance is with the heir under the same key. `info` has its address and node endpoints. |
 | `F08` | `packet exceeds maximum amount` | Amount above `maxPacketAmount`; the data field carries the received and maximum amounts (RFC 27 F08 format), which STREAM uses to size its packets. |
 | `R00` | `transfer timed out` | The forwarded packet expired without a reply. |
-| `R02` | `insufficient timeout` | Your `expiresAt` leaves less than two expiry windows. |
+| `R02` | `insufficient timeout` | Your `expiresAt` leaves less than two expiry windows (towards another cluster: the cluster-hop window plus one ordinary one). |
 | `T01` | `peer is not connected` / `peer disconnected` | The destination peer has no connection to the cluster (now, or it dropped while your packet was pending). |
 | `T01` | `no route to that cluster yet: looking it up` / `neighbour is not present` | The destination is another cluster: this one is reading its account's `Domain` for the first time (retry in a few rounds), or has not heard from it lately. |
 | `F02` | `that account is not a cluster this connector can reach` | The account in the destination has no Everlink `Domain` (checked within the last thousand rounds). |

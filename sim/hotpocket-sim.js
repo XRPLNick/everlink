@@ -117,7 +117,7 @@ class NplBus {
 }
 
 class SimCluster extends EventEmitter {
-  constructor({ nodeCount = 3, roundTimeMs = 50, contractId = 'everlink-sim', handler, baseDir = null, clock = () => Date.now() } = {}) {
+  constructor({ nodeCount = 3, roundTimeMs = 50, contractId = 'everlink-sim', handler, baseDir = null, clock = () => Date.now(), startLcl = 0 } = {}) {
     super();
     if (typeof handler !== 'function') throw new Error('handler(ctx) required');
     this.handler = handler;
@@ -132,7 +132,7 @@ class SimCluster extends EventEmitter {
       fs.mkdirSync(stateDir, { recursive: true });
       this.nodes.push({ index: i, ...keys, stateDir });
     }
-    this.lclSeqNo = 0;
+    this.lclSeqNo = startLcl; // a cluster that has run a while already (a rule that depends on a young ledger hides there)
     this.lclHash = '0'.repeat(64);
     this.users = new Map(); // pub -> { queue: [], emitter, connected }
     this._timer = null;

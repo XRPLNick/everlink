@@ -421,6 +421,10 @@ class RoundContext {
     } else { p.cluster.endpoints = domain.endpoints; p.cluster.pub = domain.pub; p.cluster.domainLcl = this.lcl; }
     p.payoutAddress = account; p.payoutTag = null; // its home is its account
     state.neighbours[account] = key;
+    // Its mailbox here exists from now on, empty, so that its head can be signed and its nodes
+    // find a signed word of ours when they read — which is how we become present to it.
+    if (!state.mailboxes) state.mailboxes = {};
+    if (!state.mailboxes[account]) state.mailboxes[account] = { seq: 0, entries: [], head: null, headPending: null };
     return p;
   }
   // A peer record under a new key: everything that names the old key names the new one.
@@ -473,7 +477,8 @@ class RoundContext {
   isPresent(peer) {
     const p = this.state.peers[peer];
     if (!p || !p.cluster) return this.connected.has(peer);
-    return this.lcl - (p.cluster.lastSeenLcl || 0) <= this.config.clusterPresenceRounds;
+    if (!p.cluster.lastSeenLcl) return false; // never heard from: not present, however young the cluster
+    return this.lcl - p.cluster.lastSeenLcl <= this.config.clusterPresenceRounds;
   }
   // Our channel to a neighbour, under the key we sign with, open and not closing.
   channelTo(peer) {
@@ -677,7 +682,7 @@ class RoundContext {
     const c = p.cluster;
     const at = c.at;
     const account = c.account;
-    if (!this.isPresent(hop)) return rej('T01', 'neighbour is not present');
+    if (!this.isPresent(hop)) { c.wanted = this.lcl; return rej('T01', 'neighbour is not present'); } // greeted below (planPeering) until it answers
     if (this.mismatched(c)) return rej('T04', `neighbour's books do not match ours (${c.mismatch.reason})`);
     const ob = state.outboxes[account];
     if (ob && ob.entries.length + 2 > OUTBOX_MAX_ENTRIES) return rej('T03', 'too many messages waiting for the neighbour');
@@ -759,9 +764,15 @@ class RoundContext {
       // to our account, asked for until it is paid (its payout to us is its ordinary one).
       const reportedFree = c.reported ? toSigned(c.reported.balance) : 0n;
       if (winding && (this.usableAt(p) >= toBig(config.lastWillMinDrops) || reportedFree >= toBig(config.lastWillMinDrops)) && this.lcl - (c.withdrawLcl || -1e9) >= WITHDRAW_ASK_ROUNDS) { this.outboxPush(account, { t: 'withdraw' }); c.withdrawLcl = this.lcl; }
-      // A heartbeat when we have nothing else to say for a while and they are there to hear it.
+      // A heartbeat when we have nothing else to say for a while and they are there to hear it —
+      // or when nobody has heard from them yet and we have a reason to be heard: a neighbour just
+      // learnt from its Domain, or one somebody wants to route through. Presence is a signed word
+      // each way, and the first word has to come from somewhere (a cluster that waited for the
+      // other to speak first would wait for ever; the first mainnet pair did, for a round of probes).
       const quiet = !ob || !ob.entries.length;
-      if (quiet && this.lcl - (c.lastAckLcl || 0) >= HEARTBEAT_ROUNDS && (this.lcl - (c.lastSeenLcl || 0) <= config.clusterPresenceRounds * 4 || c.wantChannel)) { this.outboxPush(account, { t: 'ack' }); c.lastAckLcl = this.lcl; }
+      const heard = this.lcl - (c.lastSeenLcl || 0) <= config.clusterPresenceRounds * 4;
+      const reason = c.wantChannel || this.lcl - (c.wanted || -1e9) <= config.clusterPresenceRounds * 4 || this.lcl - (c.since || 0) <= config.clusterPresenceRounds * 4;
+      if (quiet && this.lcl - (c.lastAckLcl || 0) >= HEARTBEAT_ROUNDS && (heard || reason)) { this.outboxPush(account, { t: 'ack' }); c.lastAckLcl = this.lcl; }
       // An entry nobody acknowledged for ages carries a packet long expired, or a claim that is
       // sent again above: its body becomes a bare ack under the same number, signed afresh —
       // the number stays, so the neighbour never waits for a message that will not come.
@@ -1315,7 +1326,9 @@ class RoundContext {
 
     const inExpiresAt = prepare.expiresAt.getTime();
     const window = cluster ? config.clusterHopWindowMs : config.minExpiryWindowMs;
-    if (!(inExpiresAt > this.ts + 2 * window)) return rej('R02', 'insufficient timeout');
+    // Enough time left for the shave and one ordinary window beyond it (towards a neighbour the
+    // shave is the larger one; asking for two of it wanted 24 s of a 30-s packet after a slow round).
+    if (!(inExpiresAt > this.ts + window + config.minExpiryWindowMs)) return rej('R02', 'insufficient timeout');
     // A packet is held for at most maxHoldMs whatever its expiry says (as ilp-connector does):
     // the destination sees the shorter expiry, and the sender's funds — or credit — are back
     // by then. Otherwise a sender could park holds for a year.
@@ -2325,7 +2338,7 @@ function handleReadRequest(state, config, peer, raw) {
             const rc = new RoundContext(state, config, { timestamp: 0, lclSeqNo: state.rounds });
             const at = c.at || {};
             return {
-              account, key: k, endpoints: c.endpoints, present: state.rounds - (c.lastSeenLcl || 0) <= config.clusterPresenceRounds, theirBalanceHere: p.balance,
+              account, key: k, endpoints: c.endpoints, present: !!c.lastSeenLcl && state.rounds - c.lastSeenLcl <= config.clusterPresenceRounds, theirBalanceHere: p.balance,
               // Ours there, by our book: usable now (acknowledged claims and those on their way,
               // less what is in flight), in flight, earned by it, signed for, paid back, and
               // what it holds of ours unearned — which the cap is on.
