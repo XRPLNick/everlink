@@ -52,26 +52,26 @@ receiver's connection; that sweep is gone.
 Every mainnet transaction, with hashes and signers, is laid out for independent checking in
 [docs/proof.md](docs/proof.md), with a packet-level trace of a payment through the cluster
 ([docs/proof/stream-trace.txt](docs/proof/stream-trace.txt)); the deployment transcript is in
-[deploy/testnet/README.md](deploy/testnet/README.md). 65 tests (`npm test`) cover the core, the
-simulator, the plugin with STREAM end-to-end, the production bridge and two clusters peering;
-the local `hpdevkit` run is in `deploy/local/`.
+[deploy/testnet/README.md](deploy/testnet/README.md). 78 tests (`npm test`) cover the core, the
+simulator, the plugin with STREAM end-to-end, the production bridge, two-cluster peering,
+multi-hop channel-bonded routing, neighbour succession carry-over, and ledger-verified neighbour
+payouts; the local `hpdevkit` run is in `deploy/local/`.
 
 ```
 npm install --ignore-scripts      # blake3 (a hotpocket-js-client dep) tries to download a native build otherwise
-npm test                           # core, simulator, plugin + STREAM end-to-end, production bridge, round diagnostics
-npm run demo                       # narrated run: pay, settle, pay the hosts
+npm test                           # core, simulator, plugin + STREAM end-to-end, peering, multi-hop, production bridge
+npm run demo                       # narrated single-cluster run: pay, settle, pay the hosts
+npm run demo:multihop              # narrated 3-cluster multi-hop run: Alice -> A -> B -> C -> Bob
+npm run deploy:local               # cross-platform local 3-node hpdevkit cluster (Linux / macOS / Windows)
+npm run deploy:mainnet             # cross-platform Evernode deployment CLI (--stage hosts|keys|deploy|demo|trace|status|...)
 ```
 
 **Documentation** for developers connecting a peer — getting started, the peer protocol, the
 plugin API, the money model, configuration, troubleshooting — is in [docs/](docs/README.md).
-The next shape — clusters as each other's peers, a network instead of a hub, each cluster
-signing as one key and funding the other through a payment channel — is designed in
-[docs/peering.md](docs/peering.md) and §12 of the design note, and built: two simulated
-clusters on one mock ledger carry a payment from Alice at one to Bob at the other, settling
-between themselves by claims that ride with the packets. The first mainnet pair to try it
-(7 September 2026) found the link's pushing half could not work on HotPocket, and the link
-was turned around the same night (§"The carry that never was"); the mainnet proof waits for
-two clusters that both run that.
+The network layer — clusters as each other's peers, channel-bonded multi-hop routing beyond direct
+neighbours (`Alice → A → B → C → Bob`), automatic neighbour succession carry-over, and
+ledger-verified neighbour payouts — is designed in [docs/peering.md](docs/peering.md) and built
+and verified end-to-end in `test/multihop.test.js` and `npm run demo:multihop`.
 
 ## What it does
 
@@ -140,17 +140,20 @@ two clusters that both run that.
   can sign a Xahau payment-channel claim of its own: a peer that asks is paid by claims on a
   channel the cluster opens to its address, instant and fee-free
   ([docs/money.md](docs/money.md#paying-out-by-claim-the-connectors-own-channels)). Simulator only so far.
-* **Clusters as each other's peers.** With the key, another cluster is a peer like anyone:
-  known by its account, whose `Domain` names its key and its nodes; funded here by a channel
-  from its account and a claim that rides with every packet; everything either says to the
-  other in a page its key signs and the other's nodes read and vote in as facts — nothing is
-  pushed but a hello, since HotPocket keeps no input from a user that leaves, and a contract
-  process leaves every round. Each keeps its own book of its money at the
-  other, which the other's signed word can lower and never raise, and what a neighbour holds
-  unearned is capped — the most its lie could cost, once. Addresses carry the account
-  (`g.everlink.<account>.<key>`); a packet for another account's peers goes to that cluster.
-  Proven in the simulator, two clusters on one ledger, Alice at one paying Bob at the other
-  ([docs/peering.md](docs/peering.md)); mainnet next.
+* **Clusters as each other's peers — and multi-hop routes beyond neighbours.** With the key,
+  another cluster is a peer like anyone: known by its account, whose `Domain` names its key and
+  its nodes; funded here by a channel from its account and a claim that rides with every packet;
+  everything either says to the other in a page its key signs and the other's nodes read and vote
+  in as facts — nothing is pushed but a hello. Each keeps its own book of its money at the other,
+  which the other's signed word can lower and never raise, and what a neighbour holds unearned is
+  capped (cap headroom is restored only when a neighbour's payout is verified on-ledger; fake
+  payouts are written down as losses). Beyond direct neighbours, a cluster advertises onward
+  routes (`head.routes`) backed by its open payment channels, and every receiving cluster verifies
+  each transit channel directly on the ledger before routing along it (*a route exists exactly
+  where money already does*), up to `maxRouteHops` (default 4). Neighbour succession carries over
+  automatically when a neighbour hands over to its heir. Addresses carry the account
+  (`g.everlink.<account>.<key>`); proven across 3- and 4-cluster paths in the simulator and
+  production bridge tests ([docs/peering.md](docs/peering.md), `npm run demo:multihop`).
 
 ## Layout
 
@@ -164,7 +167,7 @@ contract/            the HotPocket contract (bundled with ncc for deployment)
 plugin/              ilp-plugin-hotpocket: the ilp-plugin interface over the HotPocket user channel
 sim/                 in-process HotPocket simulator + mock Xahau (channels, multisig, DEX, leases)
 test/                unit, simulator, STREAM end-to-end and production-bridge tests
-deploy/              local (hpdevkit) and Evernode (evdevkit) kits; deploy/windows/ has the double-click launchers
+deploy/              cross-platform local (hpdevkit) and Evernode (evdevkit) kits: deploy/local/run.js (.sh), deploy/testnet/run.js (.sh)
 docs/                documentation (start at docs/README.md), design document, proof.md and the evidence
 ```
 
@@ -190,8 +193,10 @@ Outputs: `ilp`, `claim_ack`, `payout {submitted|validated|failed}`, `last_will`,
 * **Two rounds per hop.** A packet crosses the contract in two consensus rounds (Prepare in /
   out, Fulfill in / out). Throughput comes from batching many packets per round, not from
   per-packet speed; `minExpiryWindowMs` must exceed two rounds.
-* **Hub, not mesh.** Contracts cannot deterministically dial out, so every peer connects in.
-  Routes are the connector's own peers only (no route announcements = no hijacking).
+* **Channel-bonded network, not an open mesh.** Peers connect in to a cluster, and clusters peer
+  with each other by reading each other's FROST-signed pages. Multi-hop route announcements
+  (`head.routes`) are believed only when every transit payment channel in the path is verified
+  open and funded on the Xahau ledger — preventing spoofed route hijacking.
 * **Control.** No admin key exists in the protocol: no upgrade message, no privileged peer, no
   parameter change at runtime. Hosts can only co-sign what consensus produced. That maps onto
   the "non-controlling developer or provider" test in the Blockchain Regulatory Certainty Act

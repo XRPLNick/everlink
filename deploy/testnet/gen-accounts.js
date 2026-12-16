@@ -42,9 +42,9 @@ if (fs.existsSync(peersFile)) {
 }
 console.log('');
 console.log('Fund these from your own wallet (Xahau mainnet):');
-console.log(`  tenant / connector account  ${tenant.address}   10 XAH  + a little EVR (1 EVR is plenty; send it AFTER run-mainnet.cmd has set the trust line)`);
+console.log(`  tenant / connector account  ${tenant.address}   10 XAH  + a little EVR (1 EVR is plenty; send it AFTER deploy sets the trust line)`);
 console.log(`  Alice (payer)               ${peers.alice.address}    8 XAH  (5 go into her payment channel)`);
 console.log(`  Bob (payee)                 ${peers.bob.address}    2 XAH  (account reserve; he receives the payout)`);
 console.log('');
-console.log('Then: run-mainnet.cmd (sets the EVR trust line, buys 3 leases, installs the 3-signer list, uploads the contract)');
-console.log('      run-mainnet-demo.cmd (Alice pays Bob 1 XAH through the cluster; the cluster settles on Xahau)');
+console.log('Then: npm run deploy:mainnet                          (sets the EVR trust line, buys 3 leases, installs the 3-signer list, uploads the contract)');
+console.log('      npm run deploy:mainnet -- --stage demo          (Alice pays Bob 1 XAH through the cluster; the cluster settles on Xahau)');

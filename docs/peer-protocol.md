@@ -193,7 +193,7 @@ returns `err: read-only request sent as input`.
 | `{"t":"balance"}` | `balance` (drops available), `held` (drops in flight), `payoutAddress`, `pendingPayout` (the payout record in progress, or `null`), `lastWillTo` (`{ address, tag, source: "settle_to" \| "channel" }` — where the last will would pay you — or `null`), `inherited` (the hand-over payments from the predecessor credited to you: `tx`, `amt`), `lpShares` (your shares of the pool), `channelPayouts` (whether you asked to be paid by claim), `outChannel` (the connector's channel to your address, or `null`: `id`, `publicKey`, `amount` funded, `claimed` — the cumulative total signed for you —, `redeemed` on the ledger, `sig` — the latest claim's signature, in case you lost the output —, `expiration`, `settleDelay`) |
 | `{"t":"pool"}` | the [pool](money.md#liquidity-providers-shares-of-the-pool): `poolValue` (drops the pool is worth: ledger balance plus unredeemed claims, less what is owed and the ledger reserve), `liquidValue` (what could be paid out now beyond everything owed, keeping the operating reserve: the most a sale may turn into balance), `totalShares`, `ownShares` (the cluster's own, for the float it began with), `providerShares`, `yourShares`, `yourValue` (what they are worth now), `sellableShares` (how many of yours would sell now), `minDeposit`, `cap`, `startedLcl` (the round the pool began, or `null`), `open` (`false` once a wind-down or hand-over has begun: no deposits, no sales, a cash-out to come) |
 | `{"t":"channels"}` | the channels bound to you — `id`, `owner`, `publicKey`, `fundedAmount`, `ledgerBalance` (already redeemed on-ledger), `lastClaimAmount`, `expiration`, `settleDelay`, `redeemPending`, `closePending` |
-| `{"t":"mailbox","for":"r…","after":k}` | The page this cluster keeps for the cluster with account `for` ([peering](#peering-another-cluster-as-a-peer)) — everything it has to say to it: `head` (`round`, `acked` — how far this cluster has taken that cluster's page —, `seq` of the newest entry, that cluster's `balance` and `held` here, and `sig`, this cluster's key's signature over it all; `null` until the key has signed one), `entries` (up to a hundred of the signed entries with `seq` > `after` and ≤ `head.seq`, each `{ seq, m, sig }` and, for a claim, `csig`, the claim's own signature), `known` (whether that cluster is a neighbour here). Public, like a balance read: nothing in it moves money, and everything in it is signed. |
+| `{"t":"mailbox","for":"r…","after":k}` | The page this cluster keeps for the cluster with account `for` ([peering](#peering-another-cluster-as-a-peer)) — everything it has to say to it: `head` (`round`, `acked` — how far this cluster has taken that cluster's page —, `seq` of the newest entry, that cluster's `balance` and `held` here, optional `routes` — channel-bonded multi-hop route announcements `{ target, path, channels }` when onward routes exist —, and `sig`, this cluster's key's signature over it all; `null` until the key has signed one), `entries` (up to a hundred of the signed entries with `seq` > `after` and ≤ `head.seq`, each `{ seq, m, sig }` and, for a claim, `csig`, the claim's own signature), `known` (whether that cluster is a neighbour here). Public, like a balance read: nothing in it moves money, and everything in it is signed. |
 
 Amounts are decimal strings of drops throughout. `balance` can dip below zero by at most the
 probe credit (0.01 XAH) while a probe packet is in flight; it is never charged beyond what you
@@ -233,9 +233,9 @@ prepaid.
 | `F02` | `connector has handed over to its successor at r…: reconnect there (see the info read request)` | This connector has been succeeded ([money.md](money.md#succession-the-heir)); your balance is with the heir under the same key. `info` has its address and node endpoints. |
 | `F08` | `packet exceeds maximum amount` | Amount above `maxPacketAmount`; the data field carries the received and maximum amounts (RFC 27 F08 format), which STREAM uses to size its packets. |
 | `R00` | `transfer timed out` | The forwarded packet expired without a reply. |
-| `R02` | `insufficient timeout` | Your `expiresAt` leaves less than two expiry windows (towards another cluster: the cluster-hop window plus one ordinary one). |
+| `R02` | `insufficient timeout` | Your `expiresAt` leaves less than two expiry windows (towards another cluster: `routeHops × clusterHopWindowMs + minExpiryWindowMs`). |
 | `T01` | `peer is not connected` | The destination peer has no connection to the cluster in this round. |
-| `T01` | `no route to that cluster yet: looking it up` / `neighbour is not present` | The destination is another cluster: this one is reading its account's `Domain` for the first time (retry in a few rounds), or has not heard from it lately. |
+| `T01` | `no route to that cluster yet: looking it up` / `no route to that cluster yet: verifying channel path on ledger` / `neighbour is not present` | The destination is another cluster: this one is reading its account's `Domain`, verifying an announced multi-hop path's transit channels on the ledger, or has not heard from the neighbour lately. |
 | `F02` | `that account is not a cluster this connector can reach` | The account in the destination has no Everlink `Domain` (checked within the last thousand rounds). |
 | `T03` | `too many packets in flight` | More than `maxPendingPerPeer` (500) of your Prepares are pending. |
 | `T03` | `too many messages waiting for the neighbour` | Five hundred messages to that cluster await its acknowledgement; it is slow or away. |
@@ -288,11 +288,12 @@ it says hello. The whole of it is in [peering.md](peering.md); on the wire it is
 Both clusters keep a channel to the other's account for their own packets, claim on it with
 every packet (the claim precedes the packet in the sequence), and keep two books of the money
 each holds of the other's ([money.md](money.md#peering-money-at-a-neighbour)). `info.peering`
-shows this cluster's `domain`, `endpoints`, and `neighbours` (`account`, `key`, `endpoints`,
+shows this cluster's `domain`, `endpoints`, `neighbours` (`account`, `key`, `endpoints`,
 `present`, `theirBalanceHere`, `oursThere` — `balance` usable there, `held`, `spent`,
-`claimed`, `paidOut`, `unearned`, `writtenDown` —, `channel` — this cluster's channel to it:
-`id`, `amount`, `claimed`, `acked` —, `reported` — its last signed word about our money there —,
-`mismatch`) and the `caps`.
+`claimed`, `paidOut`, `verifiedPaidOut`, `unearned`, `writtenDown` —, `channel` — this cluster's
+channel to it: `id`, `amount`, `claimed`, `acked` —, `reported` — its last signed word about our
+money there —, `mismatch`, `successor`), `routes` (ledger-verified multi-hop routes: `target`,
+`nextHop`, `hops`, `path`, `channels`, `funded`), and `caps` (including `maxRouteHops`).
 
 ## Limits and timing
 

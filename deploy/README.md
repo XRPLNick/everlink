@@ -1,20 +1,21 @@
 # Deploying Everlink
 
-Two kits, both driven by PowerShell scripts with `.cmd` launchers in `deploy/windows/`
-(they were written on Windows; every step is a plain `node` or dev-kit command and ports to a
-shell script in minutes). Everything a run produces goes under `deploy/<kit>/out/`, which is
-git-ignored, as are all key files.
+Two cross-platform kits driven by Node.js CLIs (`deploy/local/run.js` and `deploy/testnet/run.js`,
+with thin POSIX shell wrappers `run.sh` and `npm run deploy:*` scripts — works identically on
+Linux, macOS, and Windows with zero PowerShell or `.cmd` dependencies). Everything a run produces
+goes under `deploy/<kit>/out/`, which is git-ignored, as are all key files.
 
 ## `deploy/local/` — a 3-node HotPocket cluster on your machine
 
-`run-local-cluster.cmd` builds the contract (`npm run build:local`: ledger disabled, a 10 XAH
-dev faucet per peer, 1-second rounds), deploys it to a 3-node `hpdevkit` cluster in Docker
-Desktop and runs `demo-real.js`: Alice's plugin connects to node 1, Bob's to node 2, and Alice
-pays Bob 1 XAH with the unmodified `ilp-protocol-stream`. Observed on a laptop: STREAM handshake
-(ILDCP + rate probes) 9.0 s, the 1 XAH payment 5.8 s, fee 0.0025 XAH, identical state hashes
-on all three nodes, clean close. `run-local-ledger.cmd` deploys the `build:local-ledger`
-variant instead — the same contract observing the real Xahau ledger, without signer keys — as a
-soak test for the bridge; `diag-local.js` reads each node's round diagnostics.
+`npm run deploy:local` (or `node deploy/local/run.js` / `./deploy/local/run.sh`) builds the
+contract (`npm run build:local`: ledger disabled, a 10 XAH dev faucet per peer, 1-second rounds),
+deploys it to a 3-node `hpdevkit` cluster in Docker and runs `demo-real.js`: Alice's plugin
+connects to node 1, Bob's to node 2, and Alice pays Bob 1 XAH with the unmodified
+`ilp-protocol-stream`. Observed on a laptop: STREAM handshake (ILDCP + rate probes) 9.0 s, the
+1 XAH payment 5.8 s, fee 0.0025 XAH, identical state hashes on all three nodes, clean close.
+`node deploy/local/run.js --ledger` deploys the `build:local-ledger` variant instead —
+the same contract observing the real Xahau ledger, without signer keys — as a soak test for the
+bridge; `diag-local.js` reads each node's round diagnostics.
 
 `hpdevkit` needs Docker. It is run straight through `node node_modules/hpdevkit/index.js`
 (installed with `--ignore-scripts`, because its `evernode-js-client` dependency otherwise
@@ -33,17 +34,16 @@ hpdevkit deploy dist -m -s <master-account-secret>
 
 ## `deploy/testnet/` — an Evernode cluster (Xahau mainnet, testnet or devnet)
 
-This is the kit that ran on mainnet on 3 and 4 September 2026: `run-mainnet-hosts.cmd`,
-`run-mainnet-keys.cmd`, `run-mainnet.cmd` (`run-mainnet-2h.cmd` for two-moment leases,
-`run-mainnet-2h-known-hosts.cmd` to put hosts known to form a mesh first), `run-mainnet-demo.cmd`,
-`run-mainnet-trace.cmd`, `run-mainnet-status.cmd`, `run-mainnet-probe.cmd`,
-`run-mainnet-withdraw.cmd`, `run-mainnet-retire.cmd`, and for replacing a running cluster by
-its heir `run-mainnet-heir-prepare.cmd`, `run-mainnet-heir.cmd`, `run-mainnet-succeed.cmd`
-(and `run-testnet.cmd` / `run-devnet.cmd` for the test networks, where the accounts come from
-faucets). The full walk-through, the
-transcript of the mainnet run and the lessons from the seven deployments that failed before it
-are in [deploy/testnet/README.md](testnet/README.md); the on-ledger evidence and the packet trace
-are in [docs/proof.md](../docs/proof.md).
+This is the kit that ran on mainnet on 3–7 September 2026, now driven by the cross-platform CLI
+`node deploy/testnet/run.js` (or `./deploy/testnet/run.sh`, or `npm run deploy:mainnet -- ...` /
+`npm run deploy:testnet -- ...`). Stages include `--stage hosts`, `keys`, `deploy` (pass
+`--moments 2` or `--prefer-hosts ...`), `demo`, `trace` (pass `--bob-channel`, or
+`--bob-cluster <path> --hops <n>`), `status` (pass `--cluster <path>`), `probe`, `pool` (pass
+`--read` for read-only), `events`, `withdraw`, `retire`, and succession (`heir-prepare`, `heir`,
+`succeed`). Run `node deploy/testnet/run.js --help` for all flags. The full walk-through, the
+transcript of the mainnet runs and the lessons from the deployments before them are in
+[deploy/testnet/README.md](testnet/README.md); the on-ledger evidence and the packet trace are in
+[docs/proof.md](../docs/proof.md).
 
 Underneath it is plain `evdevkit`:
 
@@ -70,7 +70,7 @@ user port with `ilp-plugin-hotpocket`, open a payment channel *to* the account a
 claims. With `nomad` configured, the cluster renews its own leases (the contract's own loop:
 most urgent node first, one per round, per-node backoff) and replaces dead nodes from the
 account (everpocket `NomadContext`). Retiring the tenant's master key
-(`AccountSet asfDisableMaster`, `run-mainnet-retire.cmd`) once the SignerList is in place and
+(`AccountSet asfDisableMaster`, `node deploy/testnet/run.js --network mainnet --stage retire`) once the SignerList is in place and
 the cluster is keeping itself alive is what makes the cluster the only signer; it is a
 separate launcher a person runs on purpose, because it is irreversible.
 

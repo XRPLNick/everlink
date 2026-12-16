@@ -210,13 +210,18 @@ marked mismatched, the channel closes, and nothing goes through it again. A's lo
 neighbour is therefore at most the cap, once — the honest-quorum assumption a peer makes about
 a cluster's nodes, made by a cluster about its neighbour's, to that amount.
 
-**Coming home.** When A winds down it asks each neighbour for whatever it holds of A's free
-(`withdraw`, every hundred rounds until paid); B pays it to A's account as it pays any peer
-that asks, and B's word that it paid names that fall of B's book a payment rather than a loss
-— which takes the money off the pool's count of A's money at B, and never off the cap's:
-only the ledger could vouch for it, and A does not yet scan its account for a neighbour's
-payments. A's balance at a neighbour that stays quiet is simply left there, spent by the next
-packet through it.
+**Coming home & succession.** When A winds down it asks each neighbour for whatever it holds of
+A's free (`withdraw`, every hundred rounds until paid); B pays it to A's account as it pays any
+peer that asks, and B's word that it paid names that fall of B's book a payment rather than a
+loss — which takes the money off the pool's count of A's money at B, and never off the cap's on
+its own. A's bridge verifies the reported payment hash against the ledger (`neighbourPayoutsWanted`
+via `xrplApi.getTxnInfo`): confirmed payments credit `verifiedPaidOut` and restore cap headroom
+(without double-subtracting from `poolValue`), while unconfirmed or fake hashes are written down
+as losses after `LEDGERS_UNTIL_LOST` and trigger a permanent hard mismatch once losses reach the
+cap. When B hands over to an heir B', B's `successor` and `inherit` payout notices arrive in B's
+signed page; A closes its channel to B (`why: 'succeeded'`), discovers B', receives B''s signed
+`inherited` notice, credits its book at B', and spends that balance there first. A's balance at a
+neighbour that stays quiet is simply left there, spent by the next packet through it.
 
 **The pool.** Its assets gain two lines (`info.outChannels`, `info.peering`): the unclaimed
 remainders of the cluster's channels, at the ledger's word, and its money at neighbours at its

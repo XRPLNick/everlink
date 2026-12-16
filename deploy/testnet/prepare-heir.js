@@ -6,7 +6,7 @@
 //   deploy/testnet/tenant.<net>.json    -> deploy/testnet/tenant.predecessor.json (the old
 //                                          account's key, kept for you; the heir gets a new one)
 //   and writes the old account's address to deploy/testnet/predecessor.address.txt, which
-//   run-mainnet-heir.cmd hands to patch-config as EVERLINK_PREDECESSOR.
+//   `node deploy/testnet/run.js --stage heir` hands to patch-config as EVERLINK_PREDECESSOR.
 // Refuses to overwrite an earlier predecessor's files: finish or clean up that succession first.
 const fs = require('fs');
 const path = require('path');
@@ -29,4 +29,4 @@ fs.renameSync(tenantFile, predTenant);
 fs.writeFileSync(predAddress, `${address}\n`);
 const nodes = JSON.parse(fs.readFileSync(predCluster, 'utf8')).nodes || [];
 say(`predecessor set aside: ${address}, ${nodes.length} nodes (${nodes.map((n) => n.domain).join(', ')})`);
-say(`next: run-mainnet-keys.cmd generates the heir's tenant; fund it; run-mainnet-heir.cmd deploys the heir with predecessor ${address}; when it has proven itself, run-mainnet-succeed.cmd names it`);
+say(`next: run 'npm run deploy:mainnet -- --stage keys' to generate the heir's tenant; fund it; run 'npm run deploy:mainnet -- --stage heir' to deploy the heir with predecessor ${address}; when it has proven itself, run 'npm run deploy:mainnet -- --stage succeed' to name it`);

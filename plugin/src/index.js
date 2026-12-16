@@ -29,9 +29,10 @@ const SUBMIT_RETRIES = 20;
 const SUBMIT_RETRY_MS = 500;
 const REPLY_DRAIN_MS = 3000;
 const LP_ANSWER_MS = 30000;
+const CLAIM_ANSWER_MS = 30000;
 
 class HotPocketPlugin extends EventEmitter {
-  constructor({ createClient, servers, keys, contractId = null, requiredConnectionCount = 1, log = () => {} } = {}) {
+  constructor({ createClient, servers, keys, contractId = null, requiredConnectionCount = 1, claimTimeoutMs = CLAIM_ANSWER_MS, log = () => {} } = {}) {
     super();
     if (typeof createClient !== 'function') throw new Error('createClient({servers, keys, contractId}) is required');
     this._createClient = createClient;
@@ -39,6 +40,7 @@ class HotPocketPlugin extends EventEmitter {
     this._keys = keys;
     this._contractId = contractId;
     this._requiredConnectionCount = requiredConnectionCount;
+    this._claimTimeoutMs = claimTimeoutMs;
     this._log = log;
     this._client = null;
     this._connected = false;
@@ -46,7 +48,7 @@ class HotPocketPlugin extends EventEmitter {
     this._pending = new Map(); // id -> { resolve, timer }
     this._clientOpen = false;
     this._inflightReplies = 0;
-    this._acks = new Map();    // claim channel -> resolve
+    this._acks = new Map();    // `${CH}:${amount}` -> { resolve, reject, timer }
     this._lpWaiters = new Map(); // liquidity request id -> { resolve, reject, timer }
     this.publicKey = keys && keys.publicKey ? hex(keys.publicKey) : null;
   }
@@ -80,6 +82,8 @@ class HotPocketPlugin extends EventEmitter {
     // than pass it off as a refusal.
     for (const w of this._lpWaiters.values()) { clearTimeout(w.timer); w.reject(new Error('plugin disconnected before the connector answered: outcome unknown')); }
     this._lpWaiters.clear();
+    for (const w of this._acks.values()) { clearTimeout(w.timer); w.reject(new Error('plugin disconnected before claim_ack')); }
+    this._acks.clear();
     // STREAM disconnects the plugin from inside its own packet handling (the peer's mirrored
     // ConnectionClose is what triggers it). Let replies that are already being produced go out
     // before the socket closes, otherwise the peer's packet sits at the connector until it
@@ -131,12 +135,22 @@ class HotPocketPlugin extends EventEmitter {
     // What the connector would refuse at the door is refused here, so the ack always comes.
     if (!/^[0-9A-Fa-f]{64}$/.test(String(channel))) throw new Error('channel must be 64 hex characters');
     if (!/^[0-9]{1,20}$/.test(String(amount)) || BigInt(amount) > 0xffffffffffffffffn) throw new Error('amount must be a whole number of drops');
-    const sig = signature || signClaim({ channel, amount: String(amount), privateKey });
-    const bindSig = bind || (privateKey && this.publicKey ? signBind({ channel, peerKey: this.publicKey, privateKey }) : undefined);
-    const ack = new Promise((resolve) => this._acks.set(`${channel}:${amount}`, resolve));
-    const msg = { t: 'claim', ch: channel, amt: String(amount), sig };
+    const ch = String(channel).toUpperCase();
+    const amt = String(amount);
+    const sig = signature || signClaim({ channel: ch, amount: amt, privateKey });
+    const bindSig = bind || (privateKey && this.publicKey ? signBind({ channel: ch, peerKey: this.publicKey, privateKey }) : undefined);
+    const key = `${ch}:${amt}`;
+    const waiter = {};
+    const ack = new Promise((resolve, reject) => {
+      waiter.resolve = resolve; waiter.reject = reject;
+      waiter.timer = this._claimTimeoutMs > 0
+        ? setTimeout(() => { this._acks.delete(key); reject(new Error('no claim_ack from the connector')); }, this._claimTimeoutMs)
+        : null;
+    });
+    this._acks.set(key, waiter);
+    const msg = { t: 'claim', ch, amt, sig };
     if (bindSig) msg.bind = bindSig;
-    await this._submit(msg);
+    try { await this._submit(msg); } catch (e) { if (waiter.timer) clearTimeout(waiter.timer); this._acks.delete(key); throw e; }
     return ack;
   }
   // Where payouts go. With `channel: true` they come as claims on a payment channel the
@@ -240,8 +254,9 @@ class HotPocketPlugin extends EventEmitter {
         return;
       }
       case 'claim_ack': {
-        const r = this._acks.get(`${msg.ch}:${msg.amt}`);
-        if (r) { this._acks.delete(`${msg.ch}:${msg.amt}`); r(msg); }
+        const key = `${String(msg.ch || '').toUpperCase()}:${msg.amt}`;
+        const w = this._acks.get(key);
+        if (w) { if (w.timer) clearTimeout(w.timer); this._acks.delete(key); w.resolve(msg); }
         this.emit('claim_ack', msg);
         return;
       }
@@ -260,7 +275,7 @@ class HotPocketPlugin extends EventEmitter {
         // A liquidity input refused at the door answers the call that made it, as a refusal;
         // so does a claim, when only one is waiting (claims carry no id).
         if (this._settleLp(msg.ref, { t: 'lp', id: msg.ref, ok: false, reason: msg.reason })) return;
-        if (msg.ref === 'claim' && this._acks.size === 1) { const [key, r] = [...this._acks.entries()][0]; this._acks.delete(key); r({ t: 'claim_ack', ok: false, reason: msg.reason }); }
+        if (msg.ref === 'claim' && this._acks.size === 1) { const [key, w] = [...this._acks.entries()][0]; if (w.timer) clearTimeout(w.timer); this._acks.delete(key); w.resolve({ t: 'claim_ack', ok: false, reason: msg.reason }); }
         this.emit('connector_error', msg); this._log('connector error', msg); return;
       default: this.emit('message', msg);
     }

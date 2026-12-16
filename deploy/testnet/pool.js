@@ -137,7 +137,7 @@ async function findOwnTx(client, account, type, channel) {
     say(`  t+${(i + 1) * 10}s: Alice on-ledger ${now} XAH (was ${ledgerBefore})${validated ? `; payout ${validated.tx}` : ''}`);
     if (validated && now > ledgerBefore) { out.payoutTx = validated.tx; out.payoutDrops = validated.amt; break; }
   }
-  if (!out.payoutTx) say('payout not seen validated yet (check run-mainnet-status.cmd; the balance stays hers)');
+  if (!out.payoutTx) say('payout not seen validated yet (check `node deploy/testnet/run.js --network mainnet --stage status`; the balance stays hers)');
 
   // 6. Close the channel. Nothing is left in it, so the ledger closes it on Alice's own request
   //    at once (a channel with funds left would only get an expiry, and the cluster, as the

@@ -1,56 +1,58 @@
 # Everlink on Evernode (testnet or mainnet)
 
-One PowerShell script, `deploy/testnet/run.ps1`, driven by the launchers in `deploy/windows/` (double-click them, or set the same variables and run the script from any shell).
-`EV_NETWORK` picks the network (testnet, devnet, mainnet), `EVERLINK_STAGE` the stage
-(`hosts`, `keys`, `status`, `deploy`, `demo`, `trace`, `withdraw`). Everything is logged under `deploy/testnet/out/`; when a
-stage fails, the `DONE` file names the reason (`no-tenant`, `no-xah`, `no-evr`, `no-hosts`,
-`no-cluster`, ...). Fix the cause and run again: finished stages are skipped.
+One cross-platform Node.js CLI, `deploy/testnet/run.js` (also reachable via `./deploy/testnet/run.sh`,
+`npm run deploy:mainnet -- ...`, or `npm run deploy:testnet -- ...`). Pass `--network`
+(`testnet`, `devnet`, `mainnet`, or `EV_NETWORK`) and `--stage` (`hosts`, `keys`, `status`,
+`probe`, `deploy`, `demo`, `trace`, `pool`, `events`, `withdraw`, `retire`, `heir-prepare`,
+`heir`, `succeed`, `carry-probe`, or `EVERLINK_STAGE`).
+Run `node deploy/testnet/run.js --help` for every flag. Everything is logged under
+`deploy/testnet/out/`; when a stage fails, the `DONE` file names the reason (`no-tenant`,
+`no-xah`, `no-evr`, `no-hosts`, `no-cluster`, ...). Fix the cause and run again: finished stages
+are skipped.
 
 ## Mainnet, step by step (real XAH and EVR)
 
 Nothing here moves money on its own. You fund three addresses from your own wallet; the
 scripts only ever spend from the tenant account when *you* launch the deploy or the demo.
 
-| launcher | what it does | spends |
+| command (`npm run deploy:mainnet -- ...`) | what it does | spends |
 |---|---|---|
-| `run-mainnet-hosts.cmd` | lists active hosts with free slots and their lease prices (`out/hosts.log`, `hosts.mainnet.txt`) | nothing (read-only) |
-| `run-mainnet-keys.cmd` | generates the tenant (= the connector's multisig account), Alice and Bob key pairs into git-ignored files on this machine and prints the addresses to fund | nothing |
+| `--stage hosts` | lists active hosts with free slots and their lease prices (`out/hosts.log`, `hosts.mainnet.txt`) | nothing (read-only) |
+| `--stage keys` | generates the tenant (= the connector's multisig account), Alice and Bob key pairs into git-ignored files on this machine and prints the addresses to fund | nothing |
 | *you* | send **10 XAH** to the tenant, **8 XAH** to Alice, **2 XAH** to Bob | 20 XAH stay yours, minus fees |
-| `run-mainnet.cmd` | adds an EVR trust line to the tenant if missing (fee only) and stops with `no-evr` until the tenant holds EVR; then `evdevkit cluster-create`: buys 3 leases for 4 moments (about 0.000012 EVR on the cheapest reputable hosts, capped by `EVERLINK_EVR_LIMIT`, default: the whole EVR balance), installs a 3-signer SignerList (2-of-3) on the tenant account and uploads the contract | lease EVR + fees; ~2 XAH of reserve gets locked (SignerList, trust line, 3 lease tokens) |
+| `--stage deploy` | adds an EVR trust line to the tenant if missing (fee only) and stops with `no-evr` until the tenant holds EVR; then `evdevkit cluster-create`: buys 3 leases for 4 moments (capped by `EVERLINK_EVR_LIMIT`), installs a 3-signer SignerList (2-of-3) on the tenant account and uploads the contract | lease EVR + fees; ~2 XAH of reserve gets locked (SignerList, trust line, 3 lease tokens) |
 | *you* | send **1 EVR** to the tenant once the trust line exists (any amount works; the leases cost microscopic sums) | 1 EVR |
-| `run-mainnet-demo.cmd` | Alice opens a 5 XAH channel to the cluster account, claims 3 XAH, pays Bob 1 XAH over STREAM; the cluster redeems the claim and pays Bob out with multisigned transactions; Alice then asks to close and the cluster closes the channel, returning her unspent 2 XAH | 1 XAH goes Alice -> Bob (fee 0.0025 XAH stays in the cluster account) |
-| `run-mainnet-trace.cmd` | the same payment again (2 XAH channel, 1 XAH claim, 1 XAH over STREAM) with every ILP packet recorded and decoded into `out/stream-trace.txt` / `.json`; Bob is paid out and Alice's channel closed as in the demo | 1 XAH Alice -> Bob (fee 0.0025 XAH) |
-| `run-mainnet-trace-channel.cmd` | the trace with Bob paid **by claim** (`EVERLINK_BOB_CHANNEL=1`): the cluster opens a channel to Bob's address under its threshold key, signs him a claim in the round of the payout, and the script redeems it with Bob's account; records `out/bob-claim.json`. Needs a cluster that has its key (`info.thresholdKey`) | the same 1 XAH; the cluster locks 2 XAH in its channel to Bob until it is idle (16 h) |
-| `run-mainnet-trace-cross.cmd` | the trace **across two clusters** ([peering](../../docs/peering.md)): Bob connects to another cluster whose `cluster.json` is at `deploy\testnet\other.cluster.json` (or `EVERLINK_BOB_CLUSTER`), Alice's cluster looks it up by its account's Domain, opens a channel to it and pays for each packet with a claim; both clusters' books of each other are printed before and after. Needs both clusters on this code, each with its key and its Domain published (`run-mainnet-status.cmd` shows `peering`); `EVERLINK_AMOUNT` defaults to 500,000 drops here, and Alice needs the amount plus 2.4 XAH on the ledger | the same 0.5 XAH; Alice's cluster locks 2 XAH in its channel to Bob's until it is idle |
-| `run-mainnet-2h.cmd` | `run-mainnet.cmd` with `EVERLINK_MOMENTS=2`: two-moment leases, so the contract's own renewals (`leaseExtendAheadMoments` 2) fall due the moment it starts — the self-funding test | lease EVR + what the cluster then spends on renewals (0.000024 EVR per host: 24 moments) |
-| `run-mainnet-2h-known-hosts.cmd` | the same, with `EVERLINK_PREFER_HOSTS` set to hosts known to form a mesh (the three of the 3 September cluster, plus a second host of one of those operators for when one is full), which are put first in `hosts.mainnet.txt` if they are active with a free slot (the ranked list follows) — used after the tenth deployment's hosts never formed a mesh | as above |
-| `run-mainnet-probe.cmd` | from this machine: TCP and WebSocket probes of every node's peer port and user port (`out/probe-peers.log`) — the first thing to run when the nodes report no peers | nothing (read-only) |
-| `run-mainnet-heir-prepare.cmd` | [succession](../../docs/money.md#succession-the-heir), step one: sets the running cluster aside as the predecessor (`cluster.json` → `predecessor.cluster.json`, `tenant.mainnet.json` → `tenant.predecessor.json`, the old address → `predecessor.address.txt`; moved, never deleted) and generates the heir's tenant key pair, printing the address to fund | nothing |
+| `--stage demo` | Alice opens a 5 XAH channel to the cluster account, claims 3 XAH, pays Bob 1 XAH over STREAM; the cluster redeems the claim and pays Bob out with multisigned transactions; Alice then asks to close and the cluster closes the channel, returning her unspent 2 XAH | 1 XAH goes Alice -> Bob (fee 0.0025 XAH stays in the cluster account) |
+| `--stage trace` | the same payment again (2 XAH channel, 1 XAH claim, 1 XAH over STREAM) with every ILP packet recorded and decoded into `out/stream-trace.txt` / `.json`; Bob is paid out and Alice's channel closed as in the demo | 1 XAH Alice -> Bob (fee 0.0025 XAH) |
+| `--stage trace --bob-channel` | the trace with Bob paid **by claim** (`EVERLINK_BOB_CHANNEL=1`): the cluster opens a channel to Bob's address under its threshold key, signs him a claim in the round of the payout, and the script redeems it with Bob's account; records `out/bob-claim.json`. Needs a cluster that has its key (`info.thresholdKey`) | the same 1 XAH; the cluster locks 2 XAH in its channel to Bob until it is idle (16 h) |
+| `--stage trace --bob-cluster <path> [--hops 2]` | the trace **across multiple clusters** ([peering](../../docs/peering.md)): Bob connects to another cluster whose `cluster.json` is at `deploy/testnet/other.cluster.json` (or `--bob-cluster` / `EVERLINK_BOB_CLUSTER`); `--hops` / `EVERLINK_HOPS` adjusts packet expiry and expected fee rate for 2+ cluster hops. Both clusters' books are printed before and after (`EVERLINK_AMOUNT` defaults to 500,000 drops) | 0.5 XAH; each cluster locks 2 XAH in its outbound neighbour channel until idle |
+| `--stage deploy --moments 2` | `--stage deploy` with `EVERLINK_MOMENTS=2`: two-moment leases, so the contract's own renewals (`leaseExtendAheadMoments` 2) fall due the moment it starts — the self-funding test | lease EVR + what the cluster then spends on renewals |
+| `--stage deploy --moments 2 --prefer-hosts <csv>` | puts known-good hosts first in `hosts.mainnet.txt` if active with a free slot | as above |
+| `--stage probe` | from this machine: TCP and WebSocket probes of every node's peer port and user port (`out/probe-peers.log`) — the first thing to run when the nodes report no peers | nothing (read-only) |
+| `--stage heir-prepare` | [succession](../../docs/money.md#succession-the-heir), step one: sets the running cluster aside as the predecessor (`cluster.json` → `predecessor.cluster.json`, `tenant.mainnet.json` → `tenant.predecessor.json`, the old address → `predecessor.address.txt`; moved, never deleted) and generates the heir's tenant key pair, printing the address to fund | nothing |
 | *you* | send **10 XAH**, then (after the trust line) **1 EVR** to the heir's tenant | as for any cluster |
-| `run-mainnet-heir.cmd` | step two: `run-mainnet-2h.cmd` with `EVERLINK_PREDECESSOR` read from `predecessor.address.txt`, so the heir credits the predecessor's hand-over payments to the same peer keys; the heir's steward is this machine's user key | lease EVR + fees |
-| `run-mainnet-succeed.cmd` | step three, once the heir has lived on its own: connects to the predecessor as its steward, checks the heir is alive, runs code with a build hash and expects this very predecessor, and names it — the notice (7 days, or `EVERLINK_NOTICE_SEC` if longer) starts; `EVERLINK_CANCEL=1` takes the name back | one round of the predecessor's time; the hand-over itself later costs a fee per peer and three for the treasury |
-| `run-mainnet-retire.cmd` | **irreversible**: disables the tenant's master key (`AccountSet asfDisableMaster`) so the cluster's signer list is the only control of the account; refuses unless the ledger's signer list is the running cluster's and a quorum of nodes answers | one fee; the account's balance is the connector's from then on |
-| `run-mainnet-status.cmd` | asks every node for its ledger height, UNL, contract counters and diagnostics (`out/status.log`) | nothing (read-only) |
-| `run-mainnet-status-11.cmd`, `-12`, `-13`, `-14` | the same for the clusters whose files were set aside in `clusters/` (or as the predecessor) when a later one was deployed; they live on, and are still checked. The status prints, per node, the last peering events too (the reads of the neighbours' pages, the hellos; `EVERLINK_PEER_FILTER`, `EVERLINK_PEER_EVENTS`) | nothing (read-only) |
-| `run-mainnet-status-13-inputs.cmd` | the thirteenth's status with the rounds that collected inputs among the events — how the carry was shown to deliver nothing | nothing (read-only) |
-| `run-mainnet-carry-probe.cmd` | the probe of 7 September against the other cluster's first node (`other.cluster.json`): the same harmless input submitted three ways — closing at once, staying for its status, and in the client's plain form — and what its ledger did with each (`out/carry-probe.log`). HotPocket keeps the input of a user who stays and drops the input of one who leaves | nothing (the input is one the connector answers with an error and forgets) |
-| `run-mainnet-pool.cmd` | the [pool](../../docs/money.md#liquidity-providers-shares-of-the-pool), with real money: Alice opens a 2 XAH channel to the cluster's account and claims it, buys into the pool with 1 XAH (the cluster's own float becomes its own shares the first time), reads what her shares are worth, sells them back, is paid out and closes the channel; every hash into `out/pool.json` | Alice's 2 XAH make the round trip (her two fees); the cluster pays the fees of its redemption and her payout |
-| `run-mainnet-pool-read.cmd` | the pool's value, liquidity and shares, and Alice's holding (`out/pool-read.log`) | nothing (read-only) |
-| `run-mainnet-events.cmd` | every node's own diagnostic events, filtered — by default every submission and its result as that node heard it (`out/events.log`; `EVERLINK_FILTER=word^|word`, `EVERLINK_COUNT=n` for something else) | nothing (read-only) |
-| `run-mainnet-withdraw.cmd` | a saved demo peer names its payout address and asks for its unspent connector credit back (`EVERLINK_PEER`, default alice) | nothing beyond the cluster's own fee |
+| `--stage heir` | step two: deploys with `EVERLINK_PREDECESSOR` read from `predecessor.address.txt`, so the heir credits the predecessor's hand-over payments to the same peer keys; the heir's steward is this machine's user key | lease EVR + fees |
+| `--stage succeed` | step three, once the heir has lived on its own: connects to the predecessor as its steward, checks the heir is alive, runs code with a build hash and expects this very predecessor, and names it (`--cancel` / `EVERLINK_CANCEL=1` takes the name back) | one round of the predecessor's time; the hand-over itself later costs a fee per peer and three for the treasury |
+| `--stage retire` | **irreversible**: disables the tenant's master key (`AccountSet asfDisableMaster`) so the cluster's signer list is the only control of the account; refuses unless the ledger's signer list is the running cluster's and a quorum of nodes answers | one fee; the account's balance is the connector's from then on |
+| `--stage status [--cluster <path>]` | asks every node for its ledger height, UNL, contract counters, peering state, and diagnostics (`out/status.log`); pass `--cluster` to inspect archived clusters | nothing (read-only) |
+| `--stage carry-probe` | runs the input-session probe against `other.cluster.json` (`out/carry-probe.log`) | nothing |
+| `--stage pool` | the [pool](../../docs/money.md#liquidity-providers-shares-of-the-pool), with real money: Alice opens a 2 XAH channel, claims it, deposits 1 XAH into the pool, sells back, is paid out and closes the channel; every hash into `out/pool.json` | Alice's 2 XAH make the round trip (fees only) |
+| `--stage pool --read` | prints the pool's value, liquidity and shares, and Alice's holding (`out/pool.log`) | nothing (read-only) |
+| `--stage events [--cluster <path>]` | every node's own diagnostic events, filtered (`out/events.log`; set `EVERLINK_FILTER` / `EVERLINK_COUNT`) | nothing (read-only) |
+| `--stage withdraw [--peer alice]` | a saved demo peer names its payout address and asks for its unspent connector credit back (`EVERLINK_PEER`, default alice) | nothing beyond the cluster's own fee |
 
 After the demo the tenant account holds its 10 XAH plus the 3 XAH redeemed minus the ~1 XAH
 paid to Bob and a few drops of fees; while the master key still controls it you can sweep it
 whenever you like. Retiring that key (so no person controls the connector) is a separate,
-deliberate launcher because it is irreversible.
+deliberate stage because it is irreversible.
 
 Knobs: `EVERLINK_SIZE` (nodes = signers, default 3), `EVERLINK_MOMENTS` (lease length, default 4 =
-4 hours on mainnet), `EVERLINK_EVR_LIMIT`. Mainnet-only config patches applied by `run.ps1`:
+4 hours on mainnet), `EVERLINK_EVR_LIMIT`. Mainnet-only config patches applied by `deploy/testnet/run.js`:
 `reserveDrops` 5 XAH (never paid out), `evrReserve` 0.01 EVR (no DEX top-ups during the demo).
 
 ## Testnet
 
-`run-testnet.cmd`: the same stages, but the tenant and the demo peers come from the network
+`npm run deploy:testnet` (or `node deploy/testnet/run.js --network testnet`): the same stages, but the tenant and the demo peers come from the network
 faucet (`tenant.js`, `lib.js`) and the EVR is requested from the foundation's gift account.
 
 1. **tenant.js** - creates a Xahau testnet account, funds it from the faucet, sets an EVR trust

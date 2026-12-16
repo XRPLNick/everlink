@@ -1,7 +1,6 @@
 'use strict';
-// JSON from a file that may have been written by Windows PowerShell (Out-File: UTF-16LE with a
-// byte-order mark) or by anything else (UTF-8, with or without a BOM). The deploy kit's
-// user.<network>.keys.json is written by run.ps1, and node's 'utf8' read of it is garbage.
+// JSON from a file that may have a UTF-16LE/BE or UTF-8 byte-order mark (tolerates legacy
+// key files written by older Windows PowerShell scripts as well as standard UTF-8 JSON).
 const fs = require('fs');
 module.exports = function readJson(file) {
   const buf = fs.readFileSync(file);

@@ -76,8 +76,26 @@ function verifyMailboxEntry({ ownerAccount, readerAccount, seq, m, signature, pu
     return false;
   }
 }
+// Canonicalize optional multi-hop route announcements carried in a mailbox head.
+// Each entry names a reachable target cluster, the ordered cluster path beyond the sender,
+// and the Xahau payment-channel IDs backing each hop (verified on-ledger by the reader).
+function cleanRoutes(routes) {
+  if (!Array.isArray(routes) || !routes.length) return null;
+  const out = [];
+  for (const r of routes) {
+    if (!r || typeof r !== 'object' || typeof r.target !== 'string') continue;
+    if (!Array.isArray(r.path) || !Array.isArray(r.channels) || !r.path.length || r.path.length !== r.channels.length) continue;
+    out.push({ target: String(r.target), path: r.path.map(String), channels: r.channels.map((c) => String(c).toUpperCase()) });
+  }
+  return out.length ? out : null;
+}
 // The head's fields, and nothing else, are what the signature covers.
-function mailboxHead(h) { return { round: h.round, acked: h.acked, seq: h.seq, balance: String(h.balance), held: String(h.held) }; }
+function mailboxHead(h) {
+  const base = { round: h.round, acked: h.acked, seq: h.seq, balance: String(h.balance), held: String(h.held) };
+  const routes = cleanRoutes(h.routes);
+  if (routes) base.routes = routes;
+  return base;
+}
 function mailboxHeadData(ownerAccount, readerAccount, head) {
   return Buffer.concat([Buffer.from('EVLH', 'ascii'), Buffer.from(String(ownerAccount), 'ascii'), Buffer.from('>', 'ascii'), Buffer.from(String(readerAccount), 'ascii'), sha(mailboxHead(head))]);
 }
@@ -101,4 +119,4 @@ function parseEverlinkDomain(s) {
 }
 function formatEverlinkDomain(pub, endpoints) { return `everlink:${pub};${endpoints.join(',')}`; }
 
-module.exports = { verifyClaim, signClaim, signingData, bindingData, signBind, verifyBind, mailboxEntryData, verifyMailboxEntry, mailboxHead, mailboxHeadData, verifyMailboxHead, stableJson, parseEverlinkDomain, formatEverlinkDomain };
+module.exports = { verifyClaim, signClaim, signingData, bindingData, signBind, verifyBind, mailboxEntryData, verifyMailboxEntry, cleanRoutes, mailboxHead, mailboxHeadData, verifyMailboxHead, stableJson, parseEverlinkDomain, formatEverlinkDomain };

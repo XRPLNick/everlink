@@ -16,16 +16,34 @@ after ([proof.md](proof.md#day-five-night-the-sixteenth-and-seventeenth-clusters
 
 ## Built
 
-Everything in this note is in the code except three things: a neighbour's succession carrying
-over by itself (its `successor` notice is noted and nothing more; a neighbour that hands over
-is, for now, a neighbour that goes quiet), routes beyond direct neighbours, and a neighbour's
-payout to us being booked from the ledger (its word about a payment it made lowers the pool's
-count of our money at it, never the cap's; §"Two books"). The simulator runs two clusters on
-one mock ledger, Alice at one paying Bob at the other, with the channel opening on demand, the
-claims riding with the packets, a rejection refunding both books and the pool counting what
-is at the neighbour; the production bridge is exercised over the same two clusters through an
-in-process HotPocket client (`test/peering.test.js`, `test/xahau-bridge.test.js`), and the
-rules of the link are pinned one by one on a single core with the neighbour played by hand
+Everything in this note is now built in code and covered by the test suite, including the three
+pieces that were deferred in the initial 7 September release:
+
+1. **Multi-hop routes beyond direct neighbours (`Alice → A → B → C → … → Bob`):** each cluster
+   advertises its reachable targets (direct funded neighbours plus already-verified routes up to
+   `maxRouteHops`, default 4) in its FROST-signed mailbox `head.routes`, naming the exact Xahau
+   payment channel ID for every hop. A receiving cluster asks the ledger (`routeChannelsWanted`,
+   via `xrplApi.getLedgerEntry` in `XahauBridge`) to verify every transit channel is open,
+   unexpired, funded (`amount > balance`), and owned by the claimed hop pair before routing any
+   packet along it, refreshes transit channels periodically, picks the shortest verified path
+   with loop prevention, and automatically fails over if a transit channel closes.
+2. **Automatic neighbour succession carry-over:** when a neighbour `B` announces and hands over to
+   an heir `B'`, `B`'s `successor` and `payout { inherit: true }` notices flow through `B`'s
+   signed page to `A`. `A` closes its outbound channel to `B` (`why: 'succeeded'`), discovers `B'`
+   from the ledger, receives `B'`'s signed `inherited` confirmation, credits its own book at `B'`,
+   and spends the inherited balance there first.
+3. **Ledger-verified neighbour payouts:** when a neighbour reports paying `A` back on-ledger,
+   `A`'s bridge verifies the transaction hash (`neighbourPayoutsWanted`, via `xrplApi.getTxnInfo`)
+   against Xahau. Confirmed payments credit `verifiedPaidOut` and restore `unearnedAt` cap
+   headroom without double-subtracting from `poolValue`; fake or unconfirmed payout hashes are
+   reclassified into `writtenDown` after `LEDGERS_UNTIL_LOST` and permanently sever the neighbour
+   (`mismatch.hard`) once losses reach the cap.
+
+The simulator runs 2-, 3- and 4-cluster topologies on a shared mock ledger (including full-duplex
+unmodified `ilp-protocol-stream` across `Alice → A ↔ B ↔ C → Bob` in `sim/demo-multihop.js` and
+`test/multihop.test.js`); the production bridge is exercised over 2- and 3-cluster topologies
+through an in-process HotPocket client (`test/peering.test.js`, `test/xahau-bridge.test.js`,
+`test/multihop.test.js`), and the rules of the link are pinned one by one on a single core
 (`test/peering-rules.test.js`). Two reviews of the built code, on the day, changed it in ways
 the design had not foreseen, and those are the paragraphs below marked *built*:
 
@@ -259,8 +277,10 @@ dishonest ones the same way.)*
 A cluster's ILP prefix becomes `g.everlink.<account>` — its master account, unique and
 verifiable on the ledger — and its peers' addresses `g.everlink.<account>.<key>`. ILDCP tells
 every peer its own address, so clients adapt without being told. Routing is by prefix: a
-packet for `g.everlink.<X>.…` goes to our own peer with that key if X is us, to cluster peer X
-if we have a channel to it, and is rejected `F02` otherwise.
+packet for `g.everlink.<X>.…` goes to our own peer with that key if X is us, to direct neighbour
+X if we have a healthy channel to it, otherwise along the shortest ledger-verified multi-hop
+route to X (up to `maxRouteHops`), or triggers direct Domain discovery if a peer slot is free, and
+is rejected `F02` otherwise.
 
 ## Settlement: a channel per neighbour, a claim with every packet
 
@@ -297,10 +317,13 @@ nothing of the float. What remains exposed is smaller, and named:
   when A winds down: a `withdraw` in A's page for B, B's ordinary payout to A's account, asked for
   every hundred rounds until B's head shows it paid. B's word that it paid names that fall of
   its book a payment rather than a loss, and takes the money off the pool's count of A's money
-  at B; it never lowers the cap's count — only the ledger could vouch for it, and A's bridge
-  does not yet scan its own account's incoming Payments for a neighbour's, as the heir's does
-  for its predecessor's. The honest-quorum assumption that peers make about a cluster's nodes,
-  a cluster now makes about its neighbour's nodes, to the amount of the cap.
+  at B; it never lowers the cap's count on its own. Instead, A's bridge verifies the reported
+  payment transaction hash on the ledger (`neighbourPayoutsWanted` / `xrplApi.getTxnInfo`): once
+  confirmed as a validated `Payment` from B to A, `verifiedPaidOut` is credited and restores cap
+  headroom; if it fails or never lands after `LEDGERS_UNTIL_LOST`, it is reclassified into
+  `writtenDown` and trips a permanent hard mismatch at the cap. The honest-quorum assumption that
+  peers make about a cluster's nodes, a cluster now makes about its neighbour's nodes, to the
+  amount of the cap.
 - **B's unredeemed claims** — the mirror image, B's exposure to A, bounded by B's
   `redeemThresholdDrops` and backed by the channel: an owner closing a channel must wait the
   settle delay, and B accepts claims only from channels with `minSettleDelaySec` or more, as
@@ -439,16 +462,30 @@ packets, the longest the connector holds anything (`maxHoldMs`). A STREAM paymen
 packets, so a payment across two clusters takes minutes, not seconds; each cluster keeps its
 own fee, and the amount shrinks at every hop, as Interledger intends.
 
-## Beyond neighbours (later)
+## Beyond neighbours (built)
 
-The first version routes only to direct neighbours: two-cluster paths, Alice → A → B → Bob.
-Longer paths need B to tell A what lies beyond B — route announcements — and announcements are
-cheap to fake. The damage is bounded (a false route cannot fulfil, since the fulfilment needs
-the receiver's preimage; it can only swallow packets until they expire, a denial of service),
-but it is damage. The honest bond is the channel: B may announce C to A only while B keeps an
-open channel to C, and A believes the announcement only as far as the ledger shows that channel
-— a route exists exactly where money already does, along the whole path, and anyone can ask
-the ledger whether it does. That is Fugger's picture, and it falls out of the same rule.
+Longer paths (`Alice → A → B → C → … → Bob`) require B to tell A what lies beyond B — route
+announcements — and announcements are cheap to fake. The damage is bounded (a false route cannot
+fulfil, since the fulfilment needs the receiver's preimage; it can only swallow packets until they
+expire, a denial of service), but it is damage. The honest bond is the channel: B may announce C
+to A only while B keeps an open channel to C, and A believes the announcement only as far as the
+ledger shows that channel — a route exists exactly where money already does, along the whole path,
+and anyone can ask the ledger whether it does. That is Fugger's picture, and it falls out of the
+same rule.
+
+*Built:* each cluster includes up to 32 reachable onward routes in `head.routes` (covered by the
+cluster's FROST `EVLH` head signature, omitted when empty for full backwards compatibility with
+2-cluster heads): `{ target, path, channels }`, built from its direct funded neighbours and its
+own verified multi-hop routes up to `maxRouteHops - 1`. A cluster receiving `head.routes` rejects
+loops and paths exceeding `maxRouteHops`, queues every transit channel ID in
+`routeChannelsWanted` for on-ledger verification (`xrplApi.getLedgerEntry`), checks that each
+channel exists, matches the consecutive `(from, to)` accounts, is unexpired, and has remaining
+unclaimed capacity (`amount > balance`), and re-verifies every 100 rounds. When forwarding, a
+cluster prefers a direct funded neighbour, then the shortest verified multi-hop route via an
+already-funded neighbour, shaves `clusterHopWindowMs` and requires
+`routeHops * clusterHopWindowMs + minExpiryWindowMs` of remaining packet expiry (`R02` otherwise),
+and excludes the upstream neighbour's account to prevent loops. Active verified routes are exposed
+in `info.peering.routes`.
 
 ## What it does to the control posture
 

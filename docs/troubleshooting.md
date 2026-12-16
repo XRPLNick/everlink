@@ -19,7 +19,7 @@ if it repeats, the node is flapping — connect to another node of the same clus
 **Read requests hang or time out** — the node is up but the contract is not answering read
 requests, which happens when the cluster is not closing ledgers (consensus stalled, or the
 contract is stuck in a round). Ask the operator to run the status check
-(`run-mainnet-status.cmd`), which shows each node's ledger height and the contract's
+(`node deploy/testnet/run.js --network mainnet --stage status`), which shows each node's ledger height and the contract's
 diagnostics.
 
 ## Funding
@@ -162,7 +162,7 @@ again at once (no backoff). A payout can therefore sit `planned` for some minute
 **`withdraw()` acknowledged, then nothing for a few minutes** — see the previous entry: a
 submission the nodes reported as failed is checked against the ledger before anything is
 refunded or retried. `getBalance().pendingPayout` shows the payout still planned; the node's
-events (`run-mainnet-events.cmd`) show the report and, later, what the ledger said.
+events (`node deploy/testnet/run.js --network mainnet --stage events`) show the report and, later, what the ledger said.
 
 **`F02 connector is winding down` / `claim_ack … connector is winding down` / a `last_will`
 event** — the cluster's hosting is about to lapse and it could not extend it, so it is executing
@@ -225,7 +225,7 @@ recovery without the key.
 
 ## For operators
 
-**Is the cluster renewing its own leases?** `run-mainnet-status.cmd` prints, per node, until
+**Is the cluster renewing its own leases?** `node deploy/testnet/run.js --network mainnet --stage status` prints, per node, until
 when its hosting is paid and the renewal bookkeeping (attempts, backoff). The node's own
 history of every renewal is in its diagnostics: the read request
 `{"t":"diag","events":500,"filter":"lease|nomad"}` returns the last 500 matching event lines
@@ -240,12 +240,12 @@ two and stopped, the other nodes answer no read request and report a UNL of one 
 primary), ledgers do not move. evdevkit hands the contract to the primary alone and expects
 the others to have synced with it in the thirty seconds before; when they have not, nothing
 can push the bundle to them afterwards (their user keys are discarded). Run
-`run-mainnet-probe.cmd`: if every peer port answers, it is not a firewall, and the only cure
-found so far is to deploy again — `run-mainnet-2h-known-hosts.cmd` puts hosts known to have
+`node deploy/testnet/run.js --network mainnet --stage probe`: if every peer port answers, it is not a firewall, and the only cure
+found so far is to deploy again — passing `--prefer-hosts` puts hosts known to have
 formed a mesh first. Do not read much into HotPocket's `peers` count in the status line: a
 node in consensus with the other two has reported `peers 0`.
 
-**Naming an heir** (`run-mainnet-succeed.cmd`, `deploy/testnet/succeed.js`) refuses to send
+**Naming an heir** (`node deploy/testnet/run.js --network mainnet --stage succeed`, `deploy/testnet/succeed.js`) refuses to send
 anything when the heir does not answer for the expected account, reports no build hash (code
 from before succession), expects a different predecessor (`EVERLINK_PREDECESSOR` was wrong at
 its deployment — redeploy it, nothing can be undone on the heir's side later), or when the
@@ -275,7 +275,7 @@ its ledger N`); "no signed head yet" that it knows us and its key is signing.
 
 **A neighbour never receives what this cluster sends** — it does not, and it is not meant to:
 nothing is carried between clusters since 7 September 2026, when a probe against the
-thirteenth mainnet cluster (`deploy/testnet/carry-probe.js`, `run-mainnet-carry-probe.cmd`)
+thirteenth mainnet cluster (`deploy/testnet/carry-probe.js`, `--stage carry-probe`)
 showed that HotPocket drops the input of a user who disconnects before a ledger takes it,
 which a one-round contract process always does. The neighbour reads this cluster's page
 instead; if its nodes cannot reach ours (`page` entries growing, `headRound` still, their
@@ -285,6 +285,6 @@ The contract keeps per-node diagnostics outside consensus state and answers a re
 `{"t":"diag","probe":true,"layers":true}` with the last rounds' timings and phases, crash
 traces, a DNS/TCP/TLS/WebSocket/xrpl/evernode connectivity probe run in a child process, the
 node's process and directory information and its `patch.cfg`. `deploy/testnet/status.js`
-(`run-mainnet-status.cmd`) collects it from every node; `deploy/local/diag-local.js` does the
+(`node deploy/testnet/run.js --network mainnet --stage status`) collects it from every node; `deploy/local/diag-local.js` does the
 same for the local cluster. Common findings, from the seven deployments that failed before the
 one that worked, are written up in [deploy/testnet/README.md](../deploy/testnet/README.md).

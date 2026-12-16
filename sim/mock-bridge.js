@@ -7,7 +7,7 @@
 // diverge in state. Lease renewals are the core's "extend" intents, as in production.
 
 const path = require('path');
-const { busFor, majority } = require('../contract/src/adapters/npl-vote');
+const { busFor, majority, reducePeeringVotes } = require('../contract/src/adapters/npl-vote');
 const { ThresholdKey } = require('../contract/src/adapters/threshold-key');
 const claims = require('../contract/src/core/claims');
 const { signingData: claimSigningData } = claims;
@@ -70,11 +70,14 @@ class MockBridge {
   // (a settlement or renewal in flight, or a renewal just made) whose outcome the facts carry.
   _hasLedgerWork(state, lcl) {
     return Object.keys(state.payouts).length > 0
+      || !!state.treasury.domainPending
       || Object.values(state.channels).some((c) => c.redeemPending || c.closePending)
       || Object.values(state.outChannels || {}).some((c) => c.fundPending || c.closePending)
       || Object.values(state.peers).some((p) => p.outChannelPending)
       || Object.values(state.leases || {}).some((l) => l && (l.pending || (l.extendedLcl && lcl - l.extendedLcl <= 2)))
       || !!state.treasury.offerPending
+      || Object.keys(state.routeChannelsWanted || {}).length > 0
+      || Object.keys(state.neighbourPayoutsWanted || {}).length > 0
       || !!(state.succession && state.succession.phase === 'handing-over');
   }
 
@@ -120,7 +123,7 @@ class MockBridge {
     }
     if (Object.keys(mailboxes).length) local.mailboxes = mailboxes;
     const votes = await busFor(ctx).vote(`peering:${ctx.lclSeqNo}`, local, { expected: ctx.unl.count(), timeoutMs: this.voteTimeoutMs });
-    return majority(votes);
+    return reducePeeringVotes(votes, ctx.unl.count());
   }
 
   async _observeLedger(ctx, state) {
@@ -156,6 +159,43 @@ class MockBridge {
     const own = m.accountInfo(this.master);
     local.ownDomain = own ? own.domain : null;
     local.endpoints = [`sim://${this.master}`];
+    // Multi-hop transit channels requested by the core, verified directly against the mock ledger.
+    const wantedRouteChs = Object.keys(state.routeChannelsWanted || {}).sort().slice(0, 32);
+    if (wantedRouteChs.length) {
+      const routeChannels = {};
+      for (const chId of wantedRouteChs) {
+        const ch = m.channels.get(chId);
+        if (ch) {
+          routeChannels[chId] = {
+            id: ch.id, account: ch.account, destination: ch.destination,
+            amount: ch.amount.toString(), balance: ch.balance.toString(),
+            settleDelay: ch.settleDelay, expiration: ch.expiration,
+          };
+        } else {
+          routeChannels[chId] = { id: chId, missing: true };
+        }
+      }
+      local.routeChannels = routeChannels;
+    }
+    // Neighbour payouts awaiting ledger verification.
+    const wantedPayouts = Object.entries(state.neighbourPayoutsWanted || {}).sort(([a], [b]) => (a < b ? -1 : 1)).slice(0, 20);
+    if (wantedPayouts.length) {
+      const neighbourPayouts = [];
+      for (const [hash, req] of wantedPayouts) {
+        const v = m.validated.find((x) => x.hash === hash);
+        const rec = m.txByHash.get(hash);
+        if (v && rec) {
+          if (v.resultCode === 'tesSUCCESS' && rec.tx.TransactionType === 'Payment' && rec.tx.Account === req.account && rec.tx.Destination === this.master && typeof rec.tx.Amount === 'string') {
+            neighbourPayouts.push({ hash, account: req.account, ok: true, amount: rec.tx.Amount });
+          } else {
+            neighbourPayouts.push({ hash, account: req.account, ok: false, reason: v.resultCode || 'invalid payment' });
+          }
+        } else if (m.ledgerIndex - (Number(req.plannedLedger) || 0) > MOCK_LEDGERS_UNTIL_LOST) {
+          neighbourPayouts.push({ hash, account: req.account, ok: false, lost: true });
+        }
+      }
+      if (neighbourPayouts.length) local.neighbourPayouts = neighbourPayouts;
+    }
     const votes = await busFor(ctx).vote(`facts:${ctx.lclSeqNo}`, local, { expected: ctx.unl.count(), timeoutMs: this.voteTimeoutMs });
     return majority(votes);
   }

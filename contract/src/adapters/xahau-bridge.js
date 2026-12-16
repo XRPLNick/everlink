@@ -35,7 +35,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { majority, strictMajority, digest } = require('./npl-vote');
+const { majority, strictMajority, reducePeeringVotes, digest } = require('./npl-vote');
 const { ThresholdKey } = require('./threshold-key');
 const claims = require('../core/claims');
 const { signingData: claimSigningData } = claims;
@@ -192,6 +192,8 @@ class XahauBridge {
       // a renewal in flight, or one just made whose new expiry the lease fact has yet to show
       || Object.values(state.leases || {}).some((l) => l && (l.pending || (l.extendedLcl && lcl - l.extendedLcl <= 2)))
       || !!state.treasury.offerPending
+      || Object.keys(state.routeChannelsWanted || {}).length > 0
+      || Object.keys(state.neighbourPayoutsWanted || {}).length > 0
       || !!(state.succession && state.succession.phase === 'handing-over'); // every round counts then
   }
 
@@ -242,14 +244,15 @@ class XahauBridge {
     const r = this._contexts(ctx);
     const mark = (t) => this.log(`observe lcl ${ctx.lclSeqNo}: ${t}`);
     const unlCount = r.hpContext.getContractUnl().length;
-    const agree = async (name, local) => {
+    const agree = async (name, local, reducer = null) => {
       const votes = await r.voteContext.vote(`${name}-${ctx.lclSeqNo}`, [local], new this.evp.AllVoteElector(unlCount, TIMEOUT_MS));
       mark(`${name}: votes ${votes.length}/${unlCount}`);
-      return majority(votes.map((v) => ({ sender: v.sender.publicKey, data: v.data })));
+      const mapped = votes.map((v) => ({ sender: v.sender.publicKey, data: v.data }));
+      return reducer ? reducer(mapped, unlCount) : majority(mapped);
     };
     const [ledger, peering] = await Promise.all([
       ledgerDue ? this._observeLedger(ctx, state, stateDir, mark).then((local) => agree('everlink-facts', local)) : Promise.resolve(null),
-      peeringDue ? this._observePeering(ctx, state, mark).then((local) => agree('everlink-peering', local)) : Promise.resolve(null),
+      peeringDue ? this._observePeering(ctx, state, mark).then((local) => agree('everlink-peering', local, reducePeeringVotes)) : Promise.resolve(null),
     ]);
     if (ledgerDue && !ledger) throw new Error('no facts agreed this round');
     return { ...(ledger || {}), ...(peering || {}) };
@@ -364,6 +367,33 @@ class XahauBridge {
       } catch (e) { mark(`threshold key unavailable: ${String(e && e.message ? e.message : e).slice(0, 160)}`); }
     }
     if (inherited) { local.inherited = inherited; local.inheritedScannedTo = inheritedScannedTo; }
+    // Multi-hop transit channels requested by the core: verified directly on the ledger so a
+    // neighbour's route announcement is believed only where real money is locked in a channel.
+    const wantedRouteChs = Object.keys(state.routeChannelsWanted || {}).sort().slice(0, 32);
+    if (wantedRouteChs.length) {
+      const routeChannels = {};
+      await Promise.all(wantedRouteChs.map(async (chId) => {
+        const entry = await this._routeChannel(xrpl, chId);
+        if (entry !== undefined) routeChannels[chId] = entry;
+      }));
+      if (Object.keys(routeChannels).length) {
+        local.routeChannels = {};
+        for (const k of Object.keys(routeChannels).sort()) local.routeChannels[k] = routeChannels[k];
+      }
+    }
+    // Incoming payouts announced by neighbouring clusters: verified on-ledger before lowering cap exposure.
+    const wantedPayouts = Object.entries(state.neighbourPayoutsWanted || {}).sort(([a], [b]) => (a < b ? -1 : 1)).slice(0, 20);
+    if (wantedPayouts.length) {
+      const neighbourPayouts = [];
+      await Promise.all(wantedPayouts.map(async ([hash, req]) => {
+        const res = await this._verifyNeighbourPayout(xrpl, hash, req, ledgerNow);
+        if (res) neighbourPayouts.push(res);
+      }));
+      if (neighbourPayouts.length) {
+        neighbourPayouts.sort((a, b) => (a.hash < b.hash ? -1 : 1));
+        local.neighbourPayouts = neighbourPayouts;
+      }
+    }
     mark(`queried: ledger ${local.ledgerIndex}, balance ${local.masterBalance}, ${channels.length} channels, hosting ${lease ? `${Math.round((lease.deadlineMs - ctx.timestamp) / 60000)} min for ${lease.quorum} of ${lease.signers}` : 'unknown'}; voting`);
     return local;
   }
@@ -783,10 +813,66 @@ function pageObject(res) {
   if (typeof raw === 'string') { if (raw.length > MAILBOX_PAGE_MAX_BYTES) return null; try { raw = JSON.parse(raw); } catch (e) { return null; } }
   return raw && typeof raw === 'object' ? raw : null;
 }
+// Look up a transit PayChannel entry on Xahau by channel ID (multi-hop route verification).
+XahauBridge.prototype._routeChannel = async function routeChannel(xrpl, chId) {
+  try {
+    let o = null;
+    if (xrpl.xrplApi && typeof xrpl.xrplApi.getLedgerEntry === 'function') {
+      o = await xrpl.xrplApi.getLedgerEntry(chId);
+    } else if (xrpl.xrplApi && typeof xrpl.xrplApi.getChannel === 'function') {
+      o = await xrpl.xrplApi.getChannel(chId);
+    } else {
+      return undefined;
+    }
+    if (!o || o.LedgerEntryType !== 'PayChannel') return { id: chId, missing: true };
+    return {
+      id: chId, account: o.Account, destination: o.Destination,
+      amount: String(o.Amount), balance: String(o.Balance || '0'),
+      settleDelay: o.SettleDelay, expiration: o.Expiration ? rippleToMs(o.Expiration) : null,
+    };
+  } catch (e) {
+    const text = String((e && e.data && e.data.error) || (e && e.message) || e);
+    if (/entryNotFound/i.test(text)) return { id: chId, missing: true };
+    return undefined;
+  }
+};
+
+// Verify a neighbour's announced payout transaction on Xahau before restoring cap headroom.
+XahauBridge.prototype._verifyNeighbourPayout = async function verifyNeighbourPayout(xrpl, hash, req, ledgerNow) {
+  if (!xrpl.xrplApi || typeof xrpl.xrplApi.getTxnInfo !== 'function') return null;
+  try {
+    const info = await xrpl.xrplApi.getTxnInfo(hash, {});
+    if (!info || !info.validated) return null;
+    const tx = info.tx_json || info.tx || info;
+    const meta = info.meta || info.meta_data || {};
+    const code = meta.TransactionResult || null;
+    if (code === 'tesSUCCESS' && tx.TransactionType === 'Payment' && tx.Account === req.account && tx.Destination === this.master) {
+      const delivered = meta.delivered_amount !== undefined ? meta.delivered_amount : (tx.Amount !== undefined ? tx.Amount : tx.DeliverMax);
+      if (typeof delivered === 'string' && /^[0-9]+$/.test(delivered)) {
+        return { hash, account: req.account, ok: true, amount: delivered };
+      }
+    }
+    return { hash, account: req.account, ok: false, reason: code || 'invalid payment' };
+  } catch (e) {
+    const text = String((e && e.data && e.data.error) || (e && e.message) || e);
+    if (/txnNotFound/i.test(text) && !(e && e.data && e.data.searched_all === false)) {
+      if (ledgerNow - (Number(req.plannedLedger) || 0) > LEDGERS_UNTIL_LOST) {
+        return { hash, account: req.account, ok: false, lost: true };
+      }
+    }
+    return null;
+  }
+};
+
 function verifiedMailboxPage(res, { owner, reader, publicKey }) {
   const raw = pageObject(res);
   if (!raw || raw.t !== 'mailbox' || !raw.head || typeof raw.head !== 'object') return null;
-  const head = { round: raw.head.round, acked: raw.head.acked, seq: raw.head.seq, balance: raw.head.balance, held: raw.head.held, sig: raw.head.sig };
+  const head = {
+    round: raw.head.round, acked: raw.head.acked, seq: raw.head.seq,
+    balance: raw.head.balance, held: raw.head.held,
+    ...(Array.isArray(raw.head.routes) && raw.head.routes.length ? { routes: raw.head.routes } : {}),
+    sig: raw.head.sig,
+  };
   if (!claims.verifyMailboxHead({ ownerAccount: owner, readerAccount: reader, head, signature: head.sig, publicKey })) return null;
   const entries = [];
   for (const e of Array.isArray(raw.entries) ? raw.entries.slice(0, 100) : []) {

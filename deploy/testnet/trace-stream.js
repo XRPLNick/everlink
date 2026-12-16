@@ -47,7 +47,8 @@ const AMOUNT = BigInt(process.argv[2] || '1000000');
 // larger than EVERLINK_MAX_PACKET (195,000 drops: under the 0.2 XAH neighbour cap after the
 // fee) so STREAM sizes its packets to the link at once instead of finding the cap by halving,
 // a round trip at a time.
-const PACKET_EXPIRY_MS = BOB_CLUSTER ? 60_000 : 30_000;
+const HOPS = Number(process.env.EVERLINK_HOPS || (BOB_CLUSTER ? 2 : 1));
+const PACKET_EXPIRY_MS = BOB_CLUSTER ? Math.min(120_000, 30_000 * HOPS) : 30_000;
 const MAX_PACKET = BigInt(process.env.EVERLINK_MAX_PACKET || (BOB_CLUSTER ? '195000' : '0'));
 const XAH = (d) => `${(Number(d) / 1e6).toFixed(6)} XAH`;
 const { say, sleep } = L;
@@ -195,7 +196,9 @@ async function main() {
   // whatever the expiry says; across two clusters a reply takes some fifty (a round trip is
   // six consensus rounds, each some seven seconds on mainnet), so the rate is given: XAH to
   // XAH less two fees of 25 bps, within the slippage allowed.
-  const conn = await createConnection({ plugin: alice, destinationAccount, sharedSecret, slippage: 0.02, getExpiry: () => new Date(Date.now() + PACKET_EXPIRY_MS), ...(BOB_CLUSTER ? { exchangeRate: 0.995 } : {}) });
+  const hopFee = (info.feeBps || 25) / 10000;
+  const multiHopRate = Number(((1 - hopFee) ** HOPS).toFixed(6));
+  const conn = await createConnection({ plugin: alice, destinationAccount, sharedSecret, slippage: 0.02, getExpiry: () => new Date(Date.now() + PACKET_EXPIRY_MS), ...(BOB_CLUSTER ? { exchangeRate: multiHopRate } : {}) });
   say(`STREAM connection established in ${Date.now() - t0} ms`);
   const stream = conn.createStream();
   const t1 = Date.now();
@@ -222,7 +225,7 @@ async function main() {
     say('waiting for the cluster\'s channel to Bob and its claim ...');
     let claim = null;
     for (let i = 0; i < 24 && !claim; i++) { await sleep(5000); claim = bobPayouts.find((m) => m.status === 'claim'); if (!claim) say(`  t+${(i + 1) * 5}s: ${bobPayouts.map((m) => m.status).join(', ') || 'nothing yet'}`); }
-    if (!claim) say('no claim came (see run-mainnet-status.cmd: Bob keeps his balance)');
+    if (!claim) say('no claim came (see `node deploy/testnet/run.js --network mainnet --stage status`: Bob keeps his balance)');
     else {
       const opened = bobPayouts.find((m) => m.status === 'channel_open');
       say(`claim: ${XAH(claim.amt)} on channel ${claim.ch} (total ${XAH(claim.total)}, key ${claim.publicKey.slice(0, 14)}…); the channel${opened ? ` was opened with ${XAH(opened.amount)}` : ''}`);

@@ -12,7 +12,12 @@
     "test": "node --test --test-timeout=60000 test/*.test.js",
     "test:core": "node --test test/core.test.js",
     "test:e2e": "node --test test/e2e-stream.test.js",
+    "test:multihop": "node --test test/multihop.test.js",
     "demo": "node sim/demo.js",
+    "demo:multihop": "node sim/demo-multihop.js",
+    "deploy:local": "node deploy/local/run.js",
+    "deploy:testnet": "node deploy/testnet/run.js --network testnet",
+    "deploy:mainnet": "node deploy/testnet/run.js --network mainnet",
     "build:contract": "npm run build --workspace contract"
   },
   "devDependencies": {
