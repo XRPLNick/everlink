@@ -18,6 +18,7 @@ const OUT = path.join(HERE, 'out');
 function parseArgs(argv) {
   const opts = {
     dist: process.env.EVERLINK_DIST || 'dist',
+    roundtime: process.env.EVERLINK_ROUNDTIME ? Number(process.env.EVERLINK_ROUNDTIME) : null,
     skipDemo: /^(1|true|yes)$/i.test(process.env.EVERLINK_SKIP_DEMO || ''),
     redeploy: /^(1|true|yes)$/i.test(process.env.EVERLINK_REDEPLOY || ''),
     ledger: false,
@@ -32,6 +33,7 @@ function parseArgs(argv) {
     else if (a === '--redeploy') opts.redeploy = true;
     else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--dist' && argv[i + 1]) opts.dist = argv[++i];
+    else if (a === '--roundtime' && argv[i + 1]) opts.roundtime = Number(argv[++i]);
     else { console.error(`Unknown option: ${a}`); opts.help = true; opts.badArg = true; }
   }
   return opts;
@@ -48,8 +50,9 @@ function usage() {
     '  --ledger       Deploy the local-ledger soak build (dist-local) and run 4-min soak',
     '  --skip-demo    Skip demo-real.js and run 4-min ledger-observe soak instead',
     '  --redeploy     Force redeploy even if the contract SHA-256 has not changed',
-    '  --dist <dir>   Contract dist subdirectory under contract/ (default: dist)',
-    '  --dry-run      Print the planned steps without invoking Docker or hpdevkit',
+    '  --dist <dir>       Contract dist subdirectory under contract/ (default: dist)',
+    '  --roundtime <ms>   Override HotPocket consensus roundtime in ms (default: 2000)',
+    '  --dry-run          Print the planned steps without invoking Docker or hpdevkit',
     '  -h, --help     Show this help message',
   ].join('\n'));
 }
@@ -103,7 +106,7 @@ function main() {
   const buildScript = opts.dist === 'dist-local' ? 'build:local-ledger' : 'build:local';
 
   if (opts.dryRun) {
-    say(`dry-run: dist=${opts.dist}, buildScript=${buildScript}, skipDemo=${opts.skipDemo}, redeploy=${opts.redeploy}`);
+    say(`dry-run: dist=${opts.dist}, buildScript=${buildScript}, roundtime=${opts.roundtime || 'default'}, skipDemo=${opts.skipDemo}, redeploy=${opts.redeploy}`);
     say(`  hpdevkit: ${hpkIndex} (${fs.existsSync(hpkIndex) ? 'found' : 'missing'})`);
     say(`  contract: ${distIndex} (${fs.existsSync(distIndex) ? 'built' : 'will build'})`);
     return;
@@ -144,6 +147,14 @@ function main() {
     fs.writeFileSync(shaFile, distHash, 'utf8');
     const deployLog = path.join(OUT, 'deploy.log');
     const deployEnv = { ...process.env, HP_CLUSTER_SIZE: '3', HP_DEFAULT_NODE: '0' };
+    if (opts.roundtime && Number.isFinite(opts.roundtime) && opts.roundtime >= 200) {
+      const ovFile = path.join(ROOT, 'contract', 'hp.cfg.override');
+      const ov = JSON.parse(fs.readFileSync(ovFile, 'utf8'));
+      ov.consensus = { ...(ov.consensus || {}), roundtime: Math.floor(opts.roundtime) };
+      const tmpOv = path.join(OUT, 'hp.cfg.override.tmp');
+      fs.writeFileSync(tmpOv, JSON.stringify(ov, null, 2) + '\n', 'utf8');
+      deployEnv.HP_OVERRIDE_CFG_PATH = tmpOv;
+    }
     const dr = run(process.execPath, [hpkIndex, 'deploy', opts.dist], {
       cwd: path.join(ROOT, 'contract'), env: deployEnv, captureTo: deployLog, quiet: true,
     });

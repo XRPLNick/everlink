@@ -8,13 +8,16 @@ const fs = require('fs');
 const path = require('path');
 
 const NETWORK = (process.env.EV_NETWORK || 'testnet').toLowerCase();
-const SIZE = Number(process.env.EVERLINK_SIZE || 3);
+const SIZE = Number(process.env.EVERLINK_SIZE || 7);
 const root = path.join(__dirname, '..', '..');
 const cfgPath = path.join(root, 'contract', 'dist', 'everlink.config.json');
 const tenant = JSON.parse(fs.readFileSync(path.join(__dirname, `tenant.${NETWORK}.json`), 'utf8'));
 const cfg = JSON.parse(fs.readFileSync(path.join(__dirname, 'everlink.config.testnet.json'), 'utf8'));
 const hostsFile = path.join(__dirname, `hosts.${NETWORK}.txt`);
-const hosts = fs.existsSync(hostsFile) ? fs.readFileSync(hostsFile, 'utf8').split(/\r?\n/).filter((l) => /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(l)).slice(0, 12) : [];
+const maxHosts = Math.max(21, SIZE * 3);
+const hosts = fs.existsSync(hostsFile) ? fs.readFileSync(hostsFile, 'utf8').split(/\r?\n/).filter((l) => /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(l)).slice(0, maxHosts) : [];
+const hostsMetaFile = path.join(__dirname, 'out', 'hosts-meta.json');
+const hostMetadata = fs.existsSync(hostsMetaFile) ? JSON.parse(fs.readFileSync(hostsMetaFile, 'utf8')) : null;
 
 cfg.connector.masterAddress = tenant.address;
 cfg.connector.evrIssuer = tenant.evrIssuer;
@@ -41,6 +44,25 @@ cfg.xahau.rippleServer = tenant.server;
 cfg.xahau.network = NETWORK;
 cfg.nomad.preferredHosts = hosts;
 cfg.nomad.targetNodeCount = SIZE;
+if (hostMetadata) cfg.nomad.hostMetadata = hostMetadata;
+if (process.env.EVERLINK_QUORUM) {
+  const q = Number(process.env.EVERLINK_QUORUM);
+  if (!Number.isInteger(q) || q < 2) throw new Error(`EVERLINK_QUORUM must be an integer >= 2: ${process.env.EVERLINK_QUORUM}`);
+  cfg.connector.minQuorum = q;
+} else {
+  cfg.connector.minQuorum = Math.max(2, Math.ceil((2 * SIZE) / 3));
+}
+if (process.env.EVERLINK_XRPL_ADDRESS) {
+  const xrplAddr = process.env.EVERLINK_XRPL_ADDRESS.trim();
+  if (!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(xrplAddr)) throw new Error(`EVERLINK_XRPL_ADDRESS is not an address: ${xrplAddr}`);
+  cfg.xrpl = {
+    enabled: true,
+    network: NETWORK,
+    rippleServer: process.env.EVERLINK_XRPL_SERVER || (NETWORK === 'mainnet' ? 'wss://xrplcluster.com' : 'wss://s.altnet.rippletest.net:51233'),
+    masterAddress: xrplAddr,
+  };
+  cfg.connector.xrplAddress = xrplAddr;
+}
 if (NETWORK === 'mainnet') {
   // Real money: 5 XAH never leaves the account (Xahau reserve is ~2 XAH with the SignerList,
   // trust line and lease tokens); EVR reserve tiny so the treasury never buys EVR on the DEX

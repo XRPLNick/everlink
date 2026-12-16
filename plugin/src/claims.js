@@ -78,14 +78,20 @@ function verifyMailboxEntry({ ownerAccount, readerAccount, seq, m, signature, pu
 }
 // Canonicalize optional multi-hop route announcements carried in a mailbox head.
 // Each entry names a reachable target cluster, the ordered cluster path beyond the sender,
-// and the Xahau payment-channel IDs backing each hop (verified on-ledger by the reader).
+// and the payment-channel IDs backing each hop (verified on-ledger by the reader).
+// Optional `ledgers` tags each hop as 'xahau' or 'xrpl' (omitted when all hops are 'xahau'
+// for backwards-compatible head signatures).
 function cleanRoutes(routes) {
   if (!Array.isArray(routes) || !routes.length) return null;
   const out = [];
   for (const r of routes) {
     if (!r || typeof r !== 'object' || typeof r.target !== 'string') continue;
     if (!Array.isArray(r.path) || !Array.isArray(r.channels) || !r.path.length || r.path.length !== r.channels.length) continue;
-    out.push({ target: String(r.target), path: r.path.map(String), channels: r.channels.map((c) => String(c).toUpperCase()) });
+    const entry = { target: String(r.target), path: r.path.map(String), channels: r.channels.map((c) => String(c).toUpperCase()) };
+    if (Array.isArray(r.ledgers) && r.ledgers.length === r.path.length && r.ledgers.every((l) => l === 'xahau' || l === 'xrpl')) {
+      if (r.ledgers.some((l) => l !== 'xahau')) entry.ledgers = r.ledgers.slice();
+    }
+    out.push(entry);
   }
   return out.length ? out : null;
 }
@@ -107,16 +113,36 @@ function verifyMailboxHead({ ownerAccount, readerAccount, head, signature, publi
   }
 }
 
-// A cluster's phone book, in its account's Domain field: "everlink:<ED key>;<endpoint>,<endpoint>…"
-// — the key it signs with and its nodes' user endpoints (wss://host:port; sim:// in the simulator).
-const DOMAIN_RE = /^everlink:(ED[0-9A-Fa-f]{64});([^;]+)$/;
+// A cluster's phone book, in its account's Domain field:
+//   "everlink:<ED key>;<endpoint>,<endpoint>…[;xrpl=<rAddress>]"
+// — the key it signs with, its nodes' user endpoints (wss://host:port; sim:// in the simulator),
+// and optionally its secondary XRPL multisig vault address for cross-ledger settlement.
+const DOMAIN_RE = /^everlink:(ED[0-9A-Fa-f]{64});([^;]+)(?:;(.*))?$/;
+const XRPL_TAG_ADDR_RE = /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/;
 function parseEverlinkDomain(s) {
   const m = DOMAIN_RE.exec(String(s || '').trim());
   if (!m) return null;
   const endpoints = m[2].split(',').map((e) => e.trim()).filter((e) => /^(wss?|sim):\/\/[A-Za-z0-9.:_\-\[\]]+$/.test(e)).slice(0, 16);
   if (!endpoints.length) return null;
-  return { key: `ed${m[1].slice(2).toLowerCase()}`, pub: m[1].toUpperCase(), endpoints };
+  const out = { key: `ed${m[1].slice(2).toLowerCase()}`, pub: m[1].toUpperCase(), endpoints };
+  if (m[3]) {
+    for (const part of m[3].split(';')) {
+      const kv = part.trim();
+      if (!kv) continue;
+      const eq = kv.indexOf('=');
+      if (eq < 1) return null;
+      const k = kv.slice(0, eq).trim().toLowerCase();
+      const v = kv.slice(eq + 1).trim();
+      if (k === 'xrpl' && XRPL_TAG_ADDR_RE.test(v)) out.xrpl = v;
+    }
+  }
+  return out;
 }
-function formatEverlinkDomain(pub, endpoints) { return `everlink:${pub};${endpoints.join(',')}`; }
+function formatEverlinkDomain(pub, endpoints, opts = null) {
+  let out = `everlink:${pub};${endpoints.join(',')}`;
+  const xrplAddress = opts && opts.xrplAddress ? String(opts.xrplAddress).trim() : null;
+  if (xrplAddress && XRPL_TAG_ADDR_RE.test(xrplAddress)) out += `;xrpl=${xrplAddress}`;
+  return out;
+}
 
 module.exports = { verifyClaim, signClaim, signingData, bindingData, signBind, verifyBind, mailboxEntryData, verifyMailboxEntry, cleanRoutes, mailboxHead, mailboxHeadData, verifyMailboxHead, stableJson, parseEverlinkDomain, formatEverlinkDomain };

@@ -19,7 +19,7 @@ const fs = require('fs');
 const path = require('path');
 const HotPocket = require('hotpocket-nodejs-contract');
 const { runRound, diagMark } = require('./round');
-const { makeConfig } = require('./core/connector');
+const { makeConfig, assetCatalog } = require('./core/connector');
 
 const CONFIG_FILE = 'everlink.config.json';
 const ROUND_WATCHDOG_MS = 240000; // under HotPocket's 5-minute execution limit; a lease renewal or a node acquisition can take a minute or two
@@ -44,7 +44,13 @@ async function main() {
   // settlement planning entirely (packets still route; balances still track).
   // `build` is the SHA-256 of this very file, reported by the info read request: a peer (or a
   // predecessor's steward) can check that a cluster runs the code it claims to.
-  const config = makeConfig({ ...(file.connector || {}), ...(xahauEnabled ? {} : { masterAddress: null }), build: buildHash() });
+  const xrplEnabled = !!(file.xrpl && file.xrpl.enabled && file.xrpl.masterAddress);
+  const config = makeConfig({
+    ...(file.connector || {}),
+    ...(xahauEnabled ? {} : { masterAddress: null }),
+    ...(xrplEnabled && !(file.connector && file.connector.xrplAddress) ? { xrplAddress: file.xrpl.masterAddress } : {}),
+    build: buildHash(),
+  });
   if (xahauEnabled && !config.masterAddress) throw new Error('connector.masterAddress (the cluster multisig account) is required when xahau is enabled');
 
   // Per-node diagnostics live next to the signer key, outside the consensus state directory.
@@ -62,6 +68,10 @@ async function main() {
       factsEvery: file.xahau.factsEvery || 5,
       nomadEvery: file.xahau.nomadEvery || 10,
       nomad: file.nomad || null,
+      minQuorum: config.minQuorum || null,
+      xrpl: xrplEnabled ? file.xrpl : null,
+      assets: assetCatalog(config),
+      baseAsset: config.assetCode,
       momentSec: file.xahau.momentSec || 3600,
       cacheDir: path.dirname(diagFile), // per node, outside consensus state
       predecessorAddress: config.predecessorAddress || null,

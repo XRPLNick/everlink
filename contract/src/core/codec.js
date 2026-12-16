@@ -56,6 +56,7 @@ const MAX_UINT64 = (1n << 64n) - 1n;
 // Decimal string of drops (or shares) that the core's uint64 arithmetic can take.
 const isDrops = (v) => typeof v === 'string' && DROPS_RE.test(v) && BigInt(v) <= MAX_UINT64;
 const XRPL_ADDR_RE = /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/;
+const ASSET_ID_RE = /^[A-Za-z0-9._:/-]{1,64}$/;
 const HOSTNAME_RE = /^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
 const MAX_SUCCESSOR_NODES = 16;
 const MAX_NOTICE_SEC = 10 * 366 * 86400;
@@ -106,7 +107,12 @@ function parseTyped(msg) {
       }
       // channel: true asks to be paid by claims on a channel of the connector's (money.md).
       if (msg.channel !== undefined && msg.channel !== null && typeof msg.channel !== 'boolean') return { error: 'bad channel flag' };
-      return { msg: { t: 'settle_to', address: msg.addr, tag, channel: msg.channel === true } };
+      const out = { t: 'settle_to', address: msg.addr, tag, channel: msg.channel === true };
+      if (msg.asset !== undefined && msg.asset !== null) {
+        if (typeof msg.asset !== 'string' || !ASSET_ID_RE.test(msg.asset)) return { error: 'bad asset' };
+        out.asset = msg.asset;
+      }
+      return { msg: out };
     }
     case 'withdraw':
       return { msg: { t: 'withdraw' } };

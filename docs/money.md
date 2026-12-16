@@ -247,10 +247,35 @@ there on purpose. Claims you have signed but the connector has not redeemed are 
 not yours — the money is still in your channel until it redeems.
 
 **The connector's exposure** is custodial: its ledger float plus claims it has credited but
-not yet redeemed. Those funds are controlled by the cluster's signer quorum, so a colluding
-quorum of hosts (2 of 3 on the mainnet cluster) could take them. Mitigations are economic —
-small float, early redemption, a reserve, payout thresholds — and are why the mainnet run was
-made with pocket money.
+not yet redeemed. Those funds are controlled by the cluster's signer quorum — defaulting to
+**5-of-7** BFT supermajority on 7-node clusters (tolerating up to 2 faulty or colluding hosts
+without losing safety or liveness), verified every observation by `assessQuorumTrust` across
+unique hosts, registrable operator domains, and `/24` IPv4 subnets. When `enforceQuorumTrust`
+is enabled, an untrusted quorum halts new LP deposits and neighbour channel opens while keeping
+LP withdrawals open. Mitigations remain economic too — small float, early redemption, a reserve,
+and payout thresholds.
+
+## Cross-ledger & multi-asset routing (XRPL, Xahau, and issued IOUs)
+
+A cluster may operate across **both Xahau (`XAH`) and XRPL (`XRP`)** as well as issued currency
+IOUs (`USD`, `RLUSD`, `EUR`, etc. on either ledger):
+
+- **Native assets (`XAH` on Xahau, `XRP` on XRPL)** fund inbound via payment channels and signed
+  claims and settle outbound via multisigned `Payment`s or FROST-signed outbound channel claims
+  (omitting `NetworkID` on XRPL transactions).
+- **Issued IOUs (`USD`, `RLUSD`, …)** cannot use native `PayChannel`; instead, peers fund inbound
+  by sending an on-ledger IOU `Payment` to the cluster carrying an `everlink/deposit` memo naming
+  their HotPocket public key (`depositMemo(peerPublicKey)` in `ilp-plugin-hotpocket`), credited
+  once per `(ledger, txHash)`, and settle outbound via multisigned IOU `Payment`s
+  (`{ currency, issuer, value }`, with 4–20-character codes like `RLUSD` encoded as 40-char hex).
+- **Deterministic BigInt FX & BFT-median rate oracle.** Each node observes DEX quotes and votes
+  them in a dedicated NPL election reduced by `reduceRateVotes` (BFT lower-median requiring at
+  least `ceil(2n/3)` distinct UNL quotes — 5-of-7 on a 7-node cluster, resisting up to 2 lying
+  nodes and honest tick jitter). Cross-asset conversion uses pure `BigInt` scaled by `10¹²`
+  (`feeBps + fxSpreadBps`, floored in favor of the connector). Missing or stale rates beyond
+  `rateMaxAgeRounds` reject with `T01`; destination-asset inventory is guarded on every Prepare
+  against free on-ledger inventory minus reserves and liabilities (`F08` with exact `maximumAmount`,
+  or `T04` when empty).
 
 **A liquidity provider's exposure** is its share of the pool, which is exposed to all of the
 above and to the connector's costs: a share is worth what the pool is worth, no more (see

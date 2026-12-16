@@ -9,6 +9,10 @@
 
 const crypto = require('crypto');
 const { verifyClaim } = require('../contract/src/core/claims');
+const { iouValueToUnits, unitsToIouValue, decodeXrplCurrencyCode } = require('../contract/src/core/amounts');
+
+const IOU_INTERNAL_SCALE = 12;
+function iouKey(currency, issuer) { return `${decodeXrplCurrencyCode(currency)}:${issuer}`; }
 
 class MockXahau {
   constructor({ evrIssuer = 'rEvernodee8dJLaFsujS6q1EiXvZYmHXr8', dropsPerEvr = 250000n } = {}) {
@@ -22,6 +26,7 @@ class MockXahau {
     this.pendingValidation = [];
     this.validated = [];       // { hash, resultCode, ledgerIndex }
     this.leases = new Map();   // nodePubkey -> { host, expiresAt, evrPerMoment, momentMs }
+    this.dexRates = new Map(); // assetId -> BigInt string scaled by 1e12
     this.log = [];
     // The clusters on this ledger, by account (sim/cluster.js registers them): how one cluster's
     // nodes reach another's in the simulator — "sim://<account>" endpoints.
@@ -34,13 +39,31 @@ class MockXahau {
   nowMs() { return this.clock ? this.clock() : Date.now(); }
 
   acct(addr) {
-    if (!this.accounts.has(addr)) this.accounts.set(addr, { balance: 0n, evr: 0 });
+    if (!this.accounts.has(addr)) this.accounts.set(addr, { balance: 0n, evr: 0, ious: new Map() });
     return this.accounts.get(addr);
   }
   fund(addr, drops) { this.acct(addr).balance += BigInt(drops); }
   fundEvr(addr, evr) { this.acct(addr).evr += Number(evr); }
+  fundIou(addr, currency, issuer, valueStr) {
+    const a = this.acct(addr);
+    const k = iouKey(currency, issuer);
+    const delta = iouValueToUnits(String(valueStr), IOU_INTERNAL_SCALE);
+    a.ious.set(k, (a.ious.get(k) || 0n) + delta);
+  }
   balance(addr) { return this.acct(addr).balance; }
   evr(addr) { return this.acct(addr).evr; }
+  iouUnits(addr, currency, issuer, scale = 6) {
+    const raw = this.acct(addr).ious.get(iouKey(currency, issuer)) || 0n;
+    if (scale === IOU_INTERNAL_SCALE) return raw;
+    if (scale < IOU_INTERNAL_SCALE) return raw / (10n ** BigInt(IOU_INTERNAL_SCALE - scale));
+    return raw * (10n ** BigInt(scale - IOU_INTERNAL_SCALE));
+  }
+  iouBalance(addr, currency, issuer) {
+    const raw = this.acct(addr).ious.get(iouKey(currency, issuer)) || 0n;
+    return unitsToIouValue(raw, IOU_INTERNAL_SCALE);
+  }
+  setDexRate(assetId, scaledRate) { this.dexRates.set(String(assetId), String(scaledRate)); }
+  getDexRate(assetId) { return this.dexRates.get(String(assetId)) || null; }
 
   // Peer-side helper: open a channel to the connector (a normal single-signed tx).
   createChannel({ account, destination, amount, publicKey, settleDelay = 3600 }) {
@@ -108,11 +131,23 @@ class MockXahau {
           if (from.balance < amt + fee) throw new Error('tecUNFUNDED_PAYMENT');
           from.balance -= amt + fee;
           this.acct(tx.Destination).balance += amt;
-        } else if (tx.Amount && tx.Amount.currency === 'EVR') {
+        } else if (tx.Amount && tx.Amount.currency === 'EVR' && (!tx.Amount.issuer || tx.Amount.issuer === this.evrIssuer)) {
           const v = Number(tx.Amount.value);
           if (from.evr < v) throw new Error('tecPATH_PARTIAL');
+          if (from.balance < fee) throw new Error('tecUNFUNDED_PAYMENT');
           from.evr -= v; from.balance -= fee;
           this.acct(tx.Destination).evr += v;
+        } else if (tx.Amount && typeof tx.Amount === 'object' && tx.Amount.currency && tx.Amount.issuer && tx.Amount.value !== undefined) {
+          const k = iouKey(tx.Amount.currency, tx.Amount.issuer);
+          const amt = iouValueToUnits(String(tx.Amount.value), IOU_INTERNAL_SCALE);
+          if (amt <= 0n) throw new Error('temBAD_AMOUNT');
+          if (from.balance < fee) throw new Error('tecUNFUNDED_PAYMENT');
+          const cur = from.ious.get(k) || 0n;
+          if (cur < amt) throw new Error('tecPATH_PARTIAL');
+          from.ious.set(k, cur - amt);
+          from.balance -= fee;
+          const dst = this.acct(tx.Destination);
+          dst.ious.set(k, (dst.ious.get(k) || 0n) + amt);
         } else throw new Error('temBAD_AMOUNT');
         return;
       }
@@ -219,7 +254,15 @@ class MockXahau {
       if (!rec || v.ledgerIndex < fromLedger) continue;
       const tx = rec.tx;
       if (tx.Account !== address && tx.Destination !== address) continue;
-      out.push({ tx: { ...tx, hash: v.hash }, meta: { TransactionResult: v.resultCode, delivered_amount: typeof tx.Amount === 'string' ? tx.Amount : undefined }, validated: true, ledger_index: v.ledgerIndex });
+      out.push({
+        tx: { ...tx, hash: v.hash },
+        meta: {
+          TransactionResult: v.resultCode,
+          delivered_amount: (typeof tx.Amount === 'string' || (tx.Amount && typeof tx.Amount === 'object')) ? tx.Amount : undefined,
+        },
+        validated: true,
+        ledger_index: v.ledgerIndex,
+      });
     }
     return out;
   }

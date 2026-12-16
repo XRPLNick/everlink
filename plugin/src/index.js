@@ -32,7 +32,11 @@ const LP_ANSWER_MS = 30000;
 const CLAIM_ANSWER_MS = 30000;
 
 class HotPocketPlugin extends EventEmitter {
-  constructor({ createClient, servers, keys, contractId = null, requiredConnectionCount = 1, claimTimeoutMs = CLAIM_ANSWER_MS, log = () => {} } = {}) {
+  constructor({
+    createClient, servers, keys, contractId = null, requiredConnectionCount = 1,
+    claimTimeoutMs = CLAIM_ANSWER_MS, claimRedeemFn = null, autoRedeemOnClosing = true,
+    redeemOnEveryClaim = false, payoutAccount = null, log = () => {},
+  } = {}) {
     super();
     if (typeof createClient !== 'function') throw new Error('createClient({servers, keys, contractId}) is required');
     this._createClient = createClient;
@@ -41,6 +45,10 @@ class HotPocketPlugin extends EventEmitter {
     this._contractId = contractId;
     this._requiredConnectionCount = requiredConnectionCount;
     this._claimTimeoutMs = claimTimeoutMs;
+    this._claimRedeemFn = typeof claimRedeemFn === 'function' ? claimRedeemFn : null;
+    this._autoRedeemOnClosing = autoRedeemOnClosing !== false;
+    this._redeemOnEveryClaim = redeemOnEveryClaim === true;
+    this._payoutAccount = payoutAccount || null;
     this._log = log;
     this._client = null;
     this._connected = false;
@@ -50,7 +58,18 @@ class HotPocketPlugin extends EventEmitter {
     this._inflightReplies = 0;
     this._acks = new Map();    // `${CH}:${amount}` -> { resolve, reject, timer }
     this._lpWaiters = new Map(); // liquidity request id -> { resolve, reject, timer }
+    this._latestClaims = new Map(); // channelId -> { ch, total, sig, publicKey, amt, asset, ledger, ts }
+    this._redeemedTotals = new Map(); // channelId -> BigInt string
     this.publicKey = keys && keys.publicKey ? hex(keys.publicKey) : null;
+  }
+
+  // Latest cumulative signed claim seen on a given outbound channel (or all channels).
+  getLatestClaim(channelId) {
+    const rec = this._latestClaims.get(String(channelId || '').toUpperCase());
+    return rec ? { ...rec } : null;
+  }
+  getAllLatestClaims() {
+    return [...this._latestClaims.values()].map((r) => ({ ...r }));
   }
 
   // ---- ilp-plugin interface ------------------------------------------------------------
@@ -159,8 +178,11 @@ class HotPocketPlugin extends EventEmitter {
   // ledger when you like (claimRedemptionTx builds the transaction); 'channel_open',
   // 'channel_closing' and 'channel_closed' tell you about the channel itself. Asked for each
   // time: a settle_to without the flag goes back to Payments.
-  async setPayoutAddress(address, tag = null, { channel = false } = {}) {
-    return this._submit({ t: 'settle_to', addr: address, tag, channel: !!channel });
+  async setPayoutAddress(address, tag = null, { channel = false, asset = null } = {}) {
+    if (!this._payoutAccount && address) this._payoutAccount = address;
+    const msg = { t: 'settle_to', addr: address, tag, channel: !!channel };
+    if (asset !== undefined && asset !== null) msg.asset = String(asset);
+    return this._submit(msg);
   }
   async withdraw() { return this._submit({ t: 'withdraw' }); }
   async getInfo() { return this._read({ t: 'info' }); }
@@ -204,7 +226,10 @@ class HotPocketPlugin extends EventEmitter {
     // hotpocket-js-client returns null while it is between connections (it reconnects on its
     // own); give it a moment rather than failing the packet.
     for (let attempt = 0; ; attempt++) {
-      this._nonce = Math.max((this._nonce || 0) + 1, Date.now());
+      // Microsecond-scaled monotonic nonce: survives >1,000 pipelined packets/sec without
+      // timestamp collisions while staying well inside JS safe integers (< 2^53).
+      const floor = Date.now() * 1000;
+      this._nonce = (this._nonce || 0) >= floor ? this._nonce + 1 : floor;
       const submission = this._clientOpen ? await this._client.submitContractInput(text, this._nonce) : null;
       if (submission && submission.submissionStatus) {
         const status = await submission.submissionStatus;
@@ -260,7 +285,11 @@ class HotPocketPlugin extends EventEmitter {
         this.emit('claim_ack', msg);
         return;
       }
-      case 'payout': this.emit('payout', msg); return;
+      case 'payout': {
+        this._handlePayoutEvent(msg);
+        this.emit('payout', msg);
+        return;
+      }
       case 'lp': {
         // A cash-out is the connector's doing (wind-down or hand-over), not an answer to us.
         if (msg.cashedOut) this._log('connector cashed our shares out', msg); else this._settleLp(msg.id, msg);
@@ -279,6 +308,57 @@ class HotPocketPlugin extends EventEmitter {
         this.emit('connector_error', msg); this._log('connector error', msg); return;
       default: this.emit('message', msg);
     }
+  }
+
+  _handlePayoutEvent(msg) {
+    const ch = msg && msg.ch ? String(msg.ch).toUpperCase() : null;
+    if (msg.status === 'claim' && ch && msg.total !== undefined && msg.sig && msg.publicKey) {
+      const prev = this._latestClaims.get(ch);
+      let curTotal;
+      try { curTotal = BigInt(String(msg.total)); } catch (e) { return; }
+      const prevTotal = prev ? BigInt(prev.total) : -1n;
+      if (curTotal > prevTotal) {
+        const latest = {
+          ch, total: curTotal.toString(10), sig: String(msg.sig).toUpperCase(), publicKey: String(msg.publicKey),
+          amt: msg.amt !== undefined ? String(msg.amt) : null, asset: msg.asset || null, ledger: msg.ledger || 'xahau', ts: Date.now(),
+        };
+        this._latestClaims.set(ch, latest);
+        if (this._redeemOnEveryClaim && this._claimRedeemFn) {
+          this._autoRedeem(latest, msg, false);
+        }
+      }
+      return;
+    }
+    if (msg.status === 'channel_closing' && ch && this._autoRedeemOnClosing && this._claimRedeemFn) {
+      const latest = this._latestClaims.get(ch);
+      if (latest) this._autoRedeem(latest, msg, true);
+    }
+  }
+
+  _autoRedeem(latest, triggerMsg, close) {
+    const redeemed = BigInt(this._redeemedTotals.get(latest.ch) || '0');
+    const target = BigInt(latest.total);
+    if (!close && target <= redeemed) return;
+    if (close && target <= redeemed && target === 0n) return;
+    const tx = claimRedemptionTx({
+      account: this._payoutAccount,
+      ch: latest.ch,
+      total: latest.total,
+      sig: latest.sig,
+      publicKey: latest.publicKey,
+      close: !!close,
+    });
+    Promise.resolve()
+      .then(() => this._claimRedeemFn(tx, latest, triggerMsg))
+      .then((result) => {
+        const prev = BigInt(this._redeemedTotals.get(latest.ch) || '0');
+        if (target > prev) this._redeemedTotals.set(latest.ch, latest.total);
+        this.emit('claim_redeemed', { ch: latest.ch, total: latest.total, close: !!close, tx, result });
+      })
+      .catch((error) => {
+        this._log('auto-claim redemption failed', error);
+        this.emit('claim_redeem_error', { ch: latest.ch, total: latest.total, close: !!close, tx, error });
+      });
   }
 }
 
@@ -316,4 +396,67 @@ function claimRedemptionTx({ account, ch, total, sig, publicKey, close = false }
   return tx;
 }
 
-module.exports = { HotPocketPlugin, hotPocketClientFactory, signClaim, signBind, claimRedemptionTx };
+// ILP RFC-39 STREAM Receipt decoder and verifier (58-byte binary format matching ilp-protocol-stream):
+//   version (1 byte, = 1) || nonce (16 bytes) || streamId (1 byte) || totalReceived (8 bytes uint64 BE) || hmac (32 bytes)
+// HMAC-SHA256 is computed over the first 26 bytes using the 32-byte receipt secret (or HMAC(seed, nonce)
+// when verifying statelessly with a server receipt seed).
+const STREAM_RECEIPT_VERSION = 1;
+const STREAM_RECEIPT_LENGTH = 58;
+
+function toReceiptBuffer(input) {
+  if (Buffer.isBuffer(input)) return input;
+  if (input instanceof Uint8Array) return Buffer.from(input);
+  if (typeof input === 'string') return Buffer.from(input, 'base64');
+  return null;
+}
+
+function decodeStreamReceipt(receipt) {
+  const buf = toReceiptBuffer(receipt);
+  if (!buf || buf.length !== STREAM_RECEIPT_LENGTH) throw new Error('receipt malformed: expected 58 bytes');
+  const version = buf.readUInt8(0);
+  const nonce = Buffer.from(buf.subarray(1, 17));
+  const streamId = buf.readUInt8(17);
+  const totalReceived = buf.readBigUInt64BE(18).toString(10);
+  const hmac = Buffer.from(buf.subarray(26, 58));
+  return { version, nonce, streamId, totalReceived, hmac };
+}
+
+function verifyStreamReceipt({ receipt, secret = null, seed = null }) {
+  const buf = toReceiptBuffer(receipt);
+  if (!buf || buf.length !== STREAM_RECEIPT_LENGTH) return { valid: false, reason: 'receipt malformed: expected 58 bytes' };
+  const decoded = decodeStreamReceipt(buf);
+  if (decoded.version !== STREAM_RECEIPT_VERSION) return { valid: false, reason: `unsupported receipt version: ${decoded.version}` };
+  let keyBuf = null;
+  if (typeof secret === 'function') {
+    const resolved = secret(decoded);
+    keyBuf = Buffer.isBuffer(resolved) ? resolved : Buffer.from(resolved);
+  } else if (secret !== null && secret !== undefined) {
+    keyBuf = Buffer.isBuffer(secret) ? secret : (secret instanceof Uint8Array ? Buffer.from(secret) : Buffer.from(String(secret), /^[0-9a-fA-F]{64}$/.test(String(secret)) ? 'hex' : 'base64'));
+  } else if (seed !== null && seed !== undefined) {
+    const seedBuf = Buffer.isBuffer(seed) ? seed : (seed instanceof Uint8Array ? Buffer.from(seed) : Buffer.from(String(seed), /^[0-9a-fA-F]{64}$/.test(String(seed)) ? 'hex' : 'base64'));
+    keyBuf = crypto.createHmac('sha256', seedBuf).update(decoded.nonce).digest();
+  }
+  if (!keyBuf || keyBuf.length === 0) return { valid: false, reason: 'receipt secret or seed required' };
+  const expected = crypto.createHmac('sha256', keyBuf).update(buf.subarray(0, 26)).digest();
+  if (decoded.hmac.length !== expected.length || !crypto.timingSafeEqual(decoded.hmac, expected)) {
+    return { valid: false, reason: 'invalid hmac' };
+  }
+  return { valid: true, ...decoded };
+}
+
+// Memo helper for funding an issued-currency (IOU) balance on-ledger via a Payment to the cluster.
+function depositMemo(peerPublicKey) {
+  const key = String(peerPublicKey || '').toLowerCase();
+  if (!/^ed[0-9a-f]{64}$/.test(key)) throw new Error('peerPublicKey must be an ed25519 HotPocket public key (ed + 64 hex)');
+  return [{
+    Memo: {
+      MemoType: Buffer.from('everlink/deposit', 'utf8').toString('hex').toUpperCase(),
+      MemoData: Buffer.from(key, 'utf8').toString('hex').toUpperCase(),
+    },
+  }];
+}
+
+module.exports = {
+  HotPocketPlugin, hotPocketClientFactory, signClaim, signBind, claimRedemptionTx,
+  decodeStreamReceipt, verifyStreamReceipt, depositMemo, STREAM_RECEIPT_VERSION,
+};

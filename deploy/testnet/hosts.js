@@ -41,7 +41,8 @@ const tenantFile = path.join(__dirname, `tenant.${(process.env.EV_NETWORK || 'te
 const say = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 
 async function main() {
-  const limit = Number(process.argv[2] || 12);
+  const minHosts = Number(process.env.EVERLINK_SIZE || 7);
+  const limit = Number(process.argv[2] || Math.max(21, minHosts * 3));
   await evernode.Defaults.useNetwork(NETWORK);
   const server = process.env.EV_XAHAUD_SERVER || (fs.existsSync(tenantFile) ? JSON.parse(fs.readFileSync(tenantFile)).server : null) || evernode.Defaults.values.rippledServer;
   const api = new evernode.XrplApi(server, { autoReconnect: false });
@@ -114,13 +115,23 @@ async function main() {
   const median = leases.length ? leases[Math.floor(leases.length / 2)] : 0;
   say(`${free.length} with free slots (lease EVR/moment: min ${leases[0]}, median ${median}, max ${leases[leases.length - 1]}); top ${top.length}:`);
   for (const h of top) say(`  ${h.address}  ${String(h.domain).padEnd(28)} ${h.country || "--"}  ${String(h.reach.ip || '?').padEnd(15)}  slots ${h.freeSlots}/${h.totalSlots}  lease ${h.leaseEvr} EVR/moment  rep ${h.reputation}  v${h.version}  ${h.cpuCores} cores ${h.ramMb} MB  open ports ${h.reach.open}/${h.reach.probed}`);
-  const pick = top.slice(0, 3);
-  if (pick.length === 3) say(`3 leases x 4 moments on the top 3 = ${(pick.reduce((s, h) => s + h.leaseEvr, 0) * 4).toFixed(6)} EVR`);
+  const pick = top.slice(0, minHosts);
+  if (pick.length === minHosts) say(`${minHosts} leases x 4 moments on the top ${minHosts} = ${(pick.reduce((s, h) => s + h.leaseEvr, 0) * 4).toFixed(6)} EVR`);
+  fs.mkdirSync(path.join(__dirname, 'out'), { recursive: true });
   fs.writeFileSync(path.join(__dirname, `hosts.${NETWORK}.txt`), top.map((h) => h.address).join('\n') + '\n');
   fs.writeFileSync(path.join(__dirname, 'out', 'hosts.json'), JSON.stringify(free, null, 2));
+  const meta = {};
+  for (const h of top) {
+    meta[h.address] = {
+      domain: h.domain && !/\s|\(/.test(h.domain) ? h.domain : null,
+      ip: (h.reach && h.reach.ip) || null,
+      country: h.country || null,
+    };
+  }
+  fs.writeFileSync(path.join(__dirname, 'out', 'hosts-meta.json'), JSON.stringify(meta, null, 2));
   await reg.disconnect().catch(() => {});
   await api.disconnect().catch(() => {});
-  if (free.length < 3) { say('fewer than 3 hosts with free slots'); process.exit(2); }
+  if (free.length < minHosts) { say(`fewer than ${minHosts} hosts with free slots`); process.exit(2); }
 }
 
 if (require.main === module) main().then(() => process.exit(0)).catch((e) => { say('FAILED', e && e.stack ? e.stack : e); process.exit(1); });

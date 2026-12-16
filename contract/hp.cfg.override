@@ -4,7 +4,8 @@
         "bin_args": "index.js",
         "consensus": {
             "mode": "public",
-            "roundtime": 3000
+            "roundtime": 2000,
+            "threshold": 66
         },
         "npl": {
             "mode": "private"

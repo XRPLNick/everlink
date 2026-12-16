@@ -52,26 +52,30 @@ receiver's connection; that sweep is gone.
 Every mainnet transaction, with hashes and signers, is laid out for independent checking in
 [docs/proof.md](docs/proof.md), with a packet-level trace of a payment through the cluster
 ([docs/proof/stream-trace.txt](docs/proof/stream-trace.txt)); the deployment transcript is in
-[deploy/testnet/README.md](deploy/testnet/README.md). 78 tests (`npm test`) cover the core, the
-simulator, the plugin with STREAM end-to-end, the production bridge, two-cluster peering,
-multi-hop channel-bonded routing, neighbour succession carry-over, and ledger-verified neighbour
-payouts; the local `hpdevkit` run is in `deploy/local/`.
+[deploy/testnet/README.md](deploy/testnet/README.md). 87 tests (`npm test`) cover the core, the
+simulator, the plugin with STREAM end-to-end, the production bridge, 5-of-7 BFT quorum hardening,
+pipelining & RFC-39 STREAM receipts, two-cluster peering, multi-hop channel-bonded routing,
+neighbour succession carry-over, ledger-verified neighbour payouts, and cross-ledger multi-asset
+routing (`XRPL XRP ↔ Xahau XAH ↔ Issued IOUs`); the local `hpdevkit` run is in `deploy/local/`.
 
 ```
 npm install --ignore-scripts      # blake3 (a hotpocket-js-client dep) tries to download a native build otherwise
-npm test                           # core, simulator, plugin + STREAM end-to-end, peering, multi-hop, production bridge
+npm test                           # 87 tests: core, simulator, STREAM E2E, 5-of-7 BFT quorum, pipelining, peering, multi-hop, cross-ledger
 npm run demo                       # narrated single-cluster run: pay, settle, pay the hosts
 npm run demo:multihop              # narrated 3-cluster multi-hop run: Alice -> A -> B -> C -> Bob
+npm run demo:crossledger           # narrated 21-node (3x 5-of-7) cross-ledger run: Alice [XRP] -> A -> B [Bridge] -> C -> Bob [USD IOU + receipt]
 npm run deploy:local               # cross-platform local 3-node hpdevkit cluster (Linux / macOS / Windows)
-npm run deploy:mainnet             # cross-platform Evernode deployment CLI (--stage hosts|keys|deploy|demo|trace|status|...)
+npm run deploy:mainnet             # cross-platform 5-of-7 Evernode deployment CLI (--size 7 --stage hosts|keys|deploy|demo|trace|status|...)
 ```
 
 **Documentation** for developers connecting a peer — getting started, the peer protocol, the
 plugin API, the money model, configuration, troubleshooting — is in [docs/](docs/README.md).
-The network layer — clusters as each other's peers, channel-bonded multi-hop routing beyond direct
-neighbours (`Alice → A → B → C → Bob`), automatic neighbour succession carry-over, and
-ledger-verified neighbour payouts — is designed in [docs/peering.md](docs/peering.md) and built
-and verified end-to-end in `test/multihop.test.js` and `npm run demo:multihop`.
+The network layer — 5-of-7 BFT quorum hardening, clusters as each other's peers, channel-bonded
+multi-hop routing (`Alice → A → B → C → D → Bob`), automatic neighbour succession carry-over,
+ledger-verified neighbour payouts, and cross-ledger multi-asset routing (`XRP ↔ XAH ↔ USD/RLUSD`)
+— is documented in [docs/peering.md](docs/peering.md) and [docs/money.md](docs/money.md), and
+verified end-to-end in `test/multihop.test.js`, `test/quorum-pipelining-crossledger.test.js`,
+`npm run demo:multihop`, and `npm run demo:crossledger`.
 
 ## What it does
 
@@ -133,13 +137,29 @@ and verified end-to-end in `test/multihop.test.js` and `npm run demo:multihop`.
   last, all at one price. No parameter, no vote, no voice in who inherits. One round trip on
   mainnet (a 1 XAH deposit, sold back and paid out, 6 September); the rest proven in the
   simulator ([docs/money.md](docs/money.md#liquidity-providers-shares-of-the-pool)).
-* **One key, held in shares.** The nodes generate a threshold Ed25519 key among themselves
-  (FROST, RFC 9591 — the `@noble/curves` implementation the contract already bundles), two of
-  three to sign, the public half voted into state and reported by `info`, a fresh key whenever
-  the set of nodes changes. Its signatures verify as any Ed25519 signature does, so the cluster
-  can sign a Xahau payment-channel claim of its own: a peer that asks is paid by claims on a
-  channel the cluster opens to its address, instant and fee-free
-  ([docs/money.md](docs/money.md#paying-out-by-claim-the-connectors-own-channels)). Simulator only so far.
+* **One key, held in shares — 5-of-7 BFT quorum by default.** The nodes generate a threshold
+  Ed25519 key among themselves (FROST, RFC 9591 — `@noble/curves`), defaulting to a BFT
+  supermajority `ceil(2n/3)` (**5-of-7** on 7-node deployments, 2-of-3 on 3-node clusters). NPL
+  elections deduplicate per-sender against the active UNL (`quorumMajority`) and require BFT
+  supermajority; `assessQuorumTrust` verifies both safety (`maxOperatorWeight < quorum`) and
+  liveness (`totalWeight - maxOperatorWeight >= quorum`) across registrable operator domains and
+  `/24` IPv4 subnets; `Nomad.grow()` filters replacement hosts for diversity; and
+  `enforceQuorumTrust` halts new LP deposits and neighbour channel opens if trust degrades.
+* **Pipelining, STREAM receipts, and auto-claim protection.** HotPocket consensus defaults to
+  2,000 ms rounds (`threshold: 66`), mailbox reads serve up to 250 entries/page, same-round
+  claims to a neighbour coalesce into a single cumulative claim before the batch, oversized
+  packets receive instant RFC-27 `F08` path-MTU feedback (while in-flight saturation keeps `T04`),
+  and `ilp-plugin-hotpocket` adds microsecond-scaled monotonic nonces, automatic outbound claim
+  redemption on `channel_closing`, and RFC-39 `verifyStreamReceipt` / `decodeStreamReceipt`.
+* **Cross-ledger & multi-asset routing (XRPL XRP ↔ Xahau XAH ↔ Issued IOUs).** A cluster can
+  attach a secondary XRPL multisig vault (`xrplAddress`, published as `;xrpl=<addr>` in its
+  Xahau `Domain`, omitting `NetworkID` on XRPL envelopes) and issued IOU assets (`USD`, `RLUSD`,
+  `EUR`, etc., funded via `everlink/deposit` memos). Per-peer ILDCP advertises each peer's active
+  asset; cross-asset hops convert deterministically in pure `BigInt` using a BFT lower-median
+  voted DEX FX rate oracle (`reduceRateVotes`, surviving up to 2 Byzantine outliers in a 7-node
+  cluster) with stale-rate `T01` and destination-asset inventory guards (`F08`/`T04`). Verified
+  end-to-end across 21 nodes (`3 × 5-of-7` clusters: `Alice [XRP] → A → B [Bridge] → C → Bob [USD]`)
+  in `npm run demo:crossledger` and `test/quorum-pipelining-crossledger.test.js`.
 * **Clusters as each other's peers — and multi-hop routes beyond neighbours.** With the key,
   another cluster is a peer like anyone: known by its account, whose `Domain` names its key and
   its nodes; funded here by a channel from its account and a claim that rides with every packet;
@@ -220,8 +240,10 @@ Outputs: `ilp`, `claim_ack`, `payout {submitted|validated|failed}`, `last_will`,
 * **Deployment is not reliable.** One deployment on the hour's best-ranked hosts never formed a
   mesh, for reasons the tooling cannot see; the same procedure on known hosts came up at once
   ([why](deploy/testnet/README.md#tenth-deployment-1730-utc-4-september-the-mesh-never-formed)).
-* **Single asset, single channel.** XAH only (multi-asset needs per-asset ledgers and a rate
-  source); one channel per peer direction, no channel key rotation.
+* **Cross-ledger & multi-asset on live mainnet.** Cross-ledger XRPL ↔ Xahau routing, BFT median
+  DEX rate voting, and IOU funding/settlement are implemented in the core, production bridge, and
+  simulator (`npm run demo:crossledger`), and verified in unit/bridge/21-node E2E tests, but have
+  not yet been run on live XRPL + Xahau mainnets simultaneously. One channel per peer direction.
 * **everpocket's own bookkeeping** (`transactions.json`) is written from unvoted ledger queries.
 * **Your key is your account.** Lose the HotPocket key, lose the credit; there is no one to ask.
 

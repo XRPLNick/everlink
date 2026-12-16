@@ -28,7 +28,9 @@ function parseArgs(argv) {
   const opts = {
     network: (process.env.EV_NETWORK || 'testnet').toLowerCase(),
     stage: (process.env.EVERLINK_STAGE || 'deploy').toLowerCase(),
-    size: Number(process.env.EVERLINK_SIZE || 3),
+    size: Number(process.env.EVERLINK_SIZE || 7),
+    quorum: process.env.EVERLINK_QUORUM ? Number(process.env.EVERLINK_QUORUM) : null,
+    roundtime: process.env.EVERLINK_ROUNDTIME ? Number(process.env.EVERLINK_ROUNDTIME) : null,
     moments: Number(process.env.EVERLINK_MOMENTS || 4),
     evrLimit: process.env.EVERLINK_EVR_LIMIT || null,
     preferHosts: process.env.EVERLINK_PREFER_HOSTS || null,
@@ -48,6 +50,8 @@ function parseArgs(argv) {
     else if ((a === '-n' || a === '--network') && argv[i + 1]) opts.network = argv[++i].toLowerCase();
     else if ((a === '-s' || a === '--stage') && argv[i + 1]) opts.stage = argv[++i].toLowerCase();
     else if (a === '--size' && argv[i + 1]) opts.size = Number(argv[++i]);
+    else if (a === '--quorum' && argv[i + 1]) opts.quorum = Number(argv[++i]);
+    else if (a === '--roundtime' && argv[i + 1]) opts.roundtime = Number(argv[++i]);
     else if (a === '--moments' && argv[i + 1]) opts.moments = Number(argv[++i]);
     else if (a === '--evr-limit' && argv[i + 1]) opts.evrLimit = argv[++i];
     else if (a === '--prefer-hosts' && argv[i + 1]) opts.preferHosts = argv[++i];
@@ -90,7 +94,9 @@ function usage() {
     '                              succeed      Name the heir as steward (--cancel to withdraw)',
     '                              events       Fetch node diagnostic event logs',
     '                              carry-probe  Probe neighbour input acceptance behavior',
-    '  --size <n>                Cluster node/signer count (default: 3)',
+    '  --size <n>                Cluster node/signer count (default: 7, 5-of-7 BFT quorum)',
+    '  --quorum <k>              Explicit signer quorum (default: ceil(2*size/3), e.g. 5 for 7)',
+    '  --roundtime <ms>          Override HotPocket consensus roundtime in ms (default: 2000)',
     '  --moments <n>             Initial lease moments to acquire (default: 4)',
     '  --evr-limit <evr>         Max EVR spend cap for cluster-create',
     '  --prefer-hosts <addrs>    Comma-separated preferred Evernode host accounts',
@@ -145,6 +151,7 @@ function main() {
   const env = { ...process.env, EV_NETWORK: opts.network };
   if (opts.preferHosts) env.EVERLINK_PREFER_HOSTS = opts.preferHosts;
   if (opts.size) env.EVERLINK_SIZE = String(opts.size);
+  if (opts.quorum) env.EVERLINK_QUORUM = String(opts.quorum);
   if (opts.moments) env.EVERLINK_MOMENTS = String(opts.moments);
   if (opts.bobCluster) env.EVERLINK_BOB_CLUSTER = opts.bobCluster;
   if (opts.bobChannel) env.EVERLINK_BOB_CHANNEL = '1';
@@ -166,7 +173,8 @@ function main() {
   // Standalone stages that do not require evdevkit deploy flow.
   if (opts.stage === 'hosts') {
     step(`hosts with free instance slots (${opts.network}) - read-only`);
-    const r = runNode(path.join(HERE, 'hosts.js'), ['20'], { captureTo: path.join(OUT, 'hosts.log') });
+    const limit = String(Math.max(21, (opts.size || 7) * 3));
+    const r = runNode(path.join(HERE, 'hosts.js'), [limit], { captureTo: path.join(OUT, 'hosts.log') });
     finish(r.status);
   }
   if (opts.stage === 'status') {
@@ -280,14 +288,15 @@ function main() {
   env.EV_USER_PRIVATE_KEY = keys.privateKey;
   say(`user public key ${keys.publicKey}`);
 
+  const size = opts.size || 7;
   step('3. hosts with free instance slots');
   const hostsFile = path.join(HERE, `hosts.${opts.network}.txt`);
-  runNode(path.join(HERE, 'hosts.js'), ['12'], { captureTo: path.join(OUT, 'hosts.log') });
+  runNode(path.join(HERE, 'hosts.js'), [String(Math.max(21, size * 3))], { captureTo: path.join(OUT, 'hosts.log') });
   const addrs = fs.existsSync(hostsFile)
     ? fs.readFileSync(hostsFile, 'utf8').split(/\r?\n/).filter((l) => /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(l))
     : [];
   say(`hosts to use: ${addrs.length}`);
-  if (addrs.length < 3) fail('no-hosts', `fewer than 3 hosts with free slots on ${opts.network} (see out/hosts.log).`);
+  if (addrs.length < size) fail('no-hosts', `fewer than ${size} hosts with free slots on ${opts.network} (see out/hosts.log).`);
 
   step('4. connector config for this tenant');
   const cfgPath = path.join(DIST, 'everlink.config.json');
@@ -316,10 +325,12 @@ function main() {
     finish(r.status);
   }
 
-  const size = opts.size || 3;
   const moments = opts.moments || 4;
-  const quorum = size <= 4 ? 0.6 : 0.8;
-  step(`5. cluster-create (${size} nodes, ${size} signers, quorum ${quorum}, ${moments} moments)`);
+  const targetQuorum = opts.quorum && opts.quorum >= 2 && opts.quorum <= size ? opts.quorum : Math.max(2, Math.ceil((2 * size) / 3));
+  // evdevkit computes SignerQuorum = Math.ceil(quorumRatio * signerCount):
+  // (targetQuorum - 0.01) / size guarantees exact targetQuorum (e.g. 5-of-7 = 0.7129, 2-of-3 = 0.6633).
+  const quorum = Number(((targetQuorum - 0.01) / size).toFixed(4));
+  step(`5. cluster-create (${size} nodes, ${size} signers, ${targetQuorum}-of-${size} quorum [${quorum}], ${moments} moments)`);
   if (opts.network !== 'mainnet') runNode(path.join(HERE, 'balance.js'), [], { captureTo: path.join(OUT, 'balance.log') });
   const bal = readJson(path.join(OUT, 'balance.json'));
   if (!(Number(bal.evr) > 0)) {
@@ -330,7 +341,14 @@ function main() {
   say(`EVR limit for leases: ${evrLimit}`);
   const clusterFile = path.join(DIST, 'cluster.json');
   if (!fs.existsSync(clusterFile)) {
-    env.EV_HP_OVERRIDE_CFG_PATH = path.join(HERE, 'hp.cfg.testnet.override');
+    let overridePath = path.join(HERE, 'hp.cfg.testnet.override');
+    if (opts.roundtime && Number.isFinite(opts.roundtime) && opts.roundtime >= 200) {
+      const ov = JSON.parse(fs.readFileSync(overridePath, 'utf8'));
+      ov.consensus = { ...(ov.consensus || {}), roundtime: Math.floor(opts.roundtime) };
+      overridePath = path.join(OUT, 'hp.cfg.override.tmp');
+      fs.writeFileSync(overridePath, JSON.stringify(ov, null, 2) + '\n', 'utf8');
+    }
+    env.EV_HP_OVERRIDE_CFG_PATH = overridePath;
     const tmpDir = path.join(os.tmpdir(), 'evdevkit-cluster');
     const cutoff = Date.now() - 2 * 3600 * 1000;
     const partial = fs.existsSync(tmpDir)

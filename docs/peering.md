@@ -38,6 +38,15 @@ pieces that were deferred in the initial 7 September release:
    headroom without double-subtracting from `poolValue`; fake or unconfirmed payout hashes are
    reclassified into `writtenDown` after `LEDGERS_UNTIL_LOST` and permanently sever the neighbour
    (`mismatch.hard`) once losses reach the cap.
+4. **5-of-7 BFT quorum hardening, pipelining & cross-ledger peering:** clusters default to 5-of-7
+   BFT supermajority (`bftQuorum`, `quorumMajority`, 5-of-7 FROST, operator-domain and `/24`-subnet
+   diversity verified by `assessQuorumTrust` and `SelfRenewingNomad.grow()`). Mailbox pages serve
+   up to 250 entries/page, same-round claims to a neighbour coalesce into one cumulative claim
+   preceding the batch, single packets structurally larger than `neighbourBalanceCapDrops` get
+   instant RFC-27 `F08` path-MTU feedback (preserving `T04` when in-flight holds saturate the cap),
+   and clusters with a secondary XRPL vault advertise `;xrpl=<rAddress>` in their Xahau `Domain`
+   (and optional `ledgers` in `head.routes`), settling XRPL-to-XRPL cluster hops in `XRP` and
+   bridging `XRP ↔ XAH ↔ Issued IOUs` across autonomous 5-of-7 clusters (`npm run demo:crossledger`).
 
 The simulator runs 2-, 3- and 4-cluster topologies on a shared mock ledger (including full-duplex
 unmodified `ilp-protocol-stream` across `Alice → A ↔ B ↔ C → Bob` in `sim/demo-multihop.js` and

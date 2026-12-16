@@ -35,11 +35,12 @@
 
 const fs = require('fs');
 const path = require('path');
-const { majority, strictMajority, reducePeeringVotes, digest } = require('./npl-vote');
+const { bftQuorum, quorumMajority, reducePeeringVotes, reduceRateVotes, digest } = require('./npl-vote');
 const { ThresholdKey } = require('./threshold-key');
 const claims = require('../core/claims');
 const { signingData: claimSigningData } = claims;
-const { intentIdFromMemos, inheritedPeerFromMemos } = require('../core/connector');
+const { intentIdFromMemos, inheritedPeerFromMemos, depositPeerFromMemos } = require('../core/connector');
+const { iouValueToUnits, xrplCurrencyCode, decodeXrplCurrencyCode, RATE_SCALE } = require('../core/amounts');
 
 const TIMEOUT_MS = 6000;
 const DEFAULT_MOMENT_SEC = 3600;          // Evernode mainnet moment; the live value is cached from the registry
@@ -93,7 +94,7 @@ function useOfflineDefinitions() {
 const CLUSTER_MESSAGE_TYPES = new Set(['maturity_ack', 'cluster_nodes']);
 
 class XahauBridge {
-  constructor({ masterAddress, network = 'mainnet', rippleServer = null, evrIssuer, factsEvery = 5, nomadEvery = 10, nomad = null, logger = () => {}, evp = null, cacheDir = null, keyDir = null, momentSec = DEFAULT_MOMENT_SEC, predecessorAddress = null }) {
+  constructor({ masterAddress, network = 'mainnet', rippleServer = null, evrIssuer, factsEvery = 5, nomadEvery = 10, nomad = null, minQuorum = null, xrpl = null, assets = null, baseAsset = 'XAH', logger = () => {}, evp = null, cacheDir = null, keyDir = null, momentSec = DEFAULT_MOMENT_SEC, predecessorAddress = null }) {
     if (!masterAddress) throw new Error('masterAddress required');
     // `evp` can be injected (tests); by default the real everpocket library is used.
     this.evp = evp || require('everpocket-nodejs-contract');
@@ -106,6 +107,12 @@ class XahauBridge {
     this.predecessor = predecessorAddress || null; // the cluster this one inherits from (its hand-over payments credit peers)
     this.factsEvery = factsEvery;
     this.nomadOptions = nomad;
+    this.minQuorum = Number.isInteger(minQuorum) && minQuorum >= 2 ? minQuorum : null;
+    this.xrplConfig = xrpl && xrpl.enabled !== false && xrpl.masterAddress
+      ? { enabled: true, network: xrpl.network || network, rippleServer: xrpl.rippleServer || null, masterAddress: xrpl.masterAddress }
+      : null;
+    this.assets = assets || null;
+    this.baseAsset = String(baseAsset || 'XAH');
     this.log = logger;
     // Per-node, outside consensus state: where the Evernode moment clock read during the Nomad
     // phase is kept for the lease fact. Falls back to `momentSec` and no moment alignment.
@@ -121,7 +128,7 @@ class XahauBridge {
 
   _keyFor(ctx) {
     if (!this.keyDir) return null;
-    if (!this._keys.has(ctx.publicKey)) this._keys.set(ctx.publicKey, new ThresholdKey({ dir: this.keyDir(ctx), log: this.log }));
+    if (!this._keys.has(ctx.publicKey)) this._keys.set(ctx.publicKey, new ThresholdKey({ dir: this.keyDir(ctx), quorum: this.minQuorum, log: this.log }));
     return this._keys.get(ctx.publicKey);
   }
 
@@ -171,13 +178,78 @@ class XahauBridge {
     return r.xrplContext;
   }
 
+  async _xrplSecondary(ctx) {
+    if (!this.xrplConfig) return null;
+    const r = this._contexts(ctx);
+    if (!r.xrplSecondaryContext) {
+      const opts = { network: this.xrplConfig.network };
+      if (this.xrplConfig.rippleServer) opts.rippleServer = this.xrplConfig.rippleServer;
+      r.xrplSecondaryContext = new this.evp.XrplContext(r.hpContext, this.xrplConfig.masterAddress, null, opts);
+    }
+    if (!r.xrplSecondaryReady) {
+      await r.xrplSecondaryContext.init();
+      r.xrplSecondaryReady = true;
+    }
+    return r.xrplSecondaryContext;
+  }
+
+  _nonBaseAssets() {
+    if (!this.assets || typeof this.assets !== 'object') return [];
+    return Object.values(this.assets).filter((a) => a && a.id && a.id !== this.baseAsset);
+  }
+
   // everpocket's Nomad with its lease renewal switched off: the core renews leases (see the
-  // file comment). Prune and grow — dropping dead nodes, buying replacements — stay everpocket's.
+  // file comment). Prune and grow — dropping dead nodes, buying replacements — stay everpocket's,
+  // with grow() filtered to preserve operator-domain and /24-subnet diversity across the quorum.
   _nomadClass() {
     if (!this._SelfRenewingNomad) {
       const Base = this.evp.NomadContext;
+      const log = this.log;
       this._SelfRenewingNomad = class SelfRenewingNomad extends Base {
         async extend() { /* renewals are the core's "extend" intents */ }
+        async grow() {
+          if (typeof super.grow !== 'function') return;
+          const opts = this.options;
+          if (!opts || !Array.isArray(opts.preferredHosts) || !opts.preferredHosts.length) return super.grow();
+          const orig = opts.preferredHosts;
+          const meta = (opts.hostMetadata && typeof opts.hostMetadata === 'object') ? opts.hostMetadata : {};
+          const existing = [
+            ...((this.clusterContext && typeof this.clusterContext.getClusterNodes === 'function' ? this.clusterContext.getClusterNodes() : []) || []),
+            ...((this.clusterContext && typeof this.clusterContext.getPendingNodes === 'function' ? this.clusterContext.getPendingNodes() : []) || []),
+          ];
+          const usedHosts = new Set();
+          const usedDomains = new Set();
+          const usedSubnets = new Set();
+          for (const n of existing) {
+            if (!n) continue;
+            if (n.host) usedHosts.add(n.host);
+            const m = (n.host && meta[n.host]) || {};
+            const dom = operatorDomainOf(n.domain || m.domain);
+            const sub = subnet24Of(n.ip || m.ip);
+            if (dom) usedDomains.add(dom);
+            if (sub) usedSubnets.add(sub);
+          }
+          const diverse = orig.filter((addr) => {
+            if (usedHosts.has(addr)) return false;
+            const m = meta[addr] || {};
+            const dom = operatorDomainOf(m.domain);
+            const sub = subnet24Of(m.ip);
+            if (dom && usedDomains.has(dom)) return false;
+            if (sub && usedSubnets.has(sub)) return false;
+            return true;
+          });
+          if (!diverse.length && opts.strictDiversity) {
+            log('nomad grow: skipped — no preferred host satisfies operator/subnet diversity');
+            return;
+          }
+          const fallback = orig.filter((addr) => !usedHosts.has(addr));
+          opts.preferredHosts = diverse.length ? diverse : (fallback.length ? fallback : orig);
+          try {
+            return await super.grow();
+          } finally {
+            opts.preferredHosts = orig;
+          }
+        }
       };
     }
     return this._SelfRenewingNomad;
@@ -194,6 +266,7 @@ class XahauBridge {
       || !!state.treasury.offerPending
       || Object.keys(state.routeChannelsWanted || {}).length > 0
       || Object.keys(state.neighbourPayoutsWanted || {}).length > 0
+      || this._nonBaseAssets().some((a) => !(state.rates && state.rates[a.id]))
       || !!(state.succession && state.succession.phase === 'handing-over'); // every round counts then
   }
 
@@ -243,19 +316,72 @@ class XahauBridge {
     if (!ledgerDue && !peeringDue) return null;
     const r = this._contexts(ctx);
     const mark = (t) => this.log(`observe lcl ${ctx.lclSeqNo}: ${t}`);
-    const unlCount = r.hpContext.getContractUnl().length;
+    const unlList = r.hpContext.getContractUnl() || [];
+    const unlKeys = unlList.map((n) => (n && n.publicKey ? n.publicKey : String(n)));
+    const unlCount = unlKeys.length;
     const agree = async (name, local, reducer = null) => {
       const votes = await r.voteContext.vote(`${name}-${ctx.lclSeqNo}`, [local], new this.evp.AllVoteElector(unlCount, TIMEOUT_MS));
       mark(`${name}: votes ${votes.length}/${unlCount}`);
-      const mapped = votes.map((v) => ({ sender: v.sender.publicKey, data: v.data }));
-      return reducer ? reducer(mapped, unlCount) : majority(mapped);
+      const mapped = votes.map((v) => ({ sender: v.sender && v.sender.publicKey ? v.sender.publicKey : v.sender, data: v.data }));
+      return reducer ? reducer(mapped, unlCount, this.minQuorum, unlKeys) : quorumMajority(mapped, unlCount, this.minQuorum, unlKeys);
     };
-    const [ledger, peering] = await Promise.all([
+    const ratesDue = ledgerDue && this._nonBaseAssets().length > 0;
+    const [ledger, peering, rates] = await Promise.all([
       ledgerDue ? this._observeLedger(ctx, state, stateDir, mark).then((local) => agree('everlink-facts', local)) : Promise.resolve(null),
       peeringDue ? this._observePeering(ctx, state, mark).then((local) => agree('everlink-peering', local, reducePeeringVotes)) : Promise.resolve(null),
+      ratesDue ? this._observeRates(ctx, state, mark).then((local) => agree('everlink-rates', local, reduceRateVotes)) : Promise.resolve(null),
     ]);
     if (ledgerDue && !ledger) throw new Error('no facts agreed this round');
-    return { ...(ledger || {}), ...(peering || {}) };
+    const out = { ...(ledger || {}), ...(peering || {}) };
+    if (rates && Object.keys(rates).length) out.rates = rates;
+    return out;
+  }
+
+  // DEX FX rate quotes per non-base asset, voted via BFT lower-median (`reduceRateVotes`) so
+  // minor tick jitter across honest nodes never breaks ledger-fact agreement and up to f lying
+  // nodes cannot skew the exchange rate outside the honest band.
+  async _observeRates(ctx, state, mark) {
+    const local = {};
+    const nonBase = this._nonBaseAssets();
+    if (!nonBase.length) return local;
+    let xahau = null; let xrplSec = null;
+    try { xahau = await this._xrpl(ctx); } catch (e) { /* ignore */ }
+    if (this.xrplConfig) { try { xrplSec = await this._xrplSecondary(ctx); } catch (e) { /* ignore */ } }
+    for (const asset of nonBase) {
+      const target = asset.ledger === 'xrpl' && xrplSec ? xrplSec : xahau;
+      const fallback = xahau && target !== xahau ? xahau : null;
+      let rate = null;
+      for (const client of [target, fallback]) {
+        if (!client || !client.xrplApi) continue;
+        try {
+          if (typeof client.xrplApi.getDexRate === 'function') {
+            const q = await client.xrplApi.getDexRate(asset.id);
+            if (q !== undefined && q !== null) { rate = String(q); break; }
+          }
+          if (asset.kind === 'iou' && typeof client.xrplApi.request === 'function') {
+            const nativeCur = asset.ledger === 'xrpl' ? 'XRP' : 'XAH';
+            const resp = await client.xrplApi.request({
+              command: 'book_offers',
+              taker_gets: { currency: xrplCurrencyCode(asset.currency || asset.code), issuer: asset.issuer },
+              taker_pays: { currency: nativeCur },
+              limit: 1,
+            });
+            const offer = resp && resp.offers && resp.offers[0];
+            if (offer && offer.TakerGets && offer.TakerPays) {
+              const getsUnits = iouValueToUnits(offer.TakerGets.value, 12);
+              const paysDrops = BigInt(typeof offer.TakerPays === 'string' ? offer.TakerPays : '0');
+              if (getsUnits > 0n && paysDrops > 0n) {
+                // paysDrops / 1e6 whole native per (getsUnits / 1e12) whole IOU, scaled by RATE_SCALE (1e12).
+                rate = ((paysDrops * 1_000_000n * RATE_SCALE) / getsUnits).toString(10);
+                break;
+              }
+            }
+          }
+        } catch (e) { mark(`rate ${asset.id}: ${String(e && e.message ? e.message : e).slice(0, 100)}`); }
+      }
+      if (rate && /^[0-9]{1,30}$/.test(rate) && BigInt(rate) > 0n) local[asset.id] = rate;
+    }
+    return local;
   }
 
   // What the neighbours say, under its own budget: the Domains the core asked about, and every
@@ -278,10 +404,10 @@ class XahauBridge {
     mark('xrpl ready');
 
     // The cluster's own hosting (null when there is no cluster.json, e.g. a local run).
-    let lease = null; let clock = null; let leaseNote = null;
+    let lease = null; let clock = null; let leaseNote = null; let quorum = null;
     try {
       const l = await this._leaseFact(ctx, xrpl, state, stateDir);
-      lease = l.lease; clock = l.clock; leaseNote = l.reason || null;
+      lease = l.lease; clock = l.clock; leaseNote = l.reason || null; quorum = l.quorum || null;
       if (leaseNote) mark(`lease fact: ${leaseNote}`);
     } catch (e) { leaseNote = 'unavailable'; mark(`lease fact unavailable: ${String(e && e.message ? e.message : e).slice(0, 160)}`); } // a constant note keeps the votes aligned
 
@@ -352,6 +478,7 @@ class XahauBridge {
       ledgerIndex: xrpl.xrplApi.ledgerIndex, masterBalance: String(info.Balance), evrBalance,
       channels, channelsComplete: true, validatedTxs, failedTxs, lease, leaseNote, clock, reconciled,
     };
+    if (quorum) local.quorum = quorum;
     if (accountReserve !== null) local.accountReserve = accountReserve;
     // Peering: our own Domain and endpoints, for the core to publish and check (the neighbours
     // themselves are observed apart, under their own budget).
@@ -367,13 +494,99 @@ class XahauBridge {
       } catch (e) { mark(`threshold key unavailable: ${String(e && e.message ? e.message : e).slice(0, 160)}`); }
     }
     if (inherited) { local.inherited = inherited; local.inheritedScannedTo = inheritedScannedTo; }
-    // Multi-hop transit channels requested by the core: verified directly on the ledger so a
-    // neighbour's route announcement is believed only where real money is locked in a channel.
-    const wantedRouteChs = Object.keys(state.routeChannelsWanted || {}).sort().slice(0, 32);
-    if (wantedRouteChs.length) {
+    // Multi-hop transit channels requested by the core: verified directly on the ledger (Xahau or
+    // XRPL) so a neighbour's route announcement is believed only where real money is locked.
+    const wantedRouteEntries = Object.entries(state.routeChannelsWanted || {}).sort(([a], [b]) => (a < b ? -1 : 1)).slice(0, 32);
+    let xrplSec = null;
+    if (this.xrplConfig) {
+      try { xrplSec = await this._xrplSecondary(ctx); } catch (e) { mark(`xrpl secondary unavailable: ${String(e && e.message ? e.message : e).slice(0, 120)}`); }
+    }
+    // Observe configured IOU trustlines and incoming everlink/deposit payments on Xahau (and XRPL).
+    const allAssets = Object.values(this.assets || {});
+    const xahauIous = allAssets.filter((a) => a && a.kind === 'iou' && a.ledger === 'xahau');
+    const xrplIous = allAssets.filter((a) => a && a.kind === 'iou' && a.ledger === 'xrpl');
+    const ious = {};
+    const deposits = [];
+    const depositsScannedTo = {};
+    if (xahauIous.length) {
+      ious.xahau = {};
+      for (const a of xahauIous) {
+        try {
+          const lines = await acc.getTrustLines(xrplCurrencyCode(a.currency || a.code), a.issuer);
+          const bal = lines && lines.length ? iouValueToUnits(lines[0].balance, a.scale).toString(10) : '0';
+          ious.xahau[a.id] = bal;
+        } catch (e) { /* keep omitted */ }
+      }
+      try {
+        const dep = await this._deposits(xrpl, this.master, 'xahau', xahauIous, state);
+        deposits.push(...dep.deposits);
+        depositsScannedTo.xahau = dep.scannedTo;
+      } catch (e) { /* ignore */ }
+    }
+    if (xrplSec) {
+      try {
+        const secAcc = xrplSec.xrplAcc;
+        const secInfo = await secAcc.getInfo();
+        let secReserve = null;
+        try {
+          const si = await xrplSec.xrplApi.getServerInfo();
+          const vl = si && si.info && si.info.validated_ledger;
+          const base = vl && Number(vl.reserve_base_xrp); const inc = vl && Number(vl.reserve_inc_xrp);
+          if (Number.isFinite(base) && Number.isFinite(inc) && Number.isFinite(Number(secInfo.OwnerCount))) secReserve = String(Math.round((base + inc * Number(secInfo.OwnerCount)) * 1e6));
+        } catch (e) { /* optional */ }
+        local.xrpl = {
+          ledgerIndex: xrplSec.xrplApi.ledgerIndex,
+          masterBalance: String(secInfo.Balance),
+          ...(secReserve !== null ? { accountReserve: secReserve } : {}),
+        };
+        const secObjs = (await secAcc.getAccountObjects({ type: 'payment_channel' })) || [];
+        const secChannels = secObjs
+          .filter((o) => o.LedgerEntryType === 'PayChannel' && (o.Destination === this.xrplConfig.masterAddress || o.Account === this.xrplConfig.masterAddress))
+          .map((o) => ({
+            id: o.index, ledger: 'xrpl', account: o.Account, destination: o.Destination, destinationTag: o.DestinationTag === undefined ? null : o.DestinationTag,
+            publicKey: o.PublicKey, amount: o.Amount, balance: o.Balance || '0',
+            settleDelay: o.SettleDelay, expiration: o.Expiration ? rippleToMs(o.Expiration) : null,
+          }));
+        local.channels = local.channels.concat(secChannels).sort((a, b) => (a.id < b.id ? -1 : 1));
+        local.xrplChannelsComplete = true;
+        // Merge XRPL validated/failed txs into the agreed sets.
+        const secValidated = xrplSec.getValidatedTransactions().filter((t) => known.has(t.hash));
+        for (const v of secValidated) {
+          const targetArr = v.resultCode === 'tesSUCCESS' ? local.validatedTxs : local.failedTxs;
+          if (!targetArr.find((x) => x.hash === v.hash)) targetArr.push({ hash: v.hash, resultCode: v.resultCode });
+        }
+        local.validatedTxs.sort((a, b) => (a.hash < b.hash ? -1 : 1));
+        local.failedTxs.sort((a, b) => (a.hash < b.hash ? -1 : 1));
+        if (xrplIous.length) {
+          ious.xrpl = {};
+          for (const a of xrplIous) {
+            try {
+              const lines = await secAcc.getTrustLines(xrplCurrencyCode(a.currency || a.code), a.issuer);
+              const bal = lines && lines.length ? iouValueToUnits(lines[0].balance, a.scale).toString(10) : '0';
+              ious.xrpl[a.id] = bal;
+            } catch (e) { /* keep omitted */ }
+          }
+          try {
+            const dep = await this._deposits(xrplSec, this.xrplConfig.masterAddress, 'xrpl', xrplIous, state);
+            deposits.push(...dep.deposits);
+            depositsScannedTo.xrpl = dep.scannedTo;
+          } catch (e) { /* ignore */ }
+        }
+      } catch (e) { mark(`xrpl observation failed: ${String(e && e.message ? e.message : e).slice(0, 140)}`); }
+    }
+    if (Object.keys(ious).length) local.ious = ious;
+    if (deposits.length) {
+      deposits.sort((a, b) => (a.hash < b.hash ? -1 : 1));
+      local.deposits = deposits;
+    }
+    if (Object.keys(depositsScannedTo).length) local.depositsScannedTo = depositsScannedTo;
+    if (wantedRouteEntries.length) {
       const routeChannels = {};
-      await Promise.all(wantedRouteChs.map(async (chId) => {
-        const entry = await this._routeChannel(xrpl, chId);
+      await Promise.all(wantedRouteEntries.map(async ([chId, req]) => {
+        const chLedger = (req && typeof req === 'object' && req.ledger === 'xrpl') ? 'xrpl' : 'xahau';
+        const client = chLedger === 'xrpl' ? xrplSec : xrpl;
+        if (!client) return;
+        const entry = await this._routeChannel(client, chId, chLedger);
         if (entry !== undefined) routeChannels[chId] = entry;
       }));
       if (Object.keys(routeChannels).length) {
@@ -398,12 +611,16 @@ class XahauBridge {
     return local;
   }
 
-  // Xahau transactions carry the network id; multisigned ones have an empty SigningPubKey.
-  // everpocket's own prepare* helpers add both, the core's intents do not.
-  _txEnvelope(tx) {
+  // Xahau transactions carry NetworkID (21337/21338); XRPL mainnet/testnet (networkID <= 1024)
+  // forbid NetworkID (telNETWORK_ID_MAKES_TX_NON_CANONICAL). Multisigned txs have SigningPubKey "".
+  _txEnvelope(tx, ledger = 'xahau') {
+    const out = { ...tx, SigningPubKey: '' };
+    if (ledger === 'xrpl') {
+      delete out.NetworkID;
+      return out;
+    }
     let networkID = NETWORK_IDS[this.network];
     try { networkID = require('evernode-js-client').Defaults.values.networkID || networkID; } catch (e) { /* tests inject a fake everpocket */ }
-    const out = { ...tx, SigningPubKey: '' };
     if (networkID && out.NetworkID === undefined) out.NetworkID = networkID;
     return out;
   }
@@ -434,7 +651,10 @@ class XahauBridge {
       try {
         // everpocket: decides Sequence/LastLedgerSequence by vote, collects signer
         // signatures over NPL, every node in agreement submits, and the results are voted.
-        const res = await xrpl.multiSignAndSubmitTransaction(this._txEnvelope(intent.tx));
+        const targetLedger = intent.ledger === 'xrpl' ? 'xrpl' : 'xahau';
+        const targetXrpl = targetLedger === 'xrpl' ? await this._xrplSecondary(ctx) : xrpl;
+        if (!targetXrpl) throw new Error('xrpl secondary bridge not configured');
+        const res = await targetXrpl.multiSignAndSubmitTransaction(this._txEnvelope(intent.tx, targetLedger));
         const ok = res && (res.resultCode === 'tesSUCCESS' || res.resultCode === 'tefALREADY' || res.resultCode === 'tefPAST_SEQ');
         results.push({ id: intent.id, ok: !!ok, hash: res && res.hash, resultCode: res && res.resultCode });
       } catch (e) {
@@ -456,10 +676,12 @@ class XahauBridge {
     let votes;
     try {
       const r = this._contexts(ctx);
-      const unlCount = r.hpContext.getContractUnl().length;
+      const unlList = r.hpContext.getContractUnl() || [];
+      const unlKeys = unlList.map((n) => (n && n.publicKey ? n.publicKey : String(n)));
+      const unlCount = unlKeys.length;
       votes = await r.voteContext.vote(`everlink-results-${ctx.lclSeqNo}`, [results], new this.evp.AllVoteElector(unlCount, TIMEOUT_MS));
-      const agreed = strictMajority(votes.map((v) => ({ sender: v.sender.publicKey, data: v.data })), unlCount);
-      if (!agreed) { this.log(`results lcl ${ctx.lclSeqNo}: no majority among ${votes.length}/${unlCount} votes; every result unknown`); return unknown(); }
+      const agreed = quorumMajority(votes.map((v) => ({ sender: v.sender && v.sender.publicKey ? v.sender.publicKey : v.sender, data: v.data })), unlCount, this.minQuorum, unlKeys);
+      if (!agreed) { this.log(`results lcl ${ctx.lclSeqNo}: no quorum among ${votes.length}/${unlCount} votes; every result unknown`); return unknown(); }
       if (digest(agreed) !== digest(results)) this.log(`results lcl ${ctx.lclSeqNo}: this node's results were outvoted: ${JSON.stringify(results)} -> ${JSON.stringify(agreed)}`);
       return agreed;
     } catch (e) {
@@ -540,6 +762,7 @@ class XahauBridge {
       }
     } finally {
       if (r.xrplReady) await r.xrplContext.deinit().catch(() => {});
+      if (r.xrplSecondaryReady && r.xrplSecondaryContext) await r.xrplSecondaryContext.deinit().catch(() => {});
       if (r.evernodeContext) await r.evernodeContext.deinit().catch(() => {});
       if (r.clusterContext) await r.clusterContext.deinit().catch(() => {});
       if (r.nomadContext) await r.nomadContext.deinit().catch(() => {});
@@ -588,10 +811,16 @@ XahauBridge.prototype._leaseFact = async function leaseFact(ctx, xrpl, state, st
     } catch (e) { /* the fact does without */ }
   }
   const r = leaseDeadline({ nodes: cluster.nodes || [], signerList, momentSec: clock.momentSec, baseIdx: clock.baseIdx, nowMs: ctx.timestamp, leaseAmounts });
+  const quorum = assessQuorumTrust({
+    nodes: cluster.nodes || [],
+    signerList,
+    minQuorum: this.minQuorum,
+    hostMeta: this.nomadOptions && this.nomadOptions.hostMetadata ? this.nomadOptions.hostMetadata : null,
+  });
   // Without everpocket's Nomad there is nothing to renew leases with: the deadline still
   // drives the last will, but no node is offered for renewal.
   if (r.lease && !this.nomadOptions) r.lease.nodes = [];
-  return { lease: r.lease, clock: clock.baseIdx !== null && clock.baseIdx !== undefined ? clock : null, reason: r.reason };
+  return { lease: r.lease, clock: clock.baseIdx !== null && clock.baseIdx !== undefined ? clock : null, reason: r.reason, quorum };
 };
 
 // Evernode's moment clock as the registry publishes it, read during the Nomad phase (the only
@@ -806,6 +1035,7 @@ XahauBridge.prototype._observeNeighbours = async function observeNeighbours(ctx,
 // verify under the neighbour's key (the core checks again; this keeps a lying node's page out
 // of the vote), and only up to a size — it rides in an NPL vote.
 const MAILBOX_PAGE_MAX_BYTES = 262144;
+const MAILBOX_READ_LIMIT = 250;
 function pageObject(res) {
   if (!res) return null;
   let raw = res;
@@ -813,8 +1043,8 @@ function pageObject(res) {
   if (typeof raw === 'string') { if (raw.length > MAILBOX_PAGE_MAX_BYTES) return null; try { raw = JSON.parse(raw); } catch (e) { return null; } }
   return raw && typeof raw === 'object' ? raw : null;
 }
-// Look up a transit PayChannel entry on Xahau by channel ID (multi-hop route verification).
-XahauBridge.prototype._routeChannel = async function routeChannel(xrpl, chId) {
+// Look up a transit PayChannel entry on Xahau or XRPL by channel ID (multi-hop route verification).
+XahauBridge.prototype._routeChannel = async function routeChannel(xrpl, chId, ledger = 'xahau') {
   try {
     let o = null;
     if (xrpl.xrplApi && typeof xrpl.xrplApi.getLedgerEntry === 'function') {
@@ -826,7 +1056,7 @@ XahauBridge.prototype._routeChannel = async function routeChannel(xrpl, chId) {
     }
     if (!o || o.LedgerEntryType !== 'PayChannel') return { id: chId, missing: true };
     return {
-      id: chId, account: o.Account, destination: o.Destination,
+      id: chId, ledger, account: o.Account, destination: o.Destination,
       amount: String(o.Amount), balance: String(o.Balance || '0'),
       settleDelay: o.SettleDelay, expiration: o.Expiration ? rippleToMs(o.Expiration) : null,
     };
@@ -835,6 +1065,41 @@ XahauBridge.prototype._routeChannel = async function routeChannel(xrpl, chId) {
     if (/entryNotFound/i.test(text)) return { id: chId, missing: true };
     return undefined;
   }
+};
+
+// Scan incoming issued-currency (IOU) Payments carrying an `everlink/deposit` memo with a peer key.
+XahauBridge.prototype._deposits = async function deposits(xrpl, account, ledger, iouSpecs, state) {
+  const scannedTo = Number((state.deposits && state.deposits.scannedTo && state.deposits.scannedTo[ledger]) || 0);
+  const from = scannedTo > INHERIT_RESCAN_LEDGERS ? scannedTo - INHERIT_RESCAN_LEDGERS : -1;
+  const ledgerNow = xrpl.xrplApi.ledgerIndex;
+  const api = xrpl.xrplApi;
+  const txs = (api && typeof api.getAccountTrx === 'function'
+    ? await api.getAccountTrx(account, { ledger_index_min: from, ledger_index_max: -1, forward: true, limit: INHERIT_SCAN_LIMIT })
+    : await xrpl.xrplAcc.getAccountTrx(from, -1, true)) || [];
+  const byKey = new Map();
+  for (const spec of iouSpecs) {
+    const cur = decodeXrplCurrencyCode(spec.currency || spec.code);
+    byKey.set(`${cur}:${spec.issuer}`, spec);
+  }
+  const out = [];
+  for (const t of txs) {
+    const tx = t.tx || t.tx_json || t;
+    if (!tx || t.validated === false) continue;
+    if (tx.TransactionType !== 'Payment' || tx.Destination !== account) continue;
+    const meta = t.meta || tx.meta || {};
+    if (meta.TransactionResult !== 'tesSUCCESS') continue;
+    const peer = depositPeerFromMemos(tx.Memos);
+    if (!peer) continue;
+    const delivered = meta.delivered_amount !== undefined ? meta.delivered_amount : (tx.Amount !== undefined ? tx.Amount : tx.DeliverMax);
+    if (!delivered || typeof delivered !== 'object' || !delivered.currency || !delivered.issuer || !delivered.value) continue;
+    const spec = byKey.get(`${decodeXrplCurrencyCode(delivered.currency)}:${delivered.issuer}`);
+    if (!spec) continue;
+    let units;
+    try { units = iouValueToUnits(delivered.value, spec.scale); } catch (e) { continue; }
+    if (units <= 0n) continue;
+    out.push({ ledger, hash: tx.hash || t.hash, peer, asset: spec.id, amount: units.toString(10) });
+  }
+  return { deposits: out, scannedTo: Math.max(scannedTo, ledgerNow) };
 };
 
 // Verify a neighbour's announced payout transaction on Xahau before restoring cap headroom.
@@ -875,7 +1140,7 @@ function verifiedMailboxPage(res, { owner, reader, publicKey }) {
   };
   if (!claims.verifyMailboxHead({ ownerAccount: owner, readerAccount: reader, head, signature: head.sig, publicKey })) return null;
   const entries = [];
-  for (const e of Array.isArray(raw.entries) ? raw.entries.slice(0, 100) : []) {
+  for (const e of Array.isArray(raw.entries) ? raw.entries.slice(0, MAILBOX_READ_LIMIT) : []) {
     if (!e || !Number.isInteger(e.seq) || !e.m || typeof e.m !== 'object') continue;
     if (!claims.verifyMailboxEntry({ ownerAccount: owner, readerAccount: reader, seq: e.seq, m: e.m, signature: e.sig, publicKey })) continue;
     const entry = { seq: e.seq, m: e.m, sig: String(e.sig).toUpperCase() };
@@ -1075,7 +1340,116 @@ async function txOnLedger(xrpl, hash) {
   }
 }
 
+// ---- Quorum trust & host diversity ------------------------------------------------------------
+//
+// Two-part BFT quorum safety & liveness verification:
+//   1. Quorum size meets the BFT supermajority threshold (e.g. 5-of-7, 2-of-3).
+//   2. Every signer runs on a distinct host, and no single operator (registrable domain or /24
+//      IPv4 subnet) holds enough signer weight to either forge a quorum (safety: max < quorum)
+//      or unilaterally halt consensus (liveness: totalWeight - max >= quorum).
+const MULTI_PART_SLDS = new Set(['co', 'com', 'org', 'net', 'gov', 'edu', 'ac', 'ne', 'or']);
+function operatorDomainOf(domainOrHost) {
+  if (!domainOrHost || typeof domainOrHost !== 'string') return null;
+  let s = domainOrHost.trim().toLowerCase();
+  if (!s || /\s|\(/.test(s)) return null;
+  s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//, '').split('/')[0].replace(/:\d+$/, '').replace(/\.$/, '');
+  if (!s || /^\d{1,3}(\.\d{1,3}){3}$/.test(s) || s.includes(':')) return null;
+  const parts = s.split('.').filter(Boolean);
+  if (parts.length < 2) return s;
+  if (parts.length >= 3 && parts[parts.length - 1].length === 2 && MULTI_PART_SLDS.has(parts[parts.length - 2])) {
+    return parts.slice(-3).join('.');
+  }
+  return parts.slice(-2).join('.');
+}
+
+function subnet24Of(ip) {
+  if (!ip || typeof ip !== 'string') return null;
+  const s = ip.trim();
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
+  if (!m) return null;
+  const octets = m.slice(1).map(Number);
+  if (octets.some((o) => o > 255)) return null;
+  return `${octets[0]}.${octets[1]}.${octets[2]}.0/24`;
+}
+
+function assessQuorumTrust({ nodes = [], signerList = null, minQuorum = null, hostMeta = null } = {}) {
+  const meta = (hostMeta && typeof hostMeta === 'object') ? hostMeta : {};
+  const weights = new Map();
+  let signerQuorum = 0;
+  if (signerList && Array.isArray(signerList.SignerEntries) && signerList.SignerEntries.length) {
+    for (const e of signerList.SignerEntries) {
+      const s = e.SignerEntry || e;
+      if (s && s.Account) weights.set(s.Account, Number(s.SignerWeight || 1));
+    }
+    signerQuorum = Number(signerList.SignerQuorum) || 0;
+  }
+  const activeNodes = (nodes || []).filter((n) => n && (n.pubkey || n.signerAddress || n.host));
+  const signerNodes = weights.size
+    ? activeNodes.filter((n) => n.signerAddress && weights.has(n.signerAddress))
+    : activeNodes;
+  const signerCount = weights.size || signerNodes.length;
+  const requiredQuorum = Number.isInteger(minQuorum) && minQuorum >= 2 ? minQuorum : bftQuorum(signerCount);
+  if (!signerQuorum && signerCount > 0) signerQuorum = bftQuorum(signerCount);
+
+  const hostWeights = new Map();
+  const domainWeights = new Map();
+  const subnetWeights = new Map();
+  const operatorKeys = new Set();
+  let totalWeight = 0;
+
+  if (signerNodes.length) {
+    for (const n of signerNodes) {
+      const w = (n.signerAddress && weights.has(n.signerAddress)) ? weights.get(n.signerAddress) : 1;
+      totalWeight += w;
+      const hostKey = n.host || n.signerAddress || n.pubkey;
+      hostWeights.set(hostKey, (hostWeights.get(hostKey) || 0) + w);
+      const m = (n.host && meta[n.host]) || {};
+      const dom = operatorDomainOf(n.domain || m.domain);
+      const sub = subnet24Of(n.ip || m.ip);
+      if (dom) domainWeights.set(dom, (domainWeights.get(dom) || 0) + w);
+      if (sub) subnetWeights.set(sub, (subnetWeights.get(sub) || 0) + w);
+      operatorKeys.add(dom || sub || hostKey);
+    }
+  } else if (weights.size) {
+    for (const [acct, w] of weights.entries()) {
+      totalWeight += w;
+      hostWeights.set(acct, w);
+      operatorKeys.add(acct);
+    }
+  }
+
+  const maxOf = (m) => (m.size ? Math.max(...m.values()) : 0);
+  const maxHostWeight = maxOf(hostWeights);
+  const maxDomainWeight = maxOf(domainWeights);
+  const maxSubnetWeight = maxOf(subnetWeights);
+  const maxOperatorWeight = Math.max(maxHostWeight, maxDomainWeight, maxSubnetWeight);
+  const uniqueHosts = hostWeights.size;
+  const uniqueOperators = operatorKeys.size;
+
+  const issues = [];
+  if (signerCount < 2) issues.push(`fewer than 2 signers (${signerCount})`);
+  if (signerQuorum < requiredQuorum) issues.push(`signer quorum ${signerQuorum} below BFT minimum ${requiredQuorum}`);
+  if (signerNodes.length && uniqueHosts < signerNodes.length) issues.push(`duplicate hosts: ${uniqueHosts} unique hosts for ${signerNodes.length} signers`);
+  if (signerQuorum > 0 && maxOperatorWeight >= signerQuorum) issues.push(`single operator controls weight ${maxOperatorWeight} >= quorum ${signerQuorum} (safety violation)`);
+  if (signerQuorum > 0 && totalWeight > 0 && (totalWeight - maxOperatorWeight) < signerQuorum) issues.push(`single operator controls weight ${maxOperatorWeight} of ${totalWeight} (liveness violation: remaining ${totalWeight - maxOperatorWeight} < quorum ${signerQuorum})`);
+
+  return {
+    trusted: issues.length === 0,
+    signerCount,
+    signerQuorum,
+    requiredQuorum,
+    totalWeight,
+    uniqueHosts,
+    uniqueOperators,
+    maxOperatorWeight,
+    issues,
+  };
+}
+
 const RIPPLE_EPOCH_MS = 946684800000;
 function rippleToMs(rippleSeconds) { return RIPPLE_EPOCH_MS + rippleSeconds * 1000; }
 
-module.exports = { XahauBridge, leaseDeadline, nodeExpiryMs, EVERNODE_CACHE_FILE, LEASE_TIMESTAMP_SLACK_SEC, LEDGERS_UNTIL_LOST };
+module.exports = {
+  XahauBridge, leaseDeadline, nodeExpiryMs, operatorDomainOf, subnet24Of, assessQuorumTrust,
+  EVERNODE_CACHE_FILE, LEASE_TIMESTAMP_SLACK_SEC, LEDGERS_UNTIL_LOST,
+};

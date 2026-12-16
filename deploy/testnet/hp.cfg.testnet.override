@@ -2,8 +2,8 @@
     "contract": {
         "consensus": {
             "mode": "public",
-            "roundtime": 3000,
-            "threshold": 60
+            "roundtime": 2000,
+            "threshold": 66
         },
         "npl": {
             "mode": "private"

@@ -19,7 +19,7 @@ Peers can read the values that matter to them with the `info` read request; they
 | `feeBps` *info* | `10` | `25` | Spread taken from every fulfilled packet, in basis points, rounded up per packet. |
 | `feeFlat` *info* | `"0"` | `"0"` | Extra drops taken per fulfilled packet. |
 | `minExpiryWindowMs` *info* | `5000` | `8000` | Shaved off the expiry at each hop; a Prepare must expire more than two windows after the consensus timestamp. Must exceed a round comfortably. |
-| `maxHoldMs` *info* | `60000` | `60000` | The longest a packet is held: a Prepare whose expiry (less one window) is further away is forwarded with an expiry this far off instead, and refunded (`R00`) when that passes — so nobody can park funds or probe credit in holds. STREAM's 30-second packets are untouched. |
+| `maxHoldMs` *info* | `120000` | `120000` | The longest a packet is held: a Prepare whose expiry (less one window) is further away is forwarded with an expiry this far off instead, and refunded (`R00`) when that passes — giving multi-hop cross-cluster STREAM paths ample hold headroom while still preventing indefinite lockups. |
 | `maxPacketAmount` *info* | `"1000000000"` | same | Largest Prepare accepted (1 000 XAH); larger ones get `F08` with the limit in the data. |
 | `maxPendingPerPeer` | `500` | `500` | Prepares one peer may have in flight (`T03` beyond). |
 | `probeCreditDrops` | `"10000"` | `"10000"` | Credit every peer gets on top of its balance so unfunded receivers can send STREAM's rate probes. |
@@ -56,7 +56,16 @@ Peers can read the values that matter to them with the `info` read request; they
 | `maxClusterPeers` *info* | `4` | `4` | [Peering](money.md#peering-money-at-a-neighbour): neighbouring clusters the connector keeps a channel to (its own money at them) — at most this many, opened on demand (idle channels may be evicted when a new neighbour needs a slot). `0`: no channel to any cluster, no money anywhere, and any cluster that opens a channel here is still served. |
 | `maxRouteHops` *info* | `4` | `4` | Maximum cluster hops for channel-bonded multi-hop routing ([peering.md](peering.md#beyond-neighbours-built)). `1` restricts routing to direct neighbours only; `4` allows up to 4-hop cluster paths (`Alice → A → B → C → D → Bob`) once every transit channel is verified open and funded on the ledger. |
 | `neighbourChannelSettleDelaySec` | `3600` | `3600` | The settle delay of the connector's channels to neighbours: at least their `minSettleDelaySec` (an hour, the default), or they refuse the claims. A wind-down with such a channel open begins this long plus fifteen minutes before the hosting ends, so that the remainder comes home while the cluster can still sign. |
-| `neighbourBalanceCapDrops` *info* | `"500000"` | `"200000"` | The most of the connector's money a neighbour may hold unearned — signed for less earned, by the connector's own count — before no more is claimed on the channel to it: what a lying neighbour can cost, once, and that neighbour's throughput ceiling. 0.5 XAH; 0.2 XAH on the mainnet deployments. |
+| `neighbourBalanceCapDrops` *info* | `"2000000"` | `"200000"` | The most of the connector's money a neighbour may hold unearned — signed for less earned, by the connector's own count — before no more is claimed on the channel to it: what a lying neighbour can cost, once, and that neighbour's throughput ceiling. Single packets structurally larger than the cap receive instant RFC-27 `F08` feedback; in-flight saturation returns `T04`. |
+| `minQuorum` *info* | `null` (auto `ceil(2n/3)`) | `5` (on 7-node clusters) | Explicit BFT supermajority quorum for FROST threshold signing, NPL fact/result/rate voting, and quorum trust checks (`null` derives `ceil(2n/3)`: 5-of-7 for 7 nodes, 2-of-3 for 3 nodes). |
+| `enforceQuorumTrust` *info* | `false` (default) / `true` (templates) | `true` | When `true`, refuses new LP deposits and skips opening new neighbour channels if `treasury.quorum.trusted === false` (host/domain/`/24`-subnet concentration or insufficient BFT quorum). LP withdrawals remain open so providers can always exit. |
+| `xrplAddress` *info* | `null` | optional | Secondary XRPL multisig vault address for cross-ledger `XRP` / XRPL-IOU settlement; published in Xahau `Domain` as `;xrpl=<address>`. |
+| `xrplReserveDrops` | `"12000000"` | `"12000000"` | Operating reserve kept on the secondary XRPL multisig vault (drops). |
+| `preferClusterLedger` | `null` | `null` | Optional `'xrpl'` or `'xahau'` preference for cluster-to-cluster channels when both sides publish an XRPL vault (`null` auto-selects XRPL if base asset or peer asset is `XRP`). |
+| `assets` *info* | `null` | optional | Extra asset catalog entries keyed by asset ID (e.g., `USD`, `RLUSD`, `EUR` with `{ code, scale, ledger, currency, issuer, payoutThreshold, minPayout, reserve }`). |
+| `fxRates` | `null` | optional | Optional static/fallback FX rates (`{ [assetId]: "<BigInt scaled by 1e12>" }`: whole base asset per whole quoted asset). |
+| `fxSpreadBps` | `25` | `25` | Additional spread (bps) applied on cross-asset conversions on top of `feeBps`. |
+| `rateMaxAgeRounds` | `60` | `60` | Maximum age (in consensus rounds) for BFT-voted live FX rates before cross-asset Prepares reject with `T01` (`0` disables staleness expiry). |
 | `clusterHopWindowMs` *info* | `12000` | `12000` | Shaved off a packet's expiry towards a neighbour in place of `minExpiryWindowMs`: a window, two rounds for the answer to travel (a neighbour's page is read once a round), and an allowance for two consensus clocks. A packet must leave more than this plus one ordinary window (`R02` otherwise: 17 s with the defaults), so STREAM's thirty-second packets cross two clusters and no more. |
 | `clusterPresenceRounds` | `12` | `12` | A neighbour heard from — a signed page head of its — within this many rounds is present; beyond, and before the first word, its packets are refused (`T01`) until it is heard. A neighbour's head is signed for it every round while it is present, every four rounds while it is wanted — just learnt, named by a packet, or heard lately — and every twenty otherwise. |
 | `mailboxMaxEntries` | `500` | `500` | The page kept for a neighbour: entries it has not read yet — this cluster's packets and claims to it, and its answers to the neighbour's. Nothing unacknowledged is dropped: past this, no new entry of that neighbour's that needs an answer is taken until it reads (the entry waits in the neighbour's page), and no new packet of this cluster's goes to it (`T03`). |
@@ -84,6 +93,17 @@ rounds apart, until it lands or is not worth sending. None of this is configurab
 | `nomadEvery` | `10` | Run everpocket's Nomad housekeeping (prune, grow) every this many rounds. |
 | `momentSec` | `3600` | Length of an Evernode moment, used for the lease fact only until the Nomad phase has read the live value (and the moment clock's base) from the Evernode registry. Each node caches that next to its diagnostics file, outside consensus state, votes it with the facts, and the core keeps the agreed value in state (`clock`), which nodes without a cache of their own then use — so every node derives the same fact. |
 
+## `xrpl` (optional secondary ledger)
+
+Enable alongside `xahau` on cross-ledger bridge clusters to settle native `XRP` channels/payments and XRPL IOUs (omitting `NetworkID` on XRPL transaction envelopes as required by XRPL mainnet/testnet):
+
+| key | default | meaning |
+|---|---|---|
+| `enabled` | `false` | `true` enables the secondary XRPL `XrplContext` in `XahauBridge`. |
+| `network` | `testnet` | `mainnet` or `testnet`. |
+| `rippleServer` | `null` | XRPL WebSocket endpoint (e.g. `wss://xrplcluster.com` or `wss://s.altnet.rippletest.net:51233`). |
+| `masterAddress` | `null` | The cluster's XRPL multisig vault address (propagated to `connector.xrplAddress`). |
+
 ## `nomad`
 
 Passed to everpocket's `NomadContext`, which keeps the cluster's membership from the master
@@ -95,7 +115,9 @@ are everpocket's own:
 
 | key | example | meaning |
 |---|---|---|
-| `targetNodeCount` | `3` | Cluster size to maintain (also the number of signers). |
+| `targetNodeCount` | `7` | Cluster size to maintain (also the number of signers; 7 = 5-of-7 BFT quorum). |
+| `hostMetadata` | `{ "rHost1…": { "domain": "…", "ip": "…" } }` | Optional host operator/IP metadata written by `deploy/testnet/hosts.js` (`out/hosts-meta.json`), used by `SelfRenewingNomad.grow()` to enforce operator-domain and `/24`-subnet diversity when acquiring replacement nodes, and by `assessQuorumTrust`. |
+| `strictDiversity` | `false` | When `true`, `Nomad.grow()` skips acquiring a replacement if no preferred host satisfies operator/subnet diversity rather than falling back. |
 | `lifeIncrMomentMinLimit` | `4` | Only used for nodes everpocket acquires itself: the least initial life they are bought (a random amount between this and `maxLifeMomentLimit`). Renewals of running nodes no longer depend on it. |
 | `maxLifeMomentLimit` | `12` | Maximum life, in moments, for nodes the cluster acquires itself; nodes created by evdevkit carry no maximum. |
 | `preferredHosts` | `["rHost1…", …]` | Host accounts to acquire from, in order; the Evernode kit fills this from `hosts.<network>.txt`. |
@@ -106,8 +128,9 @@ Set `nomad` to `null` to run without self-management (the local ledger soak test
 ## HotPocket settings that matter to peers
 
 Not in this file but in the HotPocket override (`hp.cfg.override`, `deploy/testnet/hp.cfg.testnet.override`):
-`consensus.roundtime` 3000 ms (the clock everything above is measured in), `consensus.threshold`
-60 (a 3-node cluster keeps closing ledgers with one node down), `round_limits` (4 MiB caps on
+`consensus.roundtime` 2000 ms (overridable via `--roundtime <ms>`), `consensus.threshold`
+66 (exact **5-of-7** on 7-node clusters — `5/7 = 71.4% ≥ 66%`, `4/7 = 57.1% < 66%` — while also
+preserving **2-of-3** on 3-node clusters — `2/3 = 66.7% ≥ 66%`), `round_limits` (4 MiB caps on
 user input, user output and NPL output per round; the wire protocol's own 64 KiB per-input cap
 is stricter), and `mesh.msg_forwarding` / `peer_discovery` so nodes that cannot reach each
 other directly still form a mesh. HotPocket's own `round_limits.exec_timeout` (5 minutes on the

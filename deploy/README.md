@@ -45,24 +45,29 @@ transcript of the mainnet runs and the lessons from the deployments before them 
 [deploy/testnet/README.md](testnet/README.md); the on-ledger evidence and the packet trace are in
 [docs/proof.md](../docs/proof.md).
 
-Underneath it is plain `evdevkit`:
+Underneath it is plain `evdevkit` (defaulting to a **5-of-7** BFT cluster: 7 nodes, 7 signers,
+quorum 5, HotPocket `threshold: 66` and `roundtime: 2000`; pass `--size 3` for a 2-of-3 dev
+cluster, `--quorum <k>` to override quorum, or `--roundtime <ms>` to tune round latency):
 
 ```bash
 export EV_NETWORK=mainnet                  # or testnet / devnet
 export EV_TENANT_SECRET=<tenant account secret: it becomes the connector's multisig account>
 export EV_USER_PRIVATE_KEY=<from evdevkit keygen>
-export EV_HP_OVERRIDE_CFG_PATH=$PWD/contract/hp.cfg.override
-node deploy/testnet/hosts.js 12            # reachable, reputable, cheap hosts, spread across operators -> hosts.<net>.txt
+export EV_HP_OVERRIDE_CFG_PATH=$PWD/deploy/testnet/hp.cfg.testnet.override
+node deploy/testnet/hosts.js 21            # reachable, reputable, cheap hosts spread across operators + /24 subnets -> hosts.<net>.txt + out/hosts-meta.json
 cd contract && npm run build:testnet && cd ..
-evdevkit cluster-create 3 $PWD/contract/dist /usr/bin/node deploy/testnet/hosts.mainnet.txt -a index.js \
-    --signer-count 3 --signer-quorum 0.6 -m 4
+evdevkit cluster-create 7 $PWD/contract/dist /usr/bin/node deploy/testnet/hosts.mainnet.txt -a index.js \
+    --signer-count 7 --signer-quorum 0.7129 -m 4
 ```
 
 `--signer-count` generates one signer key per node and installs the SignerList on the tenant
 account — the multisig layout `everpocket`'s `XrplContext` expects. `--signer-quorum` is a
-fraction of the signers, rounded up (0.6 of 3 = 2-of-3; 0.8 of 3 = 3-of-3). The tenant
-account **is** the connector's `masterAddress`; `patch-config.js` writes it into the bundled
-`everlink.config.json` before upload.
+fraction of the signers, rounded up (`0.7129` of 7 = exact **5-of-7**; `0.6633` of 3 = exact
+**2-of-3**). `hosts.js` also writes `out/hosts-meta.json` (domain + IPv4 metadata), which
+`patch-config.js` injects as `nomad.hostMetadata` so `SelfRenewingNomad.grow()` and
+`assessQuorumTrust` enforce operator-domain and `/24`-subnet diversity automatically. To enable
+secondary XRPL settlement, set `EVERLINK_XRPL_ADDRESS` (and optionally `EVERLINK_XRPL_SERVER`)
+before running `patch-config.js` / `run.js`.
 
 After the cluster is up: fund the account with XAH (≥ `reserveDrops` + a working float) and
 give it an EVR trust line and some EVR (hosts are paid in EVR); peers connect to any node's
@@ -76,9 +81,10 @@ separate launcher a person runs on purpose, because it is irreversible.
 
 ## What to watch
 
-* `roundtime` is 3 s. Rounds that touch the ledger (every `xahau.factsEvery` rounds, or when a
-  settlement is pending) take 0.6–1.3 s longer because each node queries Xahau and the cluster
-  votes over NPL; ILP-only rounds take milliseconds.
+* `roundtime` is 2 s by default (overridable via `--roundtime <ms>` on both `deploy/local/run.js`
+  and `deploy/testnet/run.js`). Rounds that touch the ledger (every `xahau.factsEvery` rounds, or
+  when a settlement is pending) take 0.6–1.3 s longer because each node queries Xahau and the
+  cluster votes over NPL; ILP-only rounds take milliseconds.
 * `minExpiryWindowMs` must comfortably exceed two rounds; the configs use 8 s.
 * Host choice matters more than host price: probe instance ports before leasing, and spread
   nodes across operators *and* networks — two hosts under different domains can share one IP.

@@ -118,14 +118,18 @@ fails:
 On success: `{"t":"claim_ack","ch":…,"amt":…,"ok":true,"credited":"<drops>","balance":"<drops>"}`
 — `credited` is `amt` minus the previous claim, and is added to your balance immediately.
 
-### `settle_to` — where to pay you out
+### `settle_to` — where to pay you out (and optional asset)
 
 ```json
-{"t":"settle_to","addr":"r…","tag":12345,"channel":true}
+{"t":"settle_to","addr":"r…","tag":12345,"channel":true,"asset":"USD"}
 ```
 
-A Xahau classic address and an optional destination tag (0…2³²−1, or `null`). Answered with
-`{"t":"ack","of":"settle_to","addr":…,"tag":…,"channel":…}`. Can be changed at any time; a payout
+A Xahau or XRPL classic address, an optional destination tag (0…2³²−1, or `null`), an optional
+`channel: true` flag (native `XAH`/`XRP` only; refused for IOUs), and an optional `asset` ID
+from `info.assets` (e.g. `"XAH"`, `"XRP"`, `"USD"`). Changing `asset` requires a zero balance,
+zero holds, no pending payout, and no LP shares; once set, ILDCP advertises that asset's code and
+scale to your STREAM client/server. Answered with
+`{"t":"ack","of":"settle_to","addr":…,"tag":…,"channel":…,"asset":…}`. Can be changed at any time; a payout
 already planned keeps the address it was planned with. `channel: true` asks to be paid by
 **claims** on a payment channel the connector opens from its account to that address, instead
 of by Payments — see [money.md](money.md#paying-out-by-claim-the-connectors-own-channels);
@@ -193,7 +197,7 @@ returns `err: read-only request sent as input`.
 | `{"t":"balance"}` | `balance` (drops available), `held` (drops in flight), `payoutAddress`, `pendingPayout` (the payout record in progress, or `null`), `lastWillTo` (`{ address, tag, source: "settle_to" \| "channel" }` — where the last will would pay you — or `null`), `inherited` (the hand-over payments from the predecessor credited to you: `tx`, `amt`), `lpShares` (your shares of the pool), `channelPayouts` (whether you asked to be paid by claim), `outChannel` (the connector's channel to your address, or `null`: `id`, `publicKey`, `amount` funded, `claimed` — the cumulative total signed for you —, `redeemed` on the ledger, `sig` — the latest claim's signature, in case you lost the output —, `expiration`, `settleDelay`) |
 | `{"t":"pool"}` | the [pool](money.md#liquidity-providers-shares-of-the-pool): `poolValue` (drops the pool is worth: ledger balance plus unredeemed claims, less what is owed and the ledger reserve), `liquidValue` (what could be paid out now beyond everything owed, keeping the operating reserve: the most a sale may turn into balance), `totalShares`, `ownShares` (the cluster's own, for the float it began with), `providerShares`, `yourShares`, `yourValue` (what they are worth now), `sellableShares` (how many of yours would sell now), `minDeposit`, `cap`, `startedLcl` (the round the pool began, or `null`), `open` (`false` once a wind-down or hand-over has begun: no deposits, no sales, a cash-out to come) |
 | `{"t":"channels"}` | the channels bound to you — `id`, `owner`, `publicKey`, `fundedAmount`, `ledgerBalance` (already redeemed on-ledger), `lastClaimAmount`, `expiration`, `settleDelay`, `redeemPending`, `closePending` |
-| `{"t":"mailbox","for":"r…","after":k}` | The page this cluster keeps for the cluster with account `for` ([peering](#peering-another-cluster-as-a-peer)) — everything it has to say to it: `head` (`round`, `acked` — how far this cluster has taken that cluster's page —, `seq` of the newest entry, that cluster's `balance` and `held` here, optional `routes` — channel-bonded multi-hop route announcements `{ target, path, channels }` when onward routes exist —, and `sig`, this cluster's key's signature over it all; `null` until the key has signed one), `entries` (up to a hundred of the signed entries with `seq` > `after` and ≤ `head.seq`, each `{ seq, m, sig }` and, for a claim, `csig`, the claim's own signature), `known` (whether that cluster is a neighbour here). Public, like a balance read: nothing in it moves money, and everything in it is signed. |
+| `{"t":"mailbox","for":"r…","after":k}` | The page this cluster keeps for the cluster with account `for` ([peering](#peering-another-cluster-as-a-peer)) — everything it has to say to it: `head` (`round`, `acked` — how far this cluster has taken that cluster's page —, `seq` of the newest entry, that cluster's `balance` and `held` here, optional `routes` — channel-bonded multi-hop route announcements `{ target, path, channels, ledgers? }` when onward routes exist —, and `sig`, this cluster's key's signature over it all; `null` until the key has signed one), `entries` (up to 250 signed entries with `seq` > `after` and ≤ `head.seq`, each `{ seq, m, sig }` and, for a claim, `csig`, the claim's own signature), `known` (whether that cluster is a neighbour here). Public, like a balance read: nothing in it moves money, and everything in it is signed. |
 
 Amounts are decimal strings of drops throughout. `balance` can dip below zero by at most the
 probe credit (0.01 XAH) while a probe packet is in flight; it is never charged beyond what you
@@ -220,6 +224,7 @@ prepaid.
 | `{"t":"lp","id":…,"ok":true,"deposited":…,"shares":…,"yourShares":…,"totalShares":…,"poolValue":…,"balance":…}` | Your deposit bought `shares` shares; `poolValue` is the pool's value after it. `id` is the one you sent, when you sent one. |
 | `{"t":"lp","ok":true,"withdrawn":…,"credited":…,"balance":…,"yourShares":…,"totalShares":…,"poolValue":…}` | You sold `withdrawn` shares for `credited` drops, now in your `balance`. With `"cashedOut":true`, the connector sold them for you: it is winding down or handing over and every peer was settled first; the proceeds go out with the rest (in a hand-over, to the heir under your key). |
 | `{"t":"lp","ok":false,"reason":…}` | Refused: `below the minimum deposit` (`minDeposit`), `insufficient balance`, `the pool has no value now` (`poolValue`), `the pool is full` (`cap`), `too small for a share`, `no shares`, `not that many shares` (`yourShares`), `the pool is not that liquid now` (`sellableShares`, `liquidValue`: sell that many, or later), `too small for a drop`, `connector is winding down: providers are cashed out last`, `connector has handed over to its successor`. |
+| `{"t":"deposit_ack","asset":…,"ledger":…,"amt":…,"tx":…,"balance":…}` | An on-ledger issued-currency (IOU) `Payment` carrying your `everlink/deposit` memo was observed and credited to your balance (once per ledger + tx hash). |
 | `{"t":"ack","of":"settle_to"\|"withdraw"\|"succeed",…}` | Acknowledgement of a setting. |
 | `{"t":"err","reason":…,"ref":…}` | Something malformed or impossible (`ref`: the offending message's `id` when it had a well-formed one, else its type, or the packet id it concerns): `not json`, `missing type`, `bad id`, `bad packet`, `bad channel`, `bad amount`, `bad signature`, `bad address`, `bad tag`, `unknown type`, `bad size`, `connector is full`, `undecodable ILP packet`, `no such pending packet`, `fulfillment does not match condition`, `set a payout address first (settle_to)`, `read-only request sent as input`, `bad nodes`, `bad build`, `bad notice`, `not the steward`, `no steward: …`, `no heir is named`, `too late: …`, `the last will is running: …`, `the heir cannot be this cluster`, `deposit or withdraw` / `deposit or withdraw, not both`. |
 
@@ -231,7 +236,8 @@ prepaid.
 | `F02` | `destination not reachable through this connector` / `unknown peer` / `cannot route to self` | The destination is not one of the connector's peers. |
 | `F02` | `connector is winding down: its hosting ends soon and balances are being paid out` | The connector's last will is executing; it routes nothing any more. Final, so STREAM stops rather than retrying; your balance is on its way to your payout address. |
 | `F02` | `connector has handed over to its successor at r…: reconnect there (see the info read request)` | This connector has been succeeded ([money.md](money.md#succession-the-heir)); your balance is with the heir under the same key. `info` has its address and node endpoints. |
-| `F08` | `packet exceeds maximum amount` | Amount above `maxPacketAmount`; the data field carries the received and maximum amounts (RFC 27 F08 format), which STREAM uses to size its packets. |
+| `F08` | `packet exceeds maximum amount` / `packet exceeds neighbour balance cap (…)` / `packet exceeds available <asset> inventory` | Amount above `maxPacketAmount`, structurally larger than `neighbourBalanceCapDrops`, or exceeding free destination-asset inventory; the 16-byte RFC-27 `F08` data carries `(receivedAmount, maximumAmount)` so STREAM locks onto the exact link/inventory MTU in 1 RTT. |
+| `T01` | `missing or stale FX rate for <from>/<to>` | Cross-asset Prepare when no fresh BFT-voted FX rate exists within `rateMaxAgeRounds`. |
 | `R00` | `transfer timed out` | The forwarded packet expired without a reply. |
 | `R02` | `insufficient timeout` | Your `expiresAt` leaves less than two expiry windows (towards another cluster: `routeHops × clusterHopWindowMs + minExpiryWindowMs`). |
 | `T01` | `peer is not connected` | The destination peer has no connection to the cluster in this round. |

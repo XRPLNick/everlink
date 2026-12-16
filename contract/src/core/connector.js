@@ -55,7 +55,10 @@
 //     cluster stops renewing its leases and dies with them. The steward never touches a
 //     peer's money.
 
-const { toBig, str, toSigned, sstr, bpsOf, min: bigMin } = require('./amounts');
+const {
+  toBig, toPosBig, str, toSigned, sstr, bpsOf, min: bigMin,
+  RATE_SCALE, convertAmount, maxInputForOutput, unitsToIouValue, xrplCurrencyCode,
+} = require('./amounts');
 const ilp = require('./ilp');
 const codec = require('./codec');
 const claims = require('./claims');
@@ -95,12 +98,14 @@ const WITHDRAW_ASK_ROUNDS = 100;      // winding down, our balance at a neighbou
 const ROUTE_CHANNEL_ASK_ROUNDS = 10;  // minimum rounds between ledger queries for the same transit channel
 const ROUTE_CHANNEL_REFRESH_ROUNDS = 100; // re-verify active transit channels on the ledger this often
 const MAX_ANNOUNCED_ROUTES = 64;      // cap on routes announced per signed mailbox head
+const MAILBOX_READ_LIMIT = 250;       // max signed entries served per mailbox read page
 const XRPL_ADDR_RE = /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/;
 const HEX64_RE = /^[0-9A-F]{64}$/;
 const CLAIM_TRANSIENT_REASONS = new Set(['channel not (yet) observed on ledger', 'claim exceeds channel funding', 'claim must prove the channel key']);
 const MEMO_TYPE = Buffer.from('everlink/intent').toString('hex').toUpperCase();
 const INHERIT_MEMO_TYPE = Buffer.from('everlink/inherit').toString('hex').toUpperCase();
 const BEQUEST_MEMO_TYPE = Buffer.from('everlink/bequest').toString('hex').toUpperCase();
+const DEPOSIT_MEMO_TYPE = Buffer.from('everlink/deposit').toString('hex').toUpperCase();
 const PEER_KEY_RE = /^ed[0-9a-f]{64}$/;
 const BEQUEST_BACKOFF_ROUNDS = 20;  // a bequest the ledger rejected is tried again after this, doubling, up to PAYOUT_BACKOFF_MAX_ROUNDS
 const BEQUEST_EVR_ATTEMPTS = 5;     // ... the EVR only this many times; the XAH shrinks by BEQUEST_SHRINK_DROPS per rejection until it goes through or is not worth sending
@@ -126,6 +131,7 @@ function memoData(memos, type) {
 }
 function intentIdFromMemos(memos) { return memoData(memos, MEMO_TYPE); }
 function inheritedPeerFromMemos(memos) { const k = memoData(memos, INHERIT_MEMO_TYPE); return k && PEER_KEY_RE.test(k) ? k : null; }
+function depositPeerFromMemos(memos) { const k = memoData(memos, DEPOSIT_MEMO_TYPE); return k && PEER_KEY_RE.test(k) ? k : null; }
 
 const DEFAULT_CONFIG = Object.freeze({
   // ILP
@@ -135,7 +141,7 @@ const DEFAULT_CONFIG = Object.freeze({
   feeBps: 10,                       // 0.10% spread
   feeFlat: '0',                     // extra drops per fulfilled packet
   minExpiryWindowMs: 5000,          // shaved off expiry at each hop; must exceed a round
-  maxHoldMs: 60000,                 // the longest a packet is held for: a later expiry is cut to this (ilp-connector's maxHoldTime)
+  maxHoldMs: 120000,                // the longest a packet is held for: a later expiry is cut to this (ilp-connector's maxHoldTime)
   maxPacketAmount: '1000000000',    // 1000 XAH per packet
   maxPendingPerPeer: 500,
   probeCreditDrops: '10000',        // tiny credit line (0.01 XAH) so unfunded peers can probe rates
@@ -164,7 +170,7 @@ const DEFAULT_CONFIG = Object.freeze({
   maxClusterPeers: 4,               // neighbours we keep a channel to (our money at them): at most this many
   maxRouteHops: 4,                  // maximum cluster-to-cluster hops (1 = direct neighbours only; 4 = up to 5 clusters)
   neighbourChannelSettleDelaySec: 3600, // the settle delay of our channels to neighbours: at least their minSettleDelaySec (an hour); a wind-down then starts this long plus a margin before the end
-  neighbourBalanceCapDrops: '500000', // the most of ours a neighbour may hold unspent plus in flight: what its lie could cost, and its throughput ceiling
+  neighbourBalanceCapDrops: '2000000', // the most of ours a neighbour may hold unspent plus in flight: what its lie could cost, and its throughput ceiling
   clusterHopWindowMs: 12000,        // shaved off a packet's expiry towards a neighbour: a window, two rounds of mailbox, and two clocks' disagreement
   clusterPresenceRounds: 12,        // a neighbour heard from within this many rounds is present; beyond, its packets are rejected (T01)
   mailboxMaxEntries: 500,           // the page for a neighbour: past this many entries it has not read, nothing more of its is taken and nothing more of ours goes to it
@@ -199,7 +205,81 @@ const DEFAULT_CONFIG = Object.freeze({
   successionNoticeSec: 604800,
   // The cluster this one inherited from: its `everlink/inherit` payments credit peers here.
   predecessorAddress: null,
+  // Quorum trust hardening: enforce BFT quorum threshold & host/operator diversity.
+  minQuorum: null,
+  enforceQuorumTrust: false,
+  // Cross-ledger & multi-asset routing (Xahau XAH <-> XRPL XRP & issued IOUs).
+  xrplAddress: null,                // optional secondary XRPL multisig vault address
+  xrplReserveDrops: '12000000',     // reserve kept on the XRPL multisig vault
+  preferClusterLedger: null,        // 'xrpl' | 'xahau' | null (auto)
+  assets: null,                     // optional map of extra assets (e.g. USD/RLUSD IOUs or XRP)
+  fxRates: null,                    // optional static/fallback FX rates (scaled by 1e12, whole base per whole asset)
+  fxSpreadBps: 25,                  // extra spread (bps) applied on cross-asset conversions
+  rateMaxAgeRounds: 60,             // max age in rounds for BFT-voted live FX rates (0 disables staleness check)
 });
+
+function assetCatalog(config) {
+  const cfg = config || DEFAULT_CONFIG;
+  const baseCode = String(cfg.assetCode || 'XAH');
+  const baseLedger = baseCode === 'XRP' ? 'xrpl' : 'xahau';
+  const catalog = {};
+  catalog[baseCode] = {
+    id: baseCode,
+    code: baseCode,
+    scale: Number.isInteger(cfg.assetScale) ? cfg.assetScale : 6,
+    ledger: baseLedger,
+    kind: 'native',
+    payoutThreshold: str(cfg.payoutThresholdDrops || DEFAULT_CONFIG.payoutThresholdDrops),
+    minPayout: str(cfg.minPayoutDrops || DEFAULT_CONFIG.minPayoutDrops),
+    reserve: str(baseLedger === 'xrpl' ? (cfg.xrplReserveDrops || cfg.reserveDrops || DEFAULT_CONFIG.reserveDrops) : (cfg.reserveDrops || DEFAULT_CONFIG.reserveDrops)),
+  };
+  if (cfg.xrplAddress && !catalog.XRP) {
+    catalog.XRP = {
+      id: 'XRP',
+      code: 'XRP',
+      scale: 6,
+      ledger: 'xrpl',
+      kind: 'native',
+      payoutThreshold: str(cfg.payoutThresholdDrops || DEFAULT_CONFIG.payoutThresholdDrops),
+      minPayout: str(cfg.minPayoutDrops || DEFAULT_CONFIG.minPayoutDrops),
+      reserve: str(cfg.xrplReserveDrops || '12000000'),
+    };
+  }
+  if (cfg.masterAddress && !catalog.XAH) {
+    catalog.XAH = {
+      id: 'XAH',
+      code: 'XAH',
+      scale: 6,
+      ledger: 'xahau',
+      kind: 'native',
+      payoutThreshold: str(cfg.payoutThresholdDrops || DEFAULT_CONFIG.payoutThresholdDrops),
+      minPayout: str(cfg.minPayoutDrops || DEFAULT_CONFIG.minPayoutDrops),
+      reserve: str(cfg.reserveDrops || DEFAULT_CONFIG.reserveDrops),
+    };
+  }
+  for (const [id, raw] of Object.entries(cfg.assets || {})) {
+    if (!raw || typeof raw !== 'object') continue;
+    const ledger = raw.ledger === 'xrpl' ? 'xrpl' : 'xahau';
+    const code = String(raw.code || id);
+    const isIou = raw.kind === 'iou' || !!raw.issuer;
+    const spec = {
+      id,
+      code,
+      scale: Number.isInteger(raw.scale) ? raw.scale : 6,
+      ledger,
+      kind: isIou ? 'iou' : 'native',
+      payoutThreshold: str(raw.payoutThreshold !== undefined ? raw.payoutThreshold : (cfg.payoutThresholdDrops || DEFAULT_CONFIG.payoutThresholdDrops)),
+      minPayout: str(raw.minPayout !== undefined ? raw.minPayout : (cfg.minPayoutDrops || DEFAULT_CONFIG.minPayoutDrops)),
+      reserve: str(raw.reserve !== undefined ? raw.reserve : (isIou ? '0' : (ledger === 'xrpl' ? (cfg.xrplReserveDrops || '12000000') : (cfg.reserveDrops || DEFAULT_CONFIG.reserveDrops)))),
+    };
+    if (isIou) {
+      spec.currency = String(raw.currency || code);
+      spec.issuer = String(raw.issuer);
+    }
+    catalog[id] = spec;
+  }
+  return catalog;
+}
 
 function makeConfig(overrides = {}) {
   return Object.freeze({ ...DEFAULT_CONFIG, ...overrides });
@@ -218,11 +298,12 @@ function initialState() {
     outChannels: {},        // channelId -> a channel of ours paying a peer out by claims: { peer, destination, tag, publicKey, amount, balance, claimed, lastClaimSig, expiration, ... }
     payouts: {},            // intentId -> payout record
     treasury: {
-      masterBalance: '0', evrBalance: '0', feesAccrued: '0',
+      masterBalance: '0', evrBalance: '0', feesAccrued: '0', assetFees: {},
       ledgerIndex: 0, offerPending: null, offerBackoffUntilLcl: 0,
       evrSpentSinceFact: 0, // EVR paid for renewals since the last observation reported the balance
       lease: null,          // latest voted lease fact: { deadlineMs, quorum, signers, momentMs, ... }
       leaseNote: null,      // why the bridge could not (fully) tell, when it could not
+      quorum: null,         // latest voted quorum trust assessment: { trusted, signerCount, signerQuorum, ... }
       clock: null,          // Evernode's moment clock once a vote carried it: { momentSec, baseIdx }
       accountReserve: null, // the ledger's own reserve for the account (base + owner count x increment), when the bridge can tell
       creditWrittenOff: '0', // probe credit that left with pruned peers who never repaid it
@@ -242,6 +323,12 @@ function initialState() {
     endpoints: null,        // our nodes' user endpoints as the bridge last voted them (for our own Domain)
     ownDomain: null,        // our account's Domain as the ledger last showed it
     inheritance: { scannedTo: 0, credited: {} }, // hand-over payments from the predecessor, credited once each (by hash)
+    ledgers: {
+      xahau: { balance: '0', ledgerIndex: 0, accountReserve: null, ious: {} },
+      xrpl: { balance: '0', ledgerIndex: 0, accountReserve: null, ious: {} },
+    },
+    rates: {},              // assetId -> { rate: "<BigInt scaled by 1e12>", lcl, source }
+    deposits: { scannedTo: { xahau: 0, xrpl: 0 }, credited: {} }, // on-ledger IOU/native deposits with everlink/deposit memo
     stats: { prepares: 0, fulfills: 0, rejects: 0, expiries: 0, claims: 0 },
   };
 }
@@ -306,6 +393,24 @@ function amountTooLargeData(received, maximum) {
   return b;
 }
 
+// Largest input amount whose post-fee output does not exceed `maxOut` (exact BigInt inverse of bpsOf + feeFlat).
+function maxInputForFee(maxOut, feeBps, feeFlat) {
+  const mo = toBig(maxOut);
+  if (mo <= 0n) return 0n;
+  const bps = BigInt(feeBps || 0);
+  const flat = toBig(feeFlat || '0');
+  if (bps >= 10000n) return 0n;
+  const outOf = (inp) => {
+    if (inp <= 0n) return 0n;
+    const fee = bpsOf(inp, Number(bps)) + flat;
+    return inp > fee ? inp - fee : 0n;
+  };
+  let est = ((mo + flat) * 10000n) / (10000n - bps);
+  while (outOf(est + 1n) <= mo) est += 1n;
+  while (est > 0n && outOf(est) > mo) est -= 1n;
+  return est;
+}
+
 class RoundContext {
   constructor(state, config, { timestamp, lclSeqNo, connected }) {
     this.state = state;
@@ -322,6 +427,158 @@ class RoundContext {
     const p = this.state.peers[peer];
     if (p && p.cluster) return this.mailboxPush(p.cluster.account, msg);
     this.outputs.push({ peer, msg });
+  }
+
+  // ---- Multi-asset & dual-ledger helpers ---------------------------------------------------
+
+  catalog() {
+    if (!this._catalog) this._catalog = assetCatalog(this.config);
+    return this._catalog;
+  }
+  baseAsset() { return String(this.config.assetCode || 'XAH'); }
+  baseLedger() { return this.baseAsset() === 'XRP' ? 'xrpl' : 'xahau'; }
+  peerAsset(p) {
+    const cat = this.catalog();
+    return (p && p.asset && cat[p.asset]) ? p.asset : this.baseAsset();
+  }
+  peerAssetSpec(p) {
+    const cat = this.catalog();
+    return cat[this.peerAsset(p)] || cat[this.baseAsset()];
+  }
+  isPeerFlat(p) {
+    if (!p) return true;
+    return toSigned(p.balance) === 0n && toBig(p.held) === 0n && !p.pendingPayout && Object.keys(p.inflight || {}).length === 0 && this.lpShares(p) === 0n;
+  }
+  ledgerState(ledger) {
+    const { state } = this;
+    if (!state.ledgers) {
+      state.ledgers = {
+        xahau: { balance: state.treasury.masterBalance || '0', ledgerIndex: state.treasury.ledgerIndex || 0, accountReserve: state.treasury.accountReserve || null, ious: {} },
+        xrpl: { balance: '0', ledgerIndex: 0, accountReserve: null, ious: {} },
+      };
+    }
+    const key = ledger === 'xrpl' ? 'xrpl' : 'xahau';
+    if (!state.ledgers[key]) state.ledgers[key] = { balance: '0', ledgerIndex: 0, accountReserve: null, ious: {} };
+    if (!state.ledgers[key].ious) state.ledgers[key].ious = {};
+    return state.ledgers[key];
+  }
+  ledgerAccount(ledger) {
+    return ledger === 'xrpl' ? (this.config.xrplAddress || null) : (this.config.masterAddress || null);
+  }
+  // Which ledger and native asset a channel to neighbour `p` uses: XRPL when both sides publish
+  // an XRPL multisig vault and this cluster prefers XRPL (or is XRP-native / peer uses XRP),
+  // otherwise Xahau.
+  neighbourLink(p) {
+    const c = p && p.cluster;
+    const bothXrpl = !!(this.config.xrplAddress && c && c.xrpl);
+    const useXrpl = bothXrpl && (
+      this.config.preferClusterLedger === 'xrpl'
+      || (this.config.preferClusterLedger !== 'xahau' && (this.baseAsset() === 'XRP' || (p && p.asset === 'XRP')))
+    );
+    if (useXrpl) {
+      return { ledger: 'xrpl', asset: 'XRP', sourceAccount: this.config.xrplAddress, destAccount: c.xrpl };
+    }
+    return { ledger: 'xahau', asset: 'XAH', sourceAccount: this.config.masterAddress, destAccount: c ? c.account : null };
+  }
+  resolveRate(assetId) {
+    const base = this.baseAsset();
+    if (assetId === base) return { rate: RATE_SCALE, source: 'base', lcl: this.lcl };
+    const live = this.state.rates && this.state.rates[assetId];
+    const maxAge = Number(this.config.rateMaxAgeRounds);
+    if (live && live.rate) {
+      const age = this.lcl - (live.lcl || 0);
+      if (!(maxAge > 0) || age <= maxAge) {
+        try { return { rate: toPosBig(live.rate), source: 'voted', lcl: live.lcl }; } catch (e) { /* ignore invalid */ }
+      }
+      // A live rate was voted earlier and is now stale: refuse rather than silently reverting to config.
+      if (maxAge > 0) return null;
+    }
+    const cfgRates = this.config.fxRates;
+    if (cfgRates && cfgRates[assetId] !== undefined && cfgRates[assetId] !== null) {
+      try { return { rate: toPosBig(cfgRates[assetId]), source: 'config', lcl: this.lcl }; } catch (e) { /* ignore */ }
+    }
+    return null;
+  }
+  assetReserveFloor(assetId, winding) {
+    const spec = this.catalog()[assetId];
+    if (!spec) return 0n;
+    if (spec.kind === 'iou') return toBig(spec.reserve || '0');
+    if (spec.ledger === 'xahau') return this.reserveFloor(winding);
+    let floor = winding ? bigMin(toBig(spec.reserve || this.config.xrplReserveDrops || '12000000'), toBig(this.config.lastWillReserveDrops)) : toBig(spec.reserve || this.config.xrplReserveDrops || '12000000');
+    const ls = this.ledgerState('xrpl');
+    if (ls.accountReserve) {
+      const seen = toBig(ls.accountReserve);
+      if (seen > floor) floor = seen;
+    }
+    return floor;
+  }
+  assetLiabilities(assetId) {
+    const base = this.baseAsset();
+    let sum = 0n;
+    for (const p of Object.values(this.state.peers)) {
+      if (this.peerAsset(p) !== assetId) continue;
+      const b = toSigned(p.balance);
+      sum += (b > 0n ? b : 0n) + toBig(p.held);
+    }
+    for (const pend of Object.values(this.state.pending)) {
+      const toA = pend.toAsset || base;
+      const fromA = pend.fromAsset || base;
+      if (!pend.cluster && toA === assetId && fromA !== assetId) sum += toBig(pend.outAmount);
+    }
+    for (const po of Object.values(this.state.payouts)) {
+      if (!po.bequest && (po.asset || base) === assetId) sum += toBig(po.amount);
+    }
+    return sum;
+  }
+  freeAssetInventory(assetId) {
+    const spec = this.catalog()[assetId];
+    if (!spec) return 0n;
+    const ls = this.ledgerState(spec.ledger);
+    if (spec.kind === 'iou') {
+      const bal = toBig((ls.ious && ls.ious[assetId]) || '0');
+      return bal - this.assetReserveFloor(assetId, false) - this.assetLiabilities(assetId);
+    }
+    let assets = spec.ledger === 'xahau' ? toBig(this.state.treasury.masterBalance) : toBig(ls.balance || '0');
+    for (const ch of Object.values(this.state.channels)) {
+      if ((ch.ledger || 'xahau') !== spec.ledger) continue;
+      const un = toBig(ch.lastClaimAmount) - toBig(ch.ledgerBalance);
+      if (un > 0n) assets += un;
+    }
+    for (const oc of Object.values(this.state.outChannels || {})) {
+      if ((oc.ledger || 'xahau') !== spec.ledger) continue;
+      const rem = toBig(oc.amount) - toBig(oc.claimed);
+      if (rem > 0n) assets += rem;
+    }
+    return assets - this.assetReserveFloor(assetId, false) - this.assetLiabilities(assetId);
+  }
+  availableForLedgerNative(ledger, winding) {
+    const assetId = ledger === 'xrpl' ? 'XRP' : 'XAH';
+    const bal = ledger === 'xahau' ? toBig(this.state.treasury.masterBalance) : toBig(this.ledgerState('xrpl').balance || '0');
+    let avail = bal - this.assetReserveFloor(assetId, winding);
+    for (const po of Object.values(this.state.payouts)) {
+      if (po.bequest === 'evr' || po.channel) continue;
+      const poLedger = po.ledger || 'xahau';
+      const poAsset = po.asset || this.baseAsset();
+      const spec = this.catalog()[poAsset];
+      if (poLedger === ledger && (!spec || spec.kind === 'native')) avail -= toBig(po.amount);
+    }
+    for (const p of Object.values(this.state.peers)) {
+      if (p.outChannelPending && (p.outChannelPending.ledger || 'xahau') === ledger) avail -= toBig(p.outChannelPending.amount);
+    }
+    for (const oc of Object.values(this.state.outChannels || {})) {
+      if (oc.fundPending && (oc.ledger || 'xahau') === ledger) avail -= toBig(oc.fundPending.amount);
+    }
+    return avail;
+  }
+  availableForIou(assetId) {
+    const spec = this.catalog()[assetId];
+    if (!spec || spec.kind !== 'iou') return 0n;
+    const ls = this.ledgerState(spec.ledger);
+    let avail = toBig((ls.ious && ls.ious[assetId]) || '0') - toBig(spec.reserve || '0');
+    for (const po of Object.values(this.state.payouts)) {
+      if (!po.bequest && po.asset === assetId) avail -= toBig(po.amount);
+    }
+    return avail;
   }
 
   // ---- Peering: the link between two contracts (docs/peering.md) --------------------------
@@ -413,7 +670,7 @@ class RoundContext {
     const p = ensurePeer(state, key, this.lcl, this.config);
     if (!p.cluster) {
       p.cluster = {
-        account, pub: domain.pub, endpoints: domain.endpoints, inSeq: 0, lastSeenLcl: 0, mailboxRound: 0,
+        account, pub: domain.pub, endpoints: domain.endpoints, xrpl: domain.xrpl || null, inSeq: 0, lastSeenLcl: 0, mailboxRound: 0,
         // Our money there, by our own book (docs/peering.md, "Two books"): free (`balance`, as
         // the neighbour will see it once it has taken what we sent, counting only the claims it
         // acknowledged), in flight (`held`), earned by it over the whole peering (`spent`),
@@ -426,8 +683,11 @@ class RoundContext {
         verifiedPayouts: {}, // txHash -> delivered drops verified on-ledger
         reported: null, wantChannel: 0, since: this.lcl, domainLcl: this.lcl,
       };
-      this.note(`neighbour ${account}: cluster ${key.slice(0, 10)}… at ${domain.endpoints.join(', ')}`);
-    } else { p.cluster.endpoints = domain.endpoints; p.cluster.pub = domain.pub; p.cluster.domainLcl = this.lcl; }
+      this.note(`neighbour ${account}: cluster ${key.slice(0, 10)}… at ${domain.endpoints.join(', ')}${domain.xrpl ? ` (xrpl ${domain.xrpl})` : ''}`);
+    } else {
+      p.cluster.endpoints = domain.endpoints; p.cluster.pub = domain.pub; p.cluster.domainLcl = this.lcl;
+      if (domain.xrpl !== undefined) p.cluster.xrpl = domain.xrpl || null;
+    }
     p.payoutAddress = account; p.payoutTag = null; // its home is its account
     state.neighbours[account] = key;
     // Its mailbox here exists from now on, empty, so that its head can be signed and its nodes
@@ -483,7 +743,7 @@ class RoundContext {
   // B may announce C to A only while B keeps an open channel to C, and A believes it only as far
   // as the ledger shows every channel along the path open and funded: a route exists exactly where
   // money already does.
-  askRouteChannel(chId) {
+  askRouteChannel(chId, ledger = 'xahau') {
     const { state } = this;
     const id = String(chId || '').toUpperCase();
     if (!HEX64_RE.test(id)) return false;
@@ -493,7 +753,7 @@ class RoundContext {
     if (this.lcl - (state.routeChannelAsked[id] || -1e9) < ROUTE_CHANNEL_ASK_ROUNDS) return false;
     if (Object.keys(state.routeChannelsWanted).length >= 100) return false;
     state.routeChannelAsked[id] = this.lcl;
-    state.routeChannelsWanted[id] = this.lcl;
+    state.routeChannelsWanted[id] = ledger === 'xrpl' ? { lcl: this.lcl, ledger: 'xrpl' } : this.lcl;
     return true;
   }
   isRouteVerified(neighbourAccount, r) {
@@ -508,9 +768,19 @@ class RoundContext {
       const expectedSrc = chain[i + 1];
       const expectedDst = chain[i + 2];
       const chId = r.channels[i];
+      const hopLedger = (Array.isArray(r.ledgers) && r.ledgers[i] === 'xrpl') ? 'xrpl' : 'xahau';
       const rc = (state.routeChannels && state.routeChannels[chId]) || (expectedSrc === config.masterAddress && state.outChannels && state.outChannels[chId]);
       if (!rc || rc.missing) return false;
-      if (rc.account !== expectedSrc || rc.destination !== expectedDst) return false;
+      if (hopLedger === 'xrpl') {
+        if ((rc.ledger || 'xahau') !== 'xrpl') return false;
+        if (!XRPL_ADDR_RE.test(rc.account || '') || !XRPL_ADDR_RE.test(rc.destination || '')) return false;
+        const srcKnown = expectedSrc === config.masterAddress ? config.xrplAddress : (state.neighbours[expectedSrc] && state.peers[state.neighbours[expectedSrc]] && state.peers[state.neighbours[expectedSrc]].cluster && state.peers[state.neighbours[expectedSrc]].cluster.xrpl);
+        const dstKnown = expectedDst === config.masterAddress ? config.xrplAddress : (state.neighbours[expectedDst] && state.peers[state.neighbours[expectedDst]] && state.peers[state.neighbours[expectedDst]].cluster && state.peers[state.neighbours[expectedDst]].cluster.xrpl);
+        if (srcKnown && rc.account !== srcKnown) return false;
+        if (dstKnown && rc.destination !== dstKnown) return false;
+      } else {
+        if (rc.account !== expectedSrc || rc.destination !== expectedDst) return false;
+      }
       if (rc.expiration && rc.expiration <= this.ts) return false;
       try { if (toBig(rc.amount) <= toBig(rc.balance || '0')) return false; } catch (e) { return false; }
     }
@@ -520,7 +790,7 @@ class RoundContext {
     const { state, config } = this;
     if (!config.masterAddress || config.maxRouteHops <= 1) return [];
     if (state.lastWill || (state.succession && state.succession.phase !== 'announced')) return [];
-    const best = new Map(); // target -> { target, path, channels }
+    const best = new Map(); // target -> { target, path, channels, ledgers? }
     const consider = (cand) => {
       const prev = best.get(cand.target);
       if (!prev || cand.path.length < prev.path.length || (cand.path.length === prev.path.length && cand.path.join(',') < prev.path.join(','))) {
@@ -535,14 +805,24 @@ class RoundContext {
       if (nc.successor && nc.successor.phase !== 'announced') continue;
       const oc = this.channelTo(k);
       if (!oc || toBig(oc.amount) <= toBig(oc.balance || '0')) continue;
+      const ocLedger = oc.ledger === 'xrpl' ? 'xrpl' : 'xahau';
       // 1 hop beyond us: our own open channel to `acc`.
-      consider({ target: acc, path: [acc], channels: [oc.id] });
+      consider(ocLedger === 'xrpl'
+        ? { target: acc, path: [acc], channels: [oc.id], ledgers: ['xrpl'] }
+        : { target: acc, path: [acc], channels: [oc.id] });
       // Transitive verified routes through `acc` (still within maxRouteHops when readerAccount adds 1 hop).
       for (const r of nc.announcedRoutes || []) {
         if (1 + r.path.length > config.maxRouteHops - 1) continue;
         if (r.target === readerAccount || r.path.includes(readerAccount) || r.path.includes(config.masterAddress)) continue;
         if (!this.isRouteVerified(acc, r)) continue;
-        consider({ target: r.target, path: [acc, ...r.path], channels: [oc.id, ...r.channels] });
+        const subLedgers = Array.isArray(r.ledgers) && r.ledgers.length === r.path.length ? r.ledgers : r.path.map(() => 'xahau');
+        const ledgers = [ocLedger, ...subLedgers];
+        consider({
+          target: r.target,
+          path: [acc, ...r.path],
+          channels: [oc.id, ...r.channels],
+          ...(ledgers.some((l) => l !== 'xahau') ? { ledgers } : {}),
+        });
       }
     }
     return [...best.values()].sort((a, b) => (a.target < b.target ? -1 : 1)).slice(0, MAX_ANNOUNCED_ROUTES);
@@ -607,9 +887,11 @@ class RoundContext {
     const { state } = this;
     const key = state.thresholdKey;
     const p = state.peers[peer];
-    if (!key || !p || !p.outChannel) return null;
+    if (!key || !p || !p.outChannel || !p.cluster) return null;
     const oc = state.outChannels[p.outChannel];
-    return oc && oc.publicKey === key.pub && !oc.expiration && oc.destination === p.cluster.account ? oc : null;
+    if (!oc || oc.publicKey !== key.pub || oc.expiration) return null;
+    const link = this.neighbourLink(p);
+    return (oc.ledger || 'xahau') === link.ledger && oc.destination === link.destAccount ? oc : null;
   }
 
   // Another cluster's hello: an account whose Domain to read, so that we start reading its
@@ -659,10 +941,14 @@ class RoundContext {
         if (!channels.every((id) => HEX64_RE.test(id))) continue;
         const chain = [config.masterAddress, account, ...r.path];
         if (new Set(chain).size !== chain.length) continue;
-        announced.push({ target: r.target, path: r.path.slice(), channels });
-        for (const chId of channels) {
+        const ledgers = Array.isArray(r.ledgers) && r.ledgers.length === r.path.length && r.ledgers.every((l) => l === 'xahau' || l === 'xrpl') && r.ledgers.some((l) => l !== 'xahau')
+          ? r.ledgers.slice() : null;
+        announced.push({ target: r.target, path: r.path.slice(), channels, ...(ledgers ? { ledgers } : {}) });
+        for (let i = 0; i < channels.length; i++) {
+          const chId = channels[i];
+          const chLedger = ledgers ? ledgers[i] : 'xahau';
           const cached = state.routeChannels && state.routeChannels[chId];
-          if (!cached || this.lcl - (cached.lcl || 0) >= ROUTE_CHANNEL_REFRESH_ROUNDS) this.askRouteChannel(chId);
+          if (!cached || this.lcl - (cached.lcl || 0) >= ROUTE_CHANNEL_REFRESH_ROUNDS) this.askRouteChannel(chId, chLedger);
         }
       }
     }
@@ -867,7 +1153,7 @@ class RoundContext {
   // batch of messages (the claim precedes the packet; the neighbour takes them in order). The
   // cap bounds what it holds of ours unearned by our own count of what we signed and what it
   // earned — never by its word — which is the most its lie can cost.
-  forwardToCluster(hop, outId, outAmount, prepareBuf, rej) {
+  forwardToCluster(hop, outId, outAmount, prepareBuf, rej, sizing = null) {
     const { state, config } = this;
     const p = state.peers[hop];
     const c = p.cluster;
@@ -881,10 +1167,19 @@ class RoundContext {
     if (usable < outAmount) {
       const oc = this.channelTo(hop);
       if (!oc) { c.wantChannel = this.lcl; return rej('T04', 'no float at the neighbour yet: a channel to it is being opened'); }
+      const cap = toBig(config.neighbourBalanceCapDrops);
+      const maxSingleOut = cap + (usable > 0n ? usable : 0n);
+      // Instant RFC-27 F08 path-MTU feedback when a single packet structurally exceeds the
+      // neighbour balance cap (even at zero held), so STREAM locks onto the exact cap in 1 RTT.
+      if (outAmount > maxSingleOut) {
+        const maxIn = sizing && typeof sizing.maxInputForOut === 'function' ? sizing.maxInputForOut(maxSingleOut) : maxSingleOut;
+        const recIn = sizing && sizing.inAmount !== undefined ? sizing.inAmount : outAmount;
+        return rej('F08', `packet exceeds neighbour balance cap (${cap})`, amountTooLargeData(recIn, maxIn));
+      }
       const shortfall = outAmount - (usable > 0n ? usable : 0n);
       const unclaimed = toBig(oc.amount) - toBig(oc.claimed);
       if (unclaimed < shortfall) { c.wantFund = this.lcl; return rej('T04', 'the float at the neighbour is being topped up'); }
-      if (this.unearnedAt(c) + shortfall > toBig(config.neighbourBalanceCapDrops)) return rej('T04', 'the cap on what the neighbour may hold of ours is reached');
+      if (this.unearnedAt(c) + shortfall > cap) return rej('T04', 'the cap on what the neighbour may hold of ours is reached');
       const total = str(toBig(oc.claimed) + shortfall);
       oc.claimed = total; oc.lastClaimLcl = this.lcl;
       at.claimed = str(toBig(at.claimed) + shortfall);
@@ -892,7 +1187,20 @@ class RoundContext {
     }
     at.balance = sstr(toSigned(at.balance) - outAmount);
     at.held = str(toBig(at.held) + outAmount);
-    if (claim) this.mailboxPush(account, { t: 'claim', ch: claim.channel, amt: claim.amount }, { claim, req: true });
+    if (claim) {
+      // Coalesce cumulative claims within the same consensus round: an unsigned claim entry
+      // pushed earlier this round already precedes all packets from this round, so raising its
+      // cumulative amount avoids redundant FROST signing batches and halves mailbox overhead.
+      const coalesced = this.pageEntries(account).find(
+        (e) => !e.sig && e.lcl === this.lcl && e.claim && e.claim.channel === claim.channel && e.m && e.m.t === 'claim',
+      );
+      if (coalesced) {
+        coalesced.claim.amount = claim.amount;
+        coalesced.m.amt = claim.amount;
+      } else {
+        this.mailboxPush(account, { t: 'claim', ch: claim.channel, amt: claim.amount }, { claim, req: true });
+      }
+    }
     this.mailboxPush(account, codec.ilpOut(outId, prepareBuf), { amt: outAmount, req: true });
     return true;
   }
@@ -971,9 +1279,12 @@ class RoundContext {
       // Transit channels this neighbour announced: re-verify periodically on the ledger so a closed
       // or drained channel drops the route promptly.
       for (const r of c.announcedRoutes || []) {
-        for (const chId of r.channels || []) {
+        const chs = r.channels || [];
+        for (let i = 0; i < chs.length; i++) {
+          const chId = chs[i];
+          const chLedger = Array.isArray(r.ledgers) && r.ledgers[i] === 'xrpl' ? 'xrpl' : 'xahau';
           const cached = state.routeChannels && state.routeChannels[chId];
-          if (!cached || this.lcl - (cached.lcl || 0) >= ROUTE_CHANNEL_REFRESH_ROUNDS) this.askRouteChannel(chId);
+          if (!cached || this.lcl - (cached.lcl || 0) >= ROUTE_CHANNEL_REFRESH_ROUNDS) this.askRouteChannel(chId, chLedger);
         }
       }
       // Its page here: every entry not yet signed, and the head — round, how far we have taken
@@ -1021,12 +1332,13 @@ class RoundContext {
         }
       }
     }
-    // Our own Domain: the key we sign with and our nodes' endpoints (as many as fit the field),
-    // for other clusters to find us.
+    // Our own Domain: the key we sign with, our nodes' endpoints (as many as fit the field),
+    // and optionally our secondary XRPL vault address, for other clusters to find us.
     if (key && Array.isArray(state.endpoints) && state.endpoints.length && config.masterAddress && room()) {
+      const domainOpts = config.xrplAddress ? { xrplAddress: config.xrplAddress } : null;
       let endpoints = state.endpoints.slice();
-      let want = claims.formatEverlinkDomain(key.pub, endpoints);
-      while (Buffer.byteLength(want) > 256 && endpoints.length > 1) { endpoints = endpoints.slice(0, -1); want = claims.formatEverlinkDomain(key.pub, endpoints); }
+      let want = claims.formatEverlinkDomain(key.pub, endpoints, domainOpts);
+      while (Buffer.byteLength(want) > 256 && endpoints.length > 1) { endpoints = endpoints.slice(0, -1); want = claims.formatEverlinkDomain(key.pub, endpoints, domainOpts); }
       const t = state.treasury;
       // Submitted and not yet on the ledger: wait a long while. Reported failed at submission
       // (a ledger node refusing for a moment, as happens): try again soon — the AccountSet is
@@ -1047,9 +1359,71 @@ class RoundContext {
     if (!facts) return;
     const { state } = this;
     const t = state.treasury;
-    if (facts.ledgerIndex !== undefined) t.ledgerIndex = facts.ledgerIndex;
-    if (facts.masterBalance !== undefined) t.masterBalance = str(facts.masterBalance);
+    if (facts.ledgerIndex !== undefined) { t.ledgerIndex = facts.ledgerIndex; this.ledgerState('xahau').ledgerIndex = facts.ledgerIndex; }
+    if (facts.masterBalance !== undefined) { t.masterBalance = str(facts.masterBalance); this.ledgerState('xahau').balance = t.masterBalance; }
     if (facts.evrBalance !== undefined) { t.evrBalance = String(facts.evrBalance); t.evrSpentSinceFact = 0; }
+    // Secondary XRPL vault observation (when cross-ledger XRPL settlement is enabled).
+    if (facts.xrpl && typeof facts.xrpl === 'object') {
+      const xl = this.ledgerState('xrpl');
+      if (facts.xrpl.ledgerIndex !== undefined) xl.ledgerIndex = facts.xrpl.ledgerIndex;
+      if (facts.xrpl.masterBalance !== undefined) { try { xl.balance = str(facts.xrpl.masterBalance); } catch (e) { /* ignore */ } }
+      if (facts.xrpl.accountReserve !== undefined && facts.xrpl.accountReserve !== null) { try { xl.accountReserve = str(facts.xrpl.accountReserve); } catch (e) { /* ignore */ } }
+    }
+    // Observed issued-currency (IOU) trustline balances per ledger, keyed by catalog assetId.
+    if (facts.ious && typeof facts.ious === 'object') {
+      const cat = this.catalog();
+      for (const ldg of ['xahau', 'xrpl']) {
+        const map = facts.ious[ldg];
+        if (!map || typeof map !== 'object') continue;
+        const ls = this.ledgerState(ldg);
+        for (const [assetId, units] of Object.entries(map)) {
+          if (!cat[assetId] || cat[assetId].ledger !== ldg) continue;
+          try { ls.ious[assetId] = str(units); } catch (e) { /* ignore */ }
+        }
+      }
+    }
+    // BFT-median voted DEX FX rates (BigInt scaled by 1e12, whole base asset per whole asset).
+    if (facts.rates && typeof facts.rates === 'object') {
+      if (!state.rates) state.rates = {};
+      const cat = this.catalog();
+      for (const [assetId, rawRate] of Object.entries(facts.rates)) {
+        if (!cat[assetId] || assetId === this.baseAsset()) continue;
+        try {
+          const b = toPosBig(rawRate);
+          state.rates[assetId] = { rate: b.toString(10), lcl: this.lcl, source: 'voted' };
+        } catch (e) { /* ignore invalid rate */ }
+      }
+    }
+    // On-ledger IOU (or native) deposits carrying an `everlink/deposit` memo with a peer key.
+    if (Array.isArray(facts.deposits) || (facts.depositsScannedTo && typeof facts.depositsScannedTo === 'object')) {
+      if (!state.deposits) state.deposits = { scannedTo: { xahau: 0, xrpl: 0 }, credited: {} };
+      const dep = state.deposits;
+      const cat = this.catalog();
+      for (const d of facts.deposits || []) {
+        if (!d || !d.hash || !PEER_KEY_RE.test(String(d.peer || '')) || !cat[d.asset]) continue;
+        const ldg = d.ledger === 'xrpl' ? 'xrpl' : 'xahau';
+        const dedupeKey = `${ldg}:${d.hash}`;
+        if (dep.credited[dedupeKey]) continue;
+        let amount;
+        try { amount = toBig(d.amount); } catch (e) { continue; }
+        if (amount <= 0n) continue;
+        const p = ensurePeer(state, d.peer, this.lcl, this.config);
+        if (!p.asset && this.isPeerFlat(p)) p.asset = d.asset;
+        if (this.peerAsset(p) !== d.asset) {
+          this.note(`deposit ${dedupeKey}: ignored (${d.asset} does not match peer ${d.peer.slice(0, 10)} asset ${this.peerAsset(p)})`);
+          continue;
+        }
+        p.balance = sstr(toSigned(p.balance) + amount);
+        dep.credited[dedupeKey] = { peer: d.peer, asset: d.asset, ledger: ldg, amount: str(amount), lcl: this.lcl };
+        this.note(`deposit ${d.asset} (${ldg}): +${amount} for ${d.peer.slice(0, 10)} (${d.hash})`);
+        this.out(d.peer, { t: 'deposit_ack', asset: d.asset, ledger: ldg, amt: str(amount), tx: d.hash, balance: p.balance });
+      }
+      if (facts.depositsScannedTo && typeof facts.depositsScannedTo === 'object') {
+        for (const ldg of ['xahau', 'xrpl']) {
+          if (Number(facts.depositsScannedTo[ldg]) > (dep.scannedTo[ldg] || 0)) dep.scannedTo[ldg] = Number(facts.depositsScannedTo[ldg]);
+        }
+      }
+    }
     // The cluster's own hosting: until when the signer quorum's leases are paid (null = unknown
     // this round; the last known value is kept, so an unknown never changes the wind-down state).
     if (facts.lease && typeof facts.lease.deadlineMs === 'number') t.lease = facts.lease;
@@ -1065,7 +1439,7 @@ class RoundContext {
       state.thresholdKey = { pub: tk.pub, epoch: tk.epoch, members: tk.members.slice(), threshold: tk.threshold };
       this.note(`threshold key: epoch ${tk.epoch}, ${tk.threshold} of ${tk.members.length} nodes, ${tk.pub.slice(0, 14)}…`);
     }
-    if (facts.accountReserve !== undefined && facts.accountReserve !== null) { try { t.accountReserve = str(facts.accountReserve); } catch (e) { /* not a number: ignored */ } }
+    if (facts.accountReserve !== undefined && facts.accountReserve !== null) { try { t.accountReserve = str(facts.accountReserve); this.ledgerState('xahau').accountReserve = t.accountReserve; } catch (e) { /* not a number: ignored */ } }
 
     // Payouts (and redemptions, closes) whose submission was never recorded — the process died
     // between submitting and saving, or the submission was reported failed: the bridge looked
@@ -1098,6 +1472,13 @@ class RoundContext {
       }
     }
     if (facts.leaseNote !== undefined) t.leaseNote = facts.leaseNote || null;
+    if (facts.quorum && typeof facts.quorum === 'object') {
+      const wasTrusted = !t.quorum || t.quorum.trusted !== false;
+      t.quorum = facts.quorum;
+      if (facts.quorum.trusted === false && wasTrusted) {
+        this.note(`quorum trust warning: ${(facts.quorum.issues || ['untrusted quorum']).join('; ')}`);
+      }
+    }
 
     // Balances handed over by the predecessor cluster: a Payment from its account carrying a
     // peer's key credits that key here, once per transaction hash, whoever's fact carried it.
@@ -1142,6 +1523,7 @@ class RoundContext {
         } else if (rc.account && rc.destination) {
           state.routeChannels[id] = {
             id, account: rc.account, destination: rc.destination,
+            ledger: rc.ledger === 'xrpl' ? 'xrpl' : 'xahau',
             amount: str(rc.amount || '0'), balance: str(rc.balance || '0'),
             settleDelay: rc.settleDelay || 0, expiration: rc.expiration || null,
             lcl: this.lcl,
@@ -1190,20 +1572,28 @@ class RoundContext {
     if (facts.ownDomain !== undefined) { state.ownDomain = facts.ownDomain; if (state.treasury.domainPending && state.ownDomain === state.treasury.domainPending.domain) state.treasury.domainPending = null; }
 
     // Channels paying into the connector — and, since the channel fact lists every channel of
-    // the account, the ones paying out of it (ours: the account is their source).
+    // our account(s) on Xahau and XRPL, the ones paying out of them (ours: source === our vault).
     const seen = new Set();
     const seenOut = new Set();
     for (const c of facts.channels || []) {
-      if (this.config.masterAddress && c.account === this.config.masterAddress) { seenOut.add(c.id); this.applyOutChannelFact(c); continue; }
+      const chLedger = c.ledger === 'xrpl' ? 'xrpl' : 'xahau';
+      const ownAccount = this.ledgerAccount(chLedger);
+      if (ownAccount && c.account === ownAccount) { seenOut.add(c.id); this.applyOutChannelFact(c); continue; }
       seen.add(c.id);
       if (/^ED/i.test(String(c.publicKey || '')) && c.account) {
-        const nk = state.neighbours[c.account];
-        const np = nk && state.peers[nk];
-        if (np && np.cluster) {
+        let matchedPeer = null;
+        if (chLedger === 'xrpl') {
+          const matchKey = Object.values(state.neighbours || {}).find((k) => state.peers[k] && state.peers[k].cluster && state.peers[k].cluster.xrpl === c.account);
+          matchedPeer = matchKey ? state.peers[matchKey] : null;
+        } else {
+          const nk = state.neighbours[c.account];
+          matchedPeer = nk && state.peers[nk];
+        }
+        if (matchedPeer && matchedPeer.cluster) {
           // A neighbour's channel under a key that is not the one we know it by: it may sign
           // with a new key now (a node replaced), and its Domain will say so.
-          if (String(c.publicKey).toUpperCase() !== String(np.cluster.pub).toUpperCase() && this.askDomain(c.account)) this.note(`neighbour ${c.account}: a channel of its under another key; reading its Domain again`);
-        } else if (!(state.domainChecked && this.lcl - (state.domainChecked[c.account] || -1e9) < DOMAIN_CHECKED_ROUNDS)) {
+          if (String(c.publicKey).toUpperCase() !== String(matchedPeer.cluster.pub).toUpperCase() && this.askDomain(matchedPeer.cluster.account)) this.note(`neighbour ${matchedPeer.cluster.account}: a channel of its under another key; reading its Domain again`);
+        } else if (chLedger === 'xahau' && !(state.domainChecked && this.lcl - (state.domainChecked[c.account] || -1e9) < DOMAIN_CHECKED_ROUNDS)) {
           // A channel under an ed25519 key from an account we do not know: perhaps another
           // cluster's (its Domain says). Asked once, and again after a long while.
           this.askDomain(c.account);
@@ -1212,6 +1602,8 @@ class RoundContext {
       const ch = state.channels[c.id] || {
         peer: null, lastClaimAmount: '0', lastClaimSig: null, redeemPending: null,
       };
+      ch.ledger = chLedger;
+      ch.asset = chLedger === 'xrpl' ? 'XRP' : 'XAH';
       ch.owner = c.account;
       ch.publicKey = c.publicKey;
       ch.fundedAmount = str(c.amount);        // total ever funded
@@ -1234,18 +1626,24 @@ class RoundContext {
       }
       state.channels[c.id] = ch;
     }
-    if (facts.channelsComplete) {
+    const xahauComplete = !!facts.channelsComplete;
+    const xrplComplete = !!(facts.xrplChannelsComplete || (facts.channelsComplete && facts.xrpl !== undefined));
+    if (xahauComplete || xrplComplete) {
       for (const id of Object.keys(state.channels)) {
+        const ch = state.channels[id];
+        const chLedger = ch.ledger || 'xahau';
+        if ((chLedger === 'xrpl' && !xrplComplete) || (chLedger === 'xahau' && !xahauComplete)) continue;
         if (!seen.has(id)) {
-          const ch = state.channels[id];
           const lost = toBig(ch.lastClaimAmount) - toBig(ch.ledgerBalance);
           if (lost > 0n) this.note(`channel ${id} closed with ${lost} drops of claims unredeemed`);
           delete state.channels[id];
         }
       }
       for (const id of Object.keys(state.outChannels || {})) {
-        if (seenOut.has(id)) continue;
         const oc = state.outChannels[id];
+        const ocLedger = oc.ledger || 'xahau';
+        if ((ocLedger === 'xrpl' && !xrplComplete) || (ocLedger === 'xahau' && !xahauComplete)) continue;
+        if (seenOut.has(id)) continue;
         const unredeemed = toBig(oc.claimed) - toBig(oc.balance);
         this.note(`out channel ${id} to ${oc.destination} is gone: ${str(toBig(oc.amount) - toBig(oc.claimed))} drops returned${unredeemed > 0n ? `, ${unredeemed} drops of the peer's claims never redeemed` : ''}`);
         const p = oc.peer && state.peers[oc.peer];
@@ -1369,11 +1767,26 @@ class RoundContext {
   }
 
   // What a multisigned transaction really costs: everpocket submits with the base fee times
-  // the number of signers plus two. The signer count comes from the lease fact.
+  // the number of signers plus two. The signer count comes from the lease fact or threshold key.
   txFee() {
     const lease = this.state.treasury.lease;
-    const signers = lease && Number(lease.signerCount) > 0 ? Number(lease.signerCount) : (lease && Number(lease.signers) > 0 ? Number(lease.signers) : DEFAULT_SIGNERS);
+    const tk = this.state.thresholdKey;
+    const signers = lease && Number(lease.signerCount) > 0 ? Number(lease.signerCount)
+      : (lease && Number(lease.signers) > 0 ? Number(lease.signers)
+        : (tk && Array.isArray(tk.members) && tk.members.length > 0 ? tk.members.length : DEFAULT_SIGNERS));
     return toBig(this.config.baseFeeDrops) * BigInt(signers + 2);
+  }
+
+  quorumUntrustedReason() {
+    if (!this.config.enforceQuorumTrust) return null;
+    const q = this.state.treasury.quorum;
+    if (q && q.trusted === false) {
+      return `quorum trust check failed: ${(q.issues || ['untrusted quorum']).join('; ')}`;
+    }
+    if (this.config.minQuorum && this.state.thresholdKey && this.state.thresholdKey.threshold < this.config.minQuorum) {
+      return `threshold key quorum ${this.state.thresholdKey.threshold} below minQuorum ${this.config.minQuorum}`;
+    }
+    return null;
   }
 
   // What must stay in the account: the operating reserve normally; while winding down or
@@ -1390,6 +1803,8 @@ class RoundContext {
     const msg = { t: 'payout', amt: po.amount, ...fields };
     if (po.lastWill) msg.lastWill = true;
     if (po.inherit) { msg.inherit = true; msg.to = po.destination; }
+    if (po.asset && po.asset !== this.baseAsset()) msg.asset = po.asset;
+    if (po.ledger === 'xrpl') msg.ledger = 'xrpl';
     return msg;
   }
 
@@ -1537,10 +1952,11 @@ class RoundContext {
     const reply = (buf) => this.out(peer, codec.ilpOut(id, buf));
     const rej = (code, message, data) => { state.stats.rejects += 1; reply(ilp.reject(code, message, me, data)); };
 
-    // ILDCP: "who am I?" — free and answered from config.
+    // ILDCP: "who am I?" — free and answered with the peer's active asset (defaults to connector base asset).
     if (ilp.isIldcpRequest(prepare)) {
+      const spec = this.peerAssetSpec(state.peers[peer]);
       return reply(ilp.ildcpResponse({
-        clientAddress: peerAddress(config, peer), assetCode: config.assetCode, assetScale: config.assetScale,
+        clientAddress: peerAddress(config, peer), assetCode: spec.code, assetScale: spec.scale,
       }));
     }
 
@@ -1657,8 +2073,63 @@ class RoundContext {
       if (shortfall > 0n) this._creditUsed += shortfall;
     }
 
-    const fee = amount > 0n ? bpsOf(amount, config.feeBps) + toBig(config.feeFlat) : 0n;
-    const outAmount = amount > fee ? amount - fee : 0n;
+    const fromAsset = this.peerAsset(from);
+    const toPeer = state.peers[hop];
+    const toAsset = cluster ? this.neighbourLink(toPeer).asset : this.peerAsset(toPeer);
+    const cat = this.catalog();
+    const fromSpec = cat[fromAsset];
+    const toSpec = cat[toAsset];
+    if (!fromSpec || !toSpec) return rej('F02', `unsupported asset route ${fromAsset} -> ${toAsset}`);
+
+    let fee; let outAmount; let maxInputForOutFn;
+    if (fromAsset === toAsset) {
+      fee = amount > 0n ? bpsOf(amount, config.feeBps) + toBig(config.feeFlat) : 0n;
+      outAmount = amount > fee ? amount - fee : 0n;
+      maxInputForOutFn = (maxOut) => bigMin(maxPacket, maxInputForFee(maxOut, config.feeBps, config.feeFlat));
+    } else {
+      const fromRate = this.resolveRate(fromAsset);
+      const toRate = this.resolveRate(toAsset);
+      if (!fromRate || !toRate) return rej('T01', `missing or stale FX rate for ${fromAsset}/${toAsset}`);
+      const totalBps = (Number(config.feeBps) || 0) + (Number(config.fxSpreadBps) || 0);
+      let conv;
+      try {
+        conv = convertAmount({
+          amount,
+          fromScale: fromSpec.scale,
+          toScale: toSpec.scale,
+          fromRate: fromRate.rate,
+          toRate: toRate.rate,
+          feeBps: totalBps,
+          feeFlat: toBig(config.feeFlat),
+        });
+      } catch (e) {
+        return rej('F08', 'converted amount exceeds maximum packet size');
+      }
+      fee = conv.fee;
+      outAmount = conv.outAmount;
+      if (amount > 0n && outAmount <= 0n) return rej('F03', `amount too small after ${fromAsset}->${toAsset} conversion`);
+      maxInputForOutFn = (maxOut) => maxInputForOutput({
+        maxOut,
+        fromScale: fromSpec.scale,
+        toScale: toSpec.scale,
+        fromRate: fromRate.rate,
+        toRate: toRate.rate,
+        feeBps: totalBps,
+        feeFlat: toBig(config.feeFlat),
+        maxCap: maxPacket,
+      });
+      // Destination-asset inventory guard: never promise a local destination peer more of
+      // `toAsset` than the connector actually holds free on-ledger (excluding reserves & liabilities).
+      if (!cluster && (config.masterAddress || config.xrplAddress) && outAmount > 0n) {
+        const freeInv = this.freeAssetInventory(toAsset);
+        if (outAmount > freeInv) {
+          if (freeInv <= 0n) return rej('T04', `insufficient ${toAsset} inventory for conversion`);
+          const maxIn = maxInputForOutFn(freeInv);
+          if (maxIn > 0n) return rej('F08', `packet exceeds available ${toAsset} inventory`, amountTooLargeData(amount, maxIn));
+          return rej('T04', `insufficient ${toAsset} inventory for conversion`);
+        }
+      }
+    }
 
     const outId = nextId(state, 'n');
     const prepareBuf = ilp.encodePrepare({
@@ -1670,18 +2141,25 @@ class RoundContext {
     });
     // Towards a neighbour, the packet is paid for from our money there first; a refusal there
     // is the sender's rejection, and nothing of the sender's has moved yet.
-    if (cluster && this.forwardToCluster(hop, outId, outAmount, prepareBuf, rej) !== true) return;
+    const sizing = { inAmount: amount, maxInputForOut: maxInputForOutFn };
+    if (cluster && this.forwardToCluster(hop, outId, outAmount, prepareBuf, rej, sizing) !== true) return;
 
     // Hold the sender's funds and forward.
     from.balance = sstr(toSigned(from.balance) - amount);
     from.held = str(toBig(from.held) + amount);
     from.inflight[id] = outId;
-    state.pending[outId] = {
+    const pendRec = {
       from: peer, inId: id, to: hop,
       inAmount: str(amount), outAmount: str(outAmount),
       condition: prepare.executionCondition.toString('hex'),
       inExpiresAt, outExpiresAt, lcl: this.lcl,
     };
+    if (fromAsset !== this.baseAsset() || toAsset !== this.baseAsset()) {
+      pendRec.fromAsset = fromAsset;
+      pendRec.toAsset = toAsset;
+      pendRec.feeAmount = str(fee);
+    }
+    state.pending[outId] = pendRec;
     if (cluster) state.pending[outId].cluster = true;
     else this.out(hop, codec.ilpOut(outId, prepareBuf));
   }
@@ -1703,10 +2181,14 @@ class RoundContext {
       }
       const inAmount = toBig(pend.inAmount);
       const outAmount = toBig(pend.outAmount);
+      const fromAsset = pend.fromAsset || this.baseAsset();
+      const feeEarned = pend.feeAmount !== undefined ? toBig(pend.feeAmount) : (inAmount - outAmount);
       from.held = str(toBig(from.held) - inAmount);
       if (pend.cluster) this.settleAtCluster(outId, pend, true); // paid out of our money at the neighbour
       else to.balance = sstr(toSigned(to.balance) + outAmount);
-      state.treasury.feesAccrued = str(toBig(state.treasury.feesAccrued) + (inAmount - outAmount));
+      if (!state.treasury.assetFees) state.treasury.assetFees = {};
+      state.treasury.assetFees[fromAsset] = str(toBig(state.treasury.assetFees[fromAsset] || '0') + feeEarned);
+      if (fromAsset === this.baseAsset()) state.treasury.feesAccrued = str(toBig(state.treasury.feesAccrued) + feeEarned);
       delete from.inflight[pend.inId];
       delete state.pending[outId];
       state.stats.fulfills += 1;
@@ -1734,6 +2216,13 @@ class RoundContext {
     const ch = state.channels[channel];
     if (!ch) return ack(false, { reason: 'channel not (yet) observed on ledger' });
     if (ch.peer && ch.peer !== peer) return ack(false, { reason: 'channel is bound to another peer' });
+    const chLedger = ch.ledger === 'xrpl' ? 'xrpl' : 'xahau';
+    const chAsset = ch.asset || (chLedger === 'xrpl' ? 'XRP' : 'XAH');
+    if (!this.catalog()[chAsset]) return ack(false, { reason: `unsupported channel asset ${chAsset}` });
+    const pCheck = state.peers[peer];
+    if (pCheck && this.peerAsset(pCheck) !== chAsset && !(this.isPeerFlat(pCheck) && (!pCheck.asset || pCheck.cluster))) {
+      return ack(false, { reason: `channel asset ${chAsset} does not match peer asset ${this.peerAsset(pCheck)}` });
+    }
     const amt = toBig(amount);
     const last = toBig(ch.lastClaimAmount);
     if (amt <= last) return ack(false, { reason: 'claim amount must exceed previous claim', last: ch.lastClaimAmount });
@@ -1751,6 +2240,7 @@ class RoundContext {
 
     const credit = amt - last;
     const p = state.peers[peer];
+    if ((!p.asset || p.cluster) && this.isPeerFlat(p) && chAsset !== this.baseAsset()) p.asset = chAsset;
     if (!ch.peer) {
       ch.peer = peer;
       // The account this peer's money came from: where it goes back to if the peer never names a
@@ -1794,15 +2284,24 @@ class RoundContext {
       return;
     }
     const tag = c.destinationTag === undefined ? null : c.destinationTag;
+    const chLedger = c.ledger === 'xrpl' ? 'xrpl' : 'xahau';
+    const chAsset = chLedger === 'xrpl' ? 'XRP' : 'XAH';
     const key = state.thresholdKey && state.thresholdKey.pub;
     const pub = Object.keys(state.peers).sort().find((k) => {
       const p = state.peers[k];
       const held = p.outChannel && state.outChannels[p.outChannel];
       const replaceable = !held || held.publicKey !== key || !!held.expiration; // a channel under an old key, or closing, gives way to the new one
-      return (p.channelPayouts || p.cluster) && replaceable && p.payoutAddress === c.destination && (p.payoutTag === undefined || p.payoutTag === null ? tag === null : p.payoutTag === tag) && c.publicKey === key;
+      if (!(p.channelPayouts || p.cluster) || !replaceable || c.publicKey !== key) return false;
+      if (p.cluster) {
+        const link = this.neighbourLink(p);
+        return link.ledger === chLedger && link.destAccount === c.destination && tag === null;
+      }
+      const spec = this.peerAssetSpec(p);
+      return spec.kind === 'native' && spec.ledger === chLedger && p.payoutAddress === c.destination && (p.payoutTag === undefined || p.payoutTag === null ? tag === null : p.payoutTag === tag);
     }) || null;
     state.outChannels[c.id] = {
       id: c.id, peer: pub, destination: c.destination, tag, publicKey: c.publicKey,
+      ledger: chLedger, asset: chAsset,
       amount: str(c.amount), balance: str(c.balance || 0), claimed: str(c.balance || 0), lastClaimSig: null,
       expiration: c.expiration || null, settleDelay: c.settleDelay, openedLcl: this.lcl, lastClaimLcl: this.lcl, fundPending: null, closePending: null,
     };
@@ -1815,15 +2314,34 @@ class RoundContext {
     } else this.note(`out channel ${c.id} to ${c.destination}: nobody's; it will be closed`);
   }
 
-  // The unclaimed part of every channel of ours: the pool's, like an unredeemed claim.
+  // The unclaimed part of every channel of ours on the base ledger: the pool's, like an unredeemed claim.
   outChannelRemainder() {
+    const baseLedger = this.baseLedger();
     let sum = 0n;
-    for (const oc of Object.values(this.state.outChannels || {})) { const r = toBig(oc.amount) - toBig(oc.claimed); if (r > 0n) sum += r; }
+    for (const oc of Object.values(this.state.outChannels || {})) {
+      if ((oc.ledger || 'xahau') !== baseLedger) continue;
+      const r = toBig(oc.amount) - toBig(oc.claimed);
+      if (r > 0n) sum += r;
+    }
     return sum;
   }
 
-  handleSettleTo(peer, { address, tag, channel }) {
+  handleSettleTo(peer, { address, tag, channel, asset }) {
     const p = this.state.peers[peer];
+    if (asset !== undefined && asset !== null) {
+      const spec = this.catalog()[asset];
+      if (!spec) return this.out(peer, { t: 'err', reason: `unknown asset: ${asset}`, ref: 'settle_to' });
+      const currentAsset = this.peerAsset(p);
+      if (currentAsset !== spec.id && !this.isPeerFlat(p)) {
+        return this.out(peer, { t: 'err', reason: 'cannot change asset while balance, holds, or payouts are non-zero', ref: 'settle_to' });
+      }
+      if (channel && spec.kind === 'iou') {
+        return this.out(peer, { t: 'err', reason: 'outbound payment channels are only supported for native assets', ref: 'settle_to' });
+      }
+      p.asset = spec.id;
+    } else if (channel && this.peerAssetSpec(p).kind === 'iou') {
+      return this.out(peer, { t: 'err', reason: 'outbound payment channels are only supported for native assets', ref: 'settle_to' });
+    }
     const sameTag = (p.payoutTag === null || p.payoutTag === undefined) ? (tag === null || tag === undefined) : p.payoutTag === tag;
     if (p.payoutAddress !== address || !sameTag) {
       p.payoutFailures = 0; p.payoutBackoffUntilLcl = 0; // a new address deserves a fresh attempt; the same one does not
@@ -1832,7 +2350,9 @@ class RoundContext {
     p.payoutTag = tag;
     // Paid by claims on a channel of ours to that address (money.md): asked for each time.
     p.channelPayouts = !!channel;
-    this.out(peer, { t: 'ack', of: 'settle_to', addr: address, tag, channel: p.channelPayouts });
+    const ack = { t: 'ack', of: 'settle_to', addr: address, tag, channel: p.channelPayouts };
+    if (p.asset) ack.asset = p.asset;
+    this.out(peer, ack);
   }
 
   handleWithdraw(peer) {
@@ -1850,17 +2370,23 @@ class RoundContext {
   // provider buys in at the same price as every later one.
   poolAssets() {
     const { state } = this;
-    let a = toBig(state.treasury.masterBalance);
-    for (const ch of Object.values(state.channels)) { const un = toBig(ch.lastClaimAmount) - toBig(ch.ledgerBalance); if (un > 0n) a += un; }
+    const baseLedger = this.baseLedger();
+    let a = baseLedger === 'xahau' ? toBig(state.treasury.masterBalance) : toBig(this.ledgerState('xrpl').balance || '0');
+    for (const ch of Object.values(state.channels)) {
+      if ((ch.ledger || 'xahau') !== baseLedger) continue;
+      const un = toBig(ch.lastClaimAmount) - toBig(ch.ledgerBalance);
+      if (un > 0n) a += un;
+    }
     return a + this.outChannelRemainder() + this.atNeighbours();
   }
-  // Our money at neighbours, at our own record: what we signed for on channels to them, less
-  // what they earned, kept against our book, or paid back — free, in flight, or still to be
-  // acknowledged.
+  // Our money at neighbours, at our own record (base asset only for LP pool valuation): what we
+  // signed for on channels to them, less what they earned, kept against our book, or paid back.
   atNeighbours() {
+    const baseAsset = this.baseAsset();
     let sum = 0n;
     for (const p of Object.values(this.state.peers)) {
       if (!p.cluster || !p.cluster.at) continue;
+      if (this.neighbourLink(p).asset !== baseAsset) continue;
       const at = p.cluster.at;
       const paid = toBig(at.paidOut || '0') > toBig(at.verifiedPaidOut || '0') ? toBig(at.paidOut || '0') : toBig(at.verifiedPaidOut || '0');
       const there = toBig(at.claimed || '0') - toBig(at.spent || '0') - toBig(at.writtenDown || '0') - paid;
@@ -1897,6 +2423,8 @@ class RoundContext {
     const V = this.poolValue();
     let S = toBig(pool.totalShares);
     if (msg.deposit !== undefined) {
+      const qErr = this.quorumUntrustedReason();
+      if (qErr) return refuse(qErr, { quorum: state.treasury.quorum || null });
       const bal = toSigned(p.balance);
       const d = msg.deposit === 'all' ? bal : toBig(msg.deposit);
       if (d < toBig(config.lpMinDepositDrops)) return refuse('below the minimum deposit', { minDeposit: config.lpMinDepositDrops });
@@ -2000,12 +2528,19 @@ class RoundContext {
 
   // ---- Settlement & treasury planning -------------------------------------------------
 
-  // What is owed to peers. A negative balance — probe credit spent on a fulfilled packet — is
-  // a debt to the connector, not an asset: it is worth nothing until the peer funds again.
+  // What is owed to peers in the connector's base asset. A negative balance — probe credit spent
+  // on a fulfilled packet — is a debt to the connector, not an asset.
   liabilities() {
+    const base = this.baseAsset();
     let sum = 0n;
-    for (const p of Object.values(this.state.peers)) { const b = toSigned(p.balance); sum += (b > 0n ? b : 0n) + toBig(p.held); }
-    for (const po of Object.values(this.state.payouts)) if (!po.bequest) sum += toBig(po.amount);
+    for (const p of Object.values(this.state.peers)) {
+      if (this.peerAsset(p) !== base) continue;
+      const b = toSigned(p.balance);
+      sum += (b > 0n ? b : 0n) + toBig(p.held);
+    }
+    for (const po of Object.values(this.state.payouts)) {
+      if (!po.bequest && (po.asset || base) === base) sum += toBig(po.amount);
+    }
     return sum;
   }
 
@@ -2091,7 +2626,7 @@ class RoundContext {
   plan() {
     const { state, config } = this;
     this.prunePeers();
-    if (!config.masterAddress) return;
+    if (!config.masterAddress && !config.xrplAddress) return;
     const master = config.masterAddress;
     const fee = config.baseFeeDrops;
     const succ = state.succession;
@@ -2110,7 +2645,7 @@ class RoundContext {
     //    host would not take the payment waits out a backoff of its own so the others get their
     //    turn. Nodes everpocket is still buying initial life for, and nodes at their maximum, are
     //    left to it. This comes before everything else: a cluster that dies can do nothing else.
-    this.planRenewals();
+    if (master) this.planRenewals();
 
     // 1. Redeem channels: on threshold, as soon as the owner starts closing them — and all of
     //    them, whatever the amount, while winding down (a claim not on the ledger dies with us).
@@ -2119,6 +2654,9 @@ class RoundContext {
     const bareCloses = [];
     for (const closingFirst of [true, false]) {
       for (const [id, ch] of channels) {
+        const chLedger = ch.ledger === 'xrpl' ? 'xrpl' : 'xahau';
+        const chAccount = this.ledgerAccount(chLedger);
+        if (!chAccount) continue;
         if (ch.redeemPending && this.lcl - (ch.redeemPending.lcl || this.lcl) > REDEEM_RETRY_ROUNDS) {
           this.note(`channel ${id}: redemption ${ch.redeemPending.intentId} never confirmed; retrying`);
           ch.redeemPending = null;
@@ -2137,37 +2675,23 @@ class RoundContext {
         if (!closing && !winding && unredeemed < toBig(config.redeemThresholdDrops)) continue;
         if (!room()) continue;
         const intentId = nextId(state, 'r');
-        ch.redeemPending = { intentId, amount: ch.lastClaimAmount, hash: null, lcl: this.lcl, ledger };
+        const chLedgerIdx = chLedger === 'xrpl' ? (this.ledgerState('xrpl').ledgerIndex || ledger) : ledger;
+        ch.redeemPending = { intentId, amount: ch.lastClaimAmount, hash: null, lcl: this.lcl, ledger: chLedgerIdx, ...(chLedger === 'xrpl' ? { ledgerName: 'xrpl' } : {}) };
         const tx = {
-          TransactionType: 'PaymentChannelClaim', Account: master, Channel: id,
+          TransactionType: 'PaymentChannelClaim', Account: chAccount, Channel: id,
           Balance: ch.lastClaimAmount, Amount: ch.lastClaimAmount,
           Signature: ch.lastClaimSig, PublicKey: ch.publicKey, Fee: fee, Memos: intentMemo(intentId),
         };
         // The owner asked to close: as the destination we can close it at once (tfClose), which
         // returns the unclaimed remainder to the owner without waiting out the settle delay.
         if (closing) tx.Flags = TF_CLOSE;
-        this.intents.push({ id: intentId, kind: 'redeem', channel: id, tx });
+        this.intents.push({ id: intentId, kind: 'redeem', channel: id, ...(chLedger === 'xrpl' ? { ledger: 'xrpl' } : {}), tx });
       }
     }
 
-    // 2. Pay peers out, but only from funds that are really on the ledger. Normally on the
-    //    threshold or on request, to the registered address; while winding down, everyone with
-    //    a known home, whatever the amount (above dust), each time a balance appears — redeemed
-    //    claims and released holds included — for as long as the cluster can still sign. The
-    //    wind-down keeps back only the ledger's own reserve, not the operating buffer: the
-    //    buffer is peers' money too once there is no tomorrow to buffer for.
-    //    Handing over to an heir: every balance goes to the heir's account as a payment tagged
-    //    with the peer's key, which the heir credits to that key — except a peer who asked to
-    //    withdraw and named an address, who is paid there as asked; a peer with a home when the
-    //    hand-over was forced by the last will, who is paid home as the last will promised (only
-    //    the homeless go to the heir on that path); and a peer the heir keeps refusing, whose
-    //    home is tried instead.
-    //    Providers come last: once every claim is redeemed, nothing is in flight and no peer
-    //    holds a balance that can still be paid now, their shares are sold at what the pool is
-    //    worth and paid out with the rest. A balance with nowhere to go (in a last will) stays a
-    //    liability the pool does not own, and so does one whose payout is waiting out a backoff —
-    //    the pool never counted either, so neither holds the providers up; the fee of that later
-    //    payout is kept back from them.
+    // 2. Pay peers out, but only from funds that are really on the ledger (Xahau XAH, XRPL XRP,
+    //    or issued IOUs). Normally on the threshold or on request, to the registered address;
+    //    while winding down, everyone with a known home, whatever the amount (above dust).
     const claimsOpen = Object.values(state.channels).some((ch) => ch.redeemPending || ch.closePending || toBig(ch.lastClaimAmount) > toBig(ch.ledgerBalance));
     const outChannelsOpen = Object.keys(state.outChannels || {}).length > 0;
     if (winding && !claimsOpen && !outChannelsOpen && !Object.values(state.payouts).some((po) => !po.bequest)) {
@@ -2181,11 +2705,15 @@ class RoundContext {
       if (!blocking) this.cashOutProviders(deferred);
     }
     const reserve = this.reserveFloor(winding);
-    let available = toBig(state.treasury.masterBalance) - reserve;
-    for (const po of Object.values(state.payouts)) if (po.bequest !== 'evr' && !po.channel) available -= toBig(po.amount);
-    // Money on its way into a channel of ours is not on the ledger for anything else.
-    for (const p of Object.values(state.peers)) if (p.outChannelPending) available -= toBig(p.outChannelPending.amount);
-    for (const oc of Object.values(state.outChannels || {})) if (oc.fundPending) available -= toBig(oc.fundPending.amount);
+    const availNative = {
+      xahau: master ? this.availableForLedgerNative('xahau', winding) : 0n,
+      xrpl: config.xrplAddress ? this.availableForLedgerNative('xrpl', winding) : 0n,
+    };
+    const availIou = {};
+    const getAvailIou = (assetId) => {
+      if (availIou[assetId] === undefined) availIou[assetId] = this.availableForIou(assetId);
+      return availIou[assetId];
+    };
     const key = state.thresholdKey || null;
     const channelStep = toBig(config.outChannelDrops);
     const claimsAllowed = key && channelStep > 0n;
@@ -2210,10 +2738,17 @@ class RoundContext {
       if (handingOver && (bal >= toBig(config.lastWillMinDrops) || p.pendingPayout || toBig(p.held) > 0n)) unsettled += 1;
       if (!room()) continue;
       if (p.pendingPayout || (p.payoutBackoffUntilLcl || 0) > this.lcl) continue;
+      const assetId = this.peerAsset(p);
+      const spec = this.catalog()[assetId];
+      if (!spec) continue;
+      const payLedger = spec.ledger;
+      const payAccount = this.ledgerAccount(payLedger);
+      if (!payAccount) continue;
+      const payLedgerIdx = payLedger === 'xrpl' ? (this.ledgerState('xrpl').ledgerIndex || ledger) : ledger;
       let home = p.payoutAddress ? { address: p.payoutAddress, tag: p.payoutTag } : null;
       let inherit = false;
       const asked = !!(p.withdrawRequested && home);
-      if (handingOver) {
+      if (handingOver && spec.ledger === 'xahau' && spec.kind === 'native') {
         if (bal < toBig(config.lastWillMinDrops)) continue;
         const own = asked ? home
           : succ.reason === 'last will' ? (home || payoutHome(state, pub))
@@ -2231,16 +2766,16 @@ class RoundContext {
         // (which it does while winding down), and never for less than a transaction is worth.
         if (!home || !p.withdrawRequested || bal < toBig(config.lastWillMinDrops)) continue;
       } else {
-        const due = bal >= toBig(config.payoutThresholdDrops) || (p.withdrawRequested && bal >= toBig(config.minPayoutDrops));
+        const due = bal >= toBig(spec.payoutThreshold) || (p.withdrawRequested && bal >= toBig(spec.minPayout));
         if (!home || !due) continue;
       }
       const tag = home.tag !== null && home.tag !== undefined ? home.tag : null;
-      // By claim, for a peer that asked: on the channel of ours to its home, if it holds enough
-      // unclaimed; else that channel is topped up first, or opened first, and the payout waits a
-      // round — unless the account cannot afford a channel, in which case a Payment it is.
-      if (claimsAllowed && p.channelPayouts && !inherit && (p.outChannelBackoffUntilLcl || 0) <= this.lcl) {
+      const assetTag = assetId !== this.baseAsset() ? { asset: assetId } : {};
+      const ledgerTag = payLedger === 'xrpl' ? { ledger: 'xrpl' } : {};
+      // By claim, for a peer that asked (native assets only: XAH on Xahau, XRP on XRPL).
+      if (spec.kind === 'native' && claimsAllowed && p.channelPayouts && !inherit && (p.outChannelBackoffUntilLcl || 0) <= this.lcl) {
         const oc = p.outChannel ? state.outChannels[p.outChannel] : null;
-        const current = oc && oc.publicKey === key.pub && oc.destination === home.address && (oc.tag === null || oc.tag === undefined ? tag === null : oc.tag === tag);
+        const current = oc && (oc.ledger || 'xahau') === payLedger && oc.publicKey === key.pub && oc.destination === home.address && (oc.tag === null || oc.tag === undefined ? tag === null : oc.tag === tag);
         if (current) {
           const usable = !oc.expiration || oc.expiration - this.ts > OUT_CHANNEL_CLAIM_MARGIN_MS;
           const unclaimed = toBig(oc.amount) - toBig(oc.claimed);
@@ -2248,33 +2783,29 @@ class RoundContext {
             const intentId = nextId(state, 'k');
             const total = str(toBig(oc.claimed) + bal);
             p.balance = '0'; p.withdrawRequested = false; p.pendingPayout = intentId;
-            state.payouts[intentId] = { peer: pub, amount: str(bal), destination: home.address, tag, status: 'planned', txHash: null, lcl: this.lcl, plannedLedger: ledger, lastWill: winding, inherit: false, withdraw: asked, channel: oc.id, claimTotal: total };
+            state.payouts[intentId] = { peer: pub, amount: str(bal), ...assetTag, ...ledgerTag, destination: home.address, tag, status: 'planned', txHash: null, lcl: this.lcl, plannedLedger: payLedgerIdx, lastWill: winding, inherit: false, withdraw: asked, channel: oc.id, claimTotal: total };
             this.intents.push({ id: intentId, kind: 'claim', peer: pub, channel: oc.id, amount: total, keyFact: key });
             continue;
           }
           if (usable && oc.fundPending) {
-            if (ledger - (oc.fundPending.ledger || 0) <= OUT_CHANNEL_LOST_LEDGERS) continue; // the top-up should show in the fact soon
+            if (payLedgerIdx - (oc.fundPending.ledger || 0) <= OUT_CHANNEL_LOST_LEDGERS) continue; // the top-up should show in the fact soon
             this.note(`out channel ${oc.id}: top-up ${oc.fundPending.intentId} never landed`);
             oc.fundPending = null; oc.fundFailures = (oc.fundFailures || 0) + 1;
           } else if (usable && !oc.closePending && (oc.fundFailures || 0) < OUT_CHANNEL_MAX_FAILURES && room()) {
             // Not enough unclaimed for this payout: top the channel up by at least the shortfall.
             let topUp = channelStep; if (bal - unclaimed > topUp) topUp = bal - unclaimed;
-            if (available >= topUp + this.txFee()) {
+            if (availNative[payLedger] >= topUp + this.txFee()) {
               const intentId = nextId(state, 'f');
-              oc.fundPending = { intentId, amount: str(topUp), target: str(toBig(oc.amount) + topUp), lcl: this.lcl, ledger, hash: null };
-              available -= topUp;
-              this.intents.push({ id: intentId, kind: 'fundChannel', channel: oc.id, tx: { TransactionType: 'PaymentChannelFund', Account: master, Channel: oc.id, Amount: str(topUp), Fee: fee, Memos: intentMemo(intentId) } });
+              oc.fundPending = { intentId, amount: str(topUp), target: str(toBig(oc.amount) + topUp), lcl: this.lcl, ledger: payLedgerIdx, hash: null };
+              availNative[payLedger] -= topUp;
+              this.intents.push({ id: intentId, kind: 'fundChannel', channel: oc.id, ...ledgerTag, tx: { TransactionType: 'PaymentChannelFund', Account: payAccount, Channel: oc.id, Amount: str(topUp), Fee: fee, Memos: intentMemo(intentId) } });
               continue;
             }
           }
           // a top-up that failed, or no room for one: a Payment this time, below
         } else {
-          // No channel of ours to this home under the key we sign with (none, one under an old
-          // key, one that is closing, one to a home since changed): open one, unless one is on
-          // its way, or this home has refused a few — then a Payment, and channels are given up
-          // for this peer.
           if (p.outChannelPending) {
-            if (ledger - (p.outChannelPending.ledger || 0) <= OUT_CHANNEL_LOST_LEDGERS) continue; // the channel should show in the fact soon
+            if (payLedgerIdx - (p.outChannelPending.ledger || 0) <= OUT_CHANNEL_LOST_LEDGERS) continue; // the channel should show in the fact soon
             p.outChannelPending = null;
             p.outChannelFailures = (p.outChannelFailures || 0) + 1;
             p.outChannelBackoffUntilLcl = this.lcl + payoutBackoff(p.outChannelFailures);
@@ -2282,43 +2813,62 @@ class RoundContext {
             else this.note(`out channel for ${pub.slice(0, 10)} never appeared; a Payment this time, another try in ${p.outChannelBackoffUntilLcl - this.lcl} rounds`);
           } else if (outChannelsLeft > 0) {
             let open = channelStep; if (bal > open) open = bal;
-            if (room() && available >= open + this.txFee() + OUT_CHANNEL_OWNER_RESERVE_DROPS) {
+            if (room() && availNative[payLedger] >= open + this.txFee() + OUT_CHANNEL_OWNER_RESERVE_DROPS) {
               const intentId = nextId(state, 'n');
               const settle = config.lastWillSec > 0 ? Math.min(config.outChannelSettleDelaySec, Math.floor((config.lastWillSec * 2) / 3)) : config.outChannelSettleDelaySec;
-              p.outChannelPending = { intentId, destination: home.address, tag, amount: str(open), lcl: this.lcl, ledger, hash: null };
-              available -= open; outChannelsLeft -= 1;
-              const tx = { TransactionType: 'PaymentChannelCreate', Account: master, Destination: home.address, Amount: str(open), SettleDelay: settle, PublicKey: key.pub, Fee: fee, Memos: intentMemo(intentId) };
+              p.outChannelPending = { intentId, destination: home.address, tag, amount: str(open), lcl: this.lcl, ledger: payLedgerIdx, ...ledgerTag, hash: null };
+              availNative[payLedger] -= open; outChannelsLeft -= 1;
+              const tx = { TransactionType: 'PaymentChannelCreate', Account: payAccount, Destination: home.address, Amount: str(open), SettleDelay: settle, PublicKey: key.pub, Fee: fee, Memos: intentMemo(intentId) };
               if (tag !== null) tx.DestinationTag = tag;
-              this.intents.push({ id: intentId, kind: 'openChannel', peer: pub, tx });
+              this.intents.push({ id: intentId, kind: 'openChannel', peer: pub, ...ledgerTag, tx });
               continue;
             }
           }
           // no room for a channel: a Payment, below
         }
       }
+      if (spec.kind === 'iou') {
+        const iouAvail = getAvailIou(assetId);
+        if (bal > iouAvail || availNative[payLedger] < this.txFee()) {
+          this.note(`IOU payout (${assetId}) to ${pub} deferred: insufficient ${assetId} balance or ${payLedger} fee reserve`);
+          continue;
+        }
+        const intentId = nextId(state, 'p');
+        const txAmount = { currency: xrplCurrencyCode(spec.currency || spec.code), issuer: spec.issuer, value: unitsToIouValue(bal, spec.scale) };
+        p.balance = '0';
+        p.withdrawRequested = false;
+        p.pendingPayout = intentId;
+        state.payouts[intentId] = { peer: pub, amount: str(bal), txAmount, asset: assetId, ...ledgerTag, destination: home.address, tag, status: 'planned', txHash: null, lcl: this.lcl, plannedLedger: payLedgerIdx, lastWill: winding, inherit: false, withdraw: asked };
+        availIou[assetId] -= bal;
+        availNative[payLedger] -= this.txFee();
+        const tx = { TransactionType: 'Payment', Account: payAccount, Destination: home.address, Amount: txAmount, Fee: fee, Memos: intentMemo(intentId) };
+        if (tag !== null) tx.DestinationTag = tag;
+        this.intents.push({ id: intentId, kind: 'payout', peer: pub, ...ledgerTag, tx });
+        continue;
+      }
       let pay = bal;
-      if (bal > available) {
+      if (bal > availNative[payLedger]) {
         // A late arrival after the hand-over: the account sits at its floor, so the fee has to
         // come out of the money itself — the peer keeps the difference as dust.
-        if (handingOver && succ.reentries > 0 && available >= toBig(config.lastWillMinDrops) && bal - available <= this.txFee()) pay = available;
+        if (payLedger === 'xahau' && handingOver && succ.reentries > 0 && availNative.xahau >= toBig(config.lastWillMinDrops) && bal - availNative.xahau <= this.txFee()) pay = availNative.xahau;
         else { this.note(`payout to ${pub} deferred: waiting for redemptions`); continue; }
       }
       const intentId = nextId(state, 'p');
       p.balance = str(bal - pay);
       p.withdrawRequested = false;
       p.pendingPayout = intentId;
-      state.payouts[intentId] = { peer: pub, amount: str(pay), destination: home.address, tag, status: 'planned', txHash: null, lcl: this.lcl, plannedLedger: ledger, lastWill: winding, inherit, withdraw: asked };
-      available -= pay;
-      const tx = { TransactionType: 'Payment', Account: master, Destination: home.address, Amount: str(pay), Fee: fee, Memos: inherit ? inheritMemo(intentId, pub) : intentMemo(intentId) };
+      state.payouts[intentId] = { peer: pub, amount: str(pay), ...assetTag, ...ledgerTag, destination: home.address, tag, status: 'planned', txHash: null, lcl: this.lcl, plannedLedger: payLedgerIdx, lastWill: winding, inherit, withdraw: asked };
+      availNative[payLedger] -= pay;
+      const tx = { TransactionType: 'Payment', Account: payAccount, Destination: home.address, Amount: str(pay), Fee: fee, Memos: inherit ? inheritMemo(intentId, pub) : intentMemo(intentId) };
       if (tag !== null) tx.DestinationTag = tag;
-      this.intents.push({ id: intentId, kind: 'payout', peer: pub, tx });
+      this.intents.push({ id: intentId, kind: 'payout', peer: pub, ...ledgerTag, tx });
     }
 
     //    The bequest: once every peer is settled and every claim redeemed, the treasury follows —
     //    the EVR first, less a few moments of every node's hosting so the cluster outlives the
     //    XAH's journey; then the XAH, down to the ledger's own reserve less the real fee; then
     //    the EVR that was held back. Then the hand-over is done and nothing more is renewed.
-    if (handingOver && unsettled === 0 && !claimsOpen && !outChannelsOpen && !Object.values(state.payouts).some((po) => !po.bequest)) {
+    if (master && handingOver && unsettled === 0 && !claimsOpen && !outChannelsOpen && !Object.values(state.payouts).some((po) => !po.bequest)) {
       const record = () => ({ status: 'pending', attempts: 0, backoffUntilLcl: 0, hash: null });
       if (!succ.bequest) succ.bequest = { evr: record(), xah: record(), evr2: record() };
       const b = succ.bequest;
@@ -2379,23 +2929,28 @@ class RoundContext {
     //    the destination). Last among the channel work: nothing is at stake but the owner's wait.
     for (const [id, ch] of bareCloses) {
       if (!room()) break;
+      const chLedger = ch.ledger === 'xrpl' ? 'xrpl' : 'xahau';
+      const chAccount = this.ledgerAccount(chLedger);
+      if (!chAccount) continue;
+      const chLedgerIdx = chLedger === 'xrpl' ? (this.ledgerState('xrpl').ledgerIndex || ledger) : ledger;
       const intentId = nextId(state, 'c');
-      ch.closePending = { intentId, hash: null, lcl: this.lcl, ledger };
-      this.intents.push({ id: intentId, kind: 'close', channel: id, tx: { TransactionType: 'PaymentChannelClaim', Account: master, Channel: id, Flags: TF_CLOSE, Fee: fee, Memos: intentMemo(intentId) } });
+      ch.closePending = { intentId, hash: null, lcl: this.lcl, ledger: chLedgerIdx };
+      this.intents.push({ id: intentId, kind: 'close', channel: id, ...(chLedger === 'xrpl' ? { ledger: 'xrpl' } : {}), tx: { TransactionType: 'PaymentChannelClaim', Account: chAccount, Channel: id, Flags: TF_CLOSE, Fee: fee, Memos: intentMemo(intentId) } });
     }
 
-    // 3a. Neighbours we route to: a channel to a neighbour's account when a packet wanted one, a
-    //     top-up when one wanted more — our float there, out of the pool, capped in number.
-    if (claimsAllowed && !winding) available -= this.planNeighbourChannels(room, available, outChannelsLeft);
+    // 3a. Neighbours we route to: a channel to a neighbour's account (on Xahau or XRPL) when a
+    //     packet wanted one, a top-up when one wanted more — our float there, capped in number.
+    if (claimsAllowed && !winding) this.planNeighbourChannels(room, availNative, outChannelsLeft);
     // 3b. Channels of ours: close the ones nobody's, the idle ones, and all of them at the end —
     //     a close from the source sets the expiry a settle delay out (the peer's window to redeem
     //     what it holds), and the same transaction after the expiry brings the remainder home; a
     //     channel with nothing left to claim closes at once.
     this.planOutChannelCloses(winding, room);
     // 3c. Peering: heartbeats, the sign intents for the messages waiting, our own Domain.
-    available -= this.planPeering(room, available, winding);
+    if (master) availNative.xahau -= this.planPeering(room, availNative.xahau, winding);
 
     // 4. Treasury: keep enough EVR to pay the hosts, bought with earned XAH on the DEX.
+    if (!master) return;
     const t = state.treasury;
     // An offer planned by a round that died before recording its submission: let it go after a while.
     if (t.offerPending && !t.offerPending.hash && this.lcl - (t.offerPending.lcl || this.lcl) > OFFER_BACKOFF_ROUNDS) t.offerPending = null;
@@ -2422,23 +2977,27 @@ class RoundContext {
     }
   }
 
-  planNeighbourChannels(room, available, outChannelsLeft) {
+  planNeighbourChannels(room, availNative, outChannelsLeft) {
     const { state, config } = this;
     const key = state.thresholdKey;
-    const master = config.masterAddress;
     const fee = config.baseFeeDrops;
-    const ledger = state.treasury.ledgerIndex || 0;
     const step = toBig(config.outChannelDrops);
-    let spent = 0n; let left = outChannelsLeft;
+    let left = outChannelsLeft;
     const routing = Object.entries(state.neighbours || {}).filter(([, k]) => state.peers[k] && state.peers[k].cluster).sort(([a], [b]) => (a < b ? -1 : 1));
     let withChannel = routing.filter(([, k]) => this.channelTo(k) || state.peers[k].outChannelPending).length;
     for (const [account, k] of routing) {
       const p = state.peers[k]; const c = p.cluster;
+      const link = this.neighbourLink(p);
+      if (!link.sourceAccount || !link.destAccount) continue;
+      const ledgerIdx = link.ledger === 'xrpl' ? (this.ledgerState('xrpl').ledgerIndex || state.treasury.ledgerIndex || 0) : (state.treasury.ledgerIndex || 0);
+      const ledgerTag = link.ledger === 'xrpl' ? { ledger: 'xrpl' } : {};
       const oc = this.channelTo(k);
       if (!oc) {
         if (!c.wantChannel || this.lcl - c.wantChannel > ENTRY_MAX_ROUNDS || this.mismatched(c)) continue; // nobody asked lately, or nothing goes through it
+        const qErr = this.quorumUntrustedReason();
+        if (qErr) { this.note(`neighbour ${account}: skipping channel open (${qErr})`); continue; }
         if (p.outChannelPending) {
-          if (ledger - (p.outChannelPending.ledger || 0) <= OUT_CHANNEL_LOST_LEDGERS) continue;
+          if (ledgerIdx - (p.outChannelPending.ledger || 0) <= OUT_CHANNEL_LOST_LEDGERS) continue;
           p.outChannelPending = null; p.outChannelFailures = (p.outChannelFailures || 0) + 1;
           withChannel = Math.max(0, withChannel - 1);
           this.note(`neighbour ${account}: the channel to it never appeared (${p.outChannelFailures})`);
@@ -2468,34 +3027,44 @@ class RoundContext {
           continue;
         }
         if (left <= 0 || !room() || (p.outChannelFailures || 0) >= OUT_CHANNEL_MAX_FAILURES * 3) continue;
-        if (available - spent < step + this.txFee() + OUT_CHANNEL_OWNER_RESERVE_DROPS) continue;
+        if (availNative[link.ledger] < step + this.txFee() + OUT_CHANNEL_OWNER_RESERVE_DROPS) continue;
         const intentId = nextId(state, 'n');
         const settle = config.neighbourChannelSettleDelaySec; // what the neighbour will accept claims on; the wind-down lead follows it
-        p.outChannelPending = { intentId, destination: account, tag: null, amount: str(step), lcl: this.lcl, ledger, hash: null };
-        spent += step; left -= 1; withChannel += 1;
-        this.intents.push({ id: intentId, kind: 'openChannel', peer: k, tx: { TransactionType: 'PaymentChannelCreate', Account: master, Destination: account, Amount: str(step), SettleDelay: settle, PublicKey: key.pub, Fee: fee, Memos: intentMemo(intentId) } });
+        p.outChannelPending = { intentId, destination: link.destAccount, tag: null, amount: str(step), lcl: this.lcl, ledger: ledgerIdx, ...ledgerTag, hash: null };
+        availNative[link.ledger] -= step; left -= 1; withChannel += 1;
+        this.intents.push({ id: intentId, kind: 'openChannel', peer: k, ...ledgerTag, tx: { TransactionType: 'PaymentChannelCreate', Account: link.sourceAccount, Destination: link.destAccount, Amount: str(step), SettleDelay: settle, PublicKey: key.pub, Fee: fee, Memos: intentMemo(intentId) } });
         continue;
       }
-      if (c.wantFund && this.lcl - c.wantFund <= ENTRY_MAX_ROUNDS && !oc.fundPending && !oc.closePending && room() && available - spent >= step + this.txFee()) {
+      if (c.wantFund && this.lcl - c.wantFund <= ENTRY_MAX_ROUNDS && !oc.fundPending && !oc.closePending && room() && availNative[link.ledger] >= step + this.txFee()) {
         const intentId = nextId(state, 'f');
-        oc.fundPending = { intentId, amount: str(step), target: str(toBig(oc.amount) + step), lcl: this.lcl, ledger, hash: null };
-        spent += step; c.wantFund = 0;
-        this.intents.push({ id: intentId, kind: 'fundChannel', channel: oc.id, tx: { TransactionType: 'PaymentChannelFund', Account: master, Channel: oc.id, Amount: str(step), Fee: fee, Memos: intentMemo(intentId) } });
-      } else if (oc.fundPending && ledger - (oc.fundPending.ledger || 0) > OUT_CHANNEL_LOST_LEDGERS) { oc.fundPending = null; oc.fundFailures = (oc.fundFailures || 0) + 1; }
+        oc.fundPending = { intentId, amount: str(step), target: str(toBig(oc.amount) + step), lcl: this.lcl, ledger: ledgerIdx, hash: null };
+        availNative[link.ledger] -= step; c.wantFund = 0;
+        this.intents.push({ id: intentId, kind: 'fundChannel', channel: oc.id, ...ledgerTag, tx: { TransactionType: 'PaymentChannelFund', Account: link.sourceAccount, Channel: oc.id, Amount: str(step), Fee: fee, Memos: intentMemo(intentId) } });
+      } else if (oc.fundPending && ledgerIdx - (oc.fundPending.ledger || 0) > OUT_CHANNEL_LOST_LEDGERS) { oc.fundPending = null; oc.fundFailures = (oc.fundFailures || 0) + 1; }
     }
-    return spent;
   }
 
   planOutChannelCloses(winding, room) {
     const { state, config } = this;
-    const master = config.masterAddress;
     const fee = config.baseFeeDrops;
-    const ledger = state.treasury.ledgerIndex || 0;
     for (const [id, oc] of Object.entries(state.outChannels || {}).sort(([a], [b]) => (a < b ? -1 : 1))) {
+      const ocLedger = oc.ledger === 'xrpl' ? 'xrpl' : 'xahau';
+      const ocAccount = this.ledgerAccount(ocLedger);
+      if (!ocAccount) continue;
+      const ledgerIdx = ocLedger === 'xrpl' ? (this.ledgerState('xrpl').ledgerIndex || state.treasury.ledgerIndex || 0) : (state.treasury.ledgerIndex || 0);
       if (oc.closePending && this.lcl - (oc.closePending.lcl || this.lcl) > REDEEM_RETRY_ROUNDS) { this.note(`out channel ${id}: close ${oc.closePending.intentId} never confirmed; retrying`); oc.closePending = null; }
       if (oc.closePending) continue;
       const p = oc.peer ? state.peers[oc.peer] : null;
-      const orphan = !p || p.outChannel !== id || !(p.channelPayouts || p.cluster) || p.payoutAddress !== oc.destination || (p.payoutTag === undefined || p.payoutTag === null ? oc.tag !== null : p.payoutTag !== oc.tag);
+      let orphan;
+      if (!p || p.outChannel !== id || !(p.channelPayouts || p.cluster)) {
+        orphan = true;
+      } else if (p.cluster) {
+        const link = this.neighbourLink(p);
+        orphan = link.ledger !== ocLedger || link.destAccount !== oc.destination || oc.tag !== null;
+      } else {
+        const spec = this.peerAssetSpec(p);
+        orphan = spec.kind !== 'native' || spec.ledger !== ocLedger || p.payoutAddress !== oc.destination || (p.payoutTag === undefined || p.payoutTag === null ? oc.tag !== null : p.payoutTag !== oc.tag);
+      }
       const oldKey = !!(state.thresholdKey && oc.publicKey !== state.thresholdKey.pub); // a key nobody signs with any more: what is claimed stays redeemable until the expiry
       const idle = this.lcl - (oc.lastClaimLcl || 0) > config.outChannelIdleRounds; // on time alone: the peer is told, and has the settle delay to redeem
       const mismatch = !!(p && p.cluster && this.mismatched(p.cluster)); // a neighbour whose books disagree with ours: nothing more goes through it, and the float comes home
@@ -2507,9 +3076,9 @@ class RoundContext {
       else if (!oc.expiration && (orphan || oldKey || winding || idle || mismatch || succeeded || evicted)) why = orphan ? 'orphan' : oldKey ? 'key' : winding ? 'wind-down' : idle ? 'idle' : mismatch ? 'mismatch' : succeeded ? 'succeeded' : 'evicted';
       if (!why || !room()) continue;
       const intentId = nextId(state, 'x');
-      oc.closePending = { intentId, lcl: this.lcl, ledger, hash: null, final: expired, why };
-      if (why !== 'expired' && p && p.outChannel === id) this.out(oc.peer, { t: 'payout', status: 'channel_closing', ch: id, why, unredeemed: str(toBig(oc.claimed) - toBig(oc.balance)), settleDelay: oc.settleDelay });
-      this.intents.push({ id: intentId, kind: 'closeChannel', channel: id, tx: { TransactionType: 'PaymentChannelClaim', Account: master, Channel: id, Flags: TF_CLOSE, Fee: fee, Memos: intentMemo(intentId) } });
+      oc.closePending = { intentId, lcl: this.lcl, ledger: ledgerIdx, hash: null, final: expired, why };
+      if (why !== 'expired' && p && p.outChannel === id) this.out(oc.peer, { t: 'payout', status: 'channel_closing', ch: id, ...(ocLedger === 'xrpl' ? { ledger: 'xrpl' } : {}), why, unredeemed: str(toBig(oc.claimed) - toBig(oc.balance)), settleDelay: oc.settleDelay });
+      this.intents.push({ id: intentId, kind: 'closeChannel', channel: id, ...(ocLedger === 'xrpl' ? { ledger: 'xrpl' } : {}), tx: { TransactionType: 'PaymentChannelClaim', Account: ocAccount, Channel: id, Flags: TF_CLOSE, Fee: fee, Memos: intentMemo(intentId) } });
     }
   }
 
@@ -2645,10 +3214,16 @@ function handleReadRequest(state, config, peer, raw) {
         assetCode: config.assetCode, assetScale: config.assetScale,
         feeBps: config.feeBps, feeFlat: config.feeFlat, maxPacketAmount: config.maxPacketAmount,
         minExpiryWindowMs: config.minExpiryWindowMs, maxHoldMs: config.maxHoldMs, masterAddress: config.masterAddress,
+        xrplAddress: config.xrplAddress || null,
+        assets: assetCatalog(config),
+        rates: state.rates || {},
+        ledgers: state.ledgers || null,
+        assetFees: (state.treasury && state.treasury.assetFees) || {},
         redeemThresholdDrops: config.redeemThresholdDrops, payoutThresholdDrops: config.payoutThresholdDrops,
         minPayoutDrops: config.minPayoutDrops, rounds: state.rounds, stats: state.stats,
         lastWillSec: config.lastWillSec, winding: !!state.lastWill, lastWill: state.lastWill || null,
         lease: state.treasury.lease || null, leaseNote: state.treasury.leaseNote || null,
+        quorum: state.treasury.quorum || null, minQuorum: config.minQuorum || null, enforceQuorumTrust: !!config.enforceQuorumTrust,
         leases: state.leases || {},
         stewardKey: config.stewardKey || null, successionNoticeSec: config.successionNoticeSec,
         successor: state.succession ? { ...state.succession.to, phase: state.succession.phase, deadline: state.succession.deadlineTs, announced: state.succession.announcedTs, bequest: state.succession.bequest || null } : null,
@@ -2688,9 +3263,13 @@ function handleReadRequest(state, config, peer, raw) {
         pool: (() => { const rc = new RoundContext(state, config, { timestamp: 0, lclSeqNo: 0 }); const pool = state.pool || { totalShares: '0', ownShares: '0' }; return { poolValue: sstr(rc.poolValue()), liquidValue: sstr(rc.liquidValue()), totalShares: pool.totalShares, ownShares: pool.ownShares, minDeposit: config.lpMinDepositDrops, cap: config.lpMaxPoolDrops }; })(),
         probeCredit: { perPeer: config.probeCreditDrops, total: config.probeCreditTotalDrops, used: str(new RoundContext(state, config, { timestamp: 0, lclSeqNo: 0 }).creditUsed()) },
       };
-    case 'balance':
+    case 'balance': {
+      const cat = assetCatalog(config);
+      const assetId = (p && p.asset && cat[p.asset]) ? p.asset : String(config.assetCode || 'XAH');
+      const spec = cat[assetId] || cat[String(config.assetCode || 'XAH')];
       return {
         t: 'balance', balance: p ? p.balance : '0', held: p ? p.held : '0',
+        asset: assetId, assetScale: spec.scale, ledger: spec.ledger,
         payoutAddress: p ? p.payoutAddress : null, pendingPayout: p && p.pendingPayout ? state.payouts[p.pendingPayout] : null,
         lastWillTo: payoutHome(state, peer),
         lpShares: p ? (p.lpShares || '0') : '0',
@@ -2699,9 +3278,10 @@ function handleReadRequest(state, config, peer, raw) {
         outChannel: (() => {
           const oc = p && p.outChannel && state.outChannels && state.outChannels[p.outChannel];
           if (!oc) return null;
-          return { id: p.outChannel, publicKey: oc.publicKey, amount: oc.amount, claimed: oc.claimed, redeemed: oc.balance, sig: oc.lastClaimSig, expiration: oc.expiration, settleDelay: oc.settleDelay };
+          return { id: p.outChannel, ledger: oc.ledger || 'xahau', publicKey: oc.publicKey, amount: oc.amount, claimed: oc.claimed, redeemed: oc.balance, sig: oc.lastClaimSig, expiration: oc.expiration, settleDelay: oc.settleDelay };
         })(),
       };
+    }
     case 'channels': {
       const mine = Object.entries(state.channels).filter(([, c]) => c.peer === peer || (!c.peer && c.owner === (p && p.payoutAddress)));
       return { t: 'channels', channels: mine.map(([id, c]) => ({ id, ...c })) };
@@ -2719,7 +3299,7 @@ function handleReadRequest(state, config, peer, raw) {
       const head = mb.head ? { round: mb.head.round, acked: mb.head.acked, seq: mb.head.seq, balance: mb.head.balance, held: mb.head.held, ...(mb.head.routes ? { routes: mb.head.routes } : {}), sig: mb.head.sig } : null;
       return {
         t: 'mailbox', for: account, head,
-        entries: head ? mb.entries.filter((e) => e.sig && e.seq > parsed.msg.after && e.seq <= head.seq).slice(0, 100).map((e) => (e.csig ? { seq: e.seq, m: e.m, sig: e.sig, csig: e.csig } : { seq: e.seq, m: e.m, sig: e.sig })) : [],
+        entries: head ? mb.entries.filter((e) => e.sig && e.seq > parsed.msg.after && e.seq <= head.seq).slice(0, MAILBOX_READ_LIMIT).map((e) => (e.csig ? { seq: e.seq, m: e.m, sig: e.sig, csig: e.csig } : { seq: e.seq, m: e.m, sig: e.sig })) : [],
         known: !!n,
       };
     }
@@ -2741,6 +3321,7 @@ function handleReadRequest(state, config, peer, raw) {
 }
 
 module.exports = {
-  DEFAULT_CONFIG, makeConfig, initialState, processRound, handleReadRequest, peerAddress, clusterPrefix, clusterPeerKey, payoutHome,
-  intentMemo, intentIdFromMemos, inheritedPeerFromMemos, MEMO_TYPE, INHERIT_MEMO_TYPE, BEQUEST_MEMO_TYPE, STATE_VERSION,
+  DEFAULT_CONFIG, makeConfig, assetCatalog, initialState, processRound, handleReadRequest, peerAddress, clusterPrefix, clusterPeerKey, payoutHome,
+  intentMemo, intentIdFromMemos, inheritedPeerFromMemos, depositPeerFromMemos,
+  MEMO_TYPE, INHERIT_MEMO_TYPE, BEQUEST_MEMO_TYPE, DEPOSIT_MEMO_TYPE, STATE_VERSION,
 };

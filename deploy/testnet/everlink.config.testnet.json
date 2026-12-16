@@ -6,6 +6,7 @@
     "feeBps": 25,
     "feeFlat": "0",
     "minExpiryWindowMs": 8000,
+    "maxHoldMs": 120000,
     "maxPacketAmount": "1000000000",
     "probeCreditDrops": "10000",
     "devFaucetDrops": "0",
@@ -36,11 +37,14 @@
     "outChannelIdleRounds": 20000,
     "maxOutChannels": 20,
     "maxClusterPeers": 4,
+    "maxRouteHops": 4,
     "neighbourChannelSettleDelaySec": 3600,
-    "neighbourBalanceCapDrops": "500000",
+    "neighbourBalanceCapDrops": "2000000",
     "clusterHopWindowMs": 12000,
     "clusterPresenceRounds": 12,
-    "mailboxMaxEntries": 500
+    "mailboxMaxEntries": 500,
+    "minQuorum": 5,
+    "enforceQuorumTrust": true
   },
   "xahau": {
     "enabled": true,
@@ -49,8 +53,14 @@
     "factsEvery": 3,
     "momentSec": 3600
   },
+  "xrpl": {
+    "enabled": false,
+    "network": "testnet",
+    "rippleServer": "wss://s.altnet.rippletest.net:51233",
+    "masterAddress": null
+  },
   "nomad": {
-    "targetNodeCount": 3,
+    "targetNodeCount": 7,
     "lifeIncrMomentMinLimit": 4,
     "maxLifeMomentLimit": 12,
     "preferredHosts": [],

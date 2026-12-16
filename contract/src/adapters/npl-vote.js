@@ -6,7 +6,7 @@
 //
 // Every node broadcasts {e: election, d: data}; vote() resolves with all votes received
 // for that election once `expected` arrived or `timeoutMs` elapsed. Callers must reduce
-// the result deterministically (majority, min, max...) — never "first received".
+// the result deterministically (quorumMajority, median, ...) — never "first received".
 
 const crypto = require('crypto');
 
@@ -53,10 +53,36 @@ function digest(v) {
   return crypto.createHash('sha256').update(JSON.stringify(v)).digest('hex');
 }
 
-// Pick the value most nodes voted for; ties broken by digest order so every node agrees.
-function majority(votes) {
+// BFT supermajority quorum size: 2-of-3, 3-of-4, 4-of-5, 5-of-7, etc.
+function bftQuorum(expected) {
+  const n = Number(expected) || 0;
+  return n < 2 ? 1 : Math.max(2, Math.ceil((2 * n) / 3));
+}
+
+// One vote per sender (first vote wins) and optionally restricted to active UNL senders,
+// preventing a single Byzantine node from ballot-stuffing any NPL election.
+function dedupeVotes(votes, allowedSenders = null) {
+  const allowed = allowedSenders ? (allowedSenders instanceof Set ? allowedSenders : new Set(allowedSenders)) : null;
+  const seen = new Set();
+  const out = [];
+  for (const v of votes || []) {
+    if (!v || typeof v !== 'object') continue;
+    const sender = typeof v.sender === 'string' && v.sender ? v.sender : null;
+    if (sender) {
+      if (allowed && !allowed.has(sender)) continue;
+      if (seen.has(sender)) continue;
+      seen.add(sender);
+    }
+    out.push(v);
+  }
+  return out;
+}
+
+// Pick the value most distinct nodes voted for; ties broken by digest order so every node agrees.
+function majority(votes, allowedSenders = null) {
+  const unique = dedupeVotes(votes, allowedSenders);
   const tally = new Map();
-  for (const v of votes) {
+  for (const v of unique) {
     const d = digest(v.data);
     const t = tally.get(d) || { count: 0, value: v.data };
     t.count += 1; tally.set(d, t);
@@ -65,11 +91,12 @@ function majority(votes) {
   return ranked.length ? ranked[0][1].value : null;
 }
 
-// The value more than half of `expected` nodes voted for, or null: for results that every node
-// must apply identically, a plurality among a partial set of votes is not good enough.
-function strictMajority(votes, expected) {
+// The value more than half of `expected` distinct nodes voted for, or null: for results that
+// every node must apply identically, a plurality among a partial set of votes is not good enough.
+function strictMajority(votes, expected, allowedSenders = null) {
+  const unique = dedupeVotes(votes, allowedSenders);
   const tally = new Map();
-  for (const v of votes) {
+  for (const v of unique) {
     const d = digest(v.data);
     const t = tally.get(d) || { count: 0, value: v.data };
     t.count += 1; tally.set(d, t);
@@ -78,28 +105,69 @@ function strictMajority(votes, expected) {
   return null;
 }
 
+// BFT supermajority reduction: requires at least `customQuorum || bftQuorum(expected)` distinct
+// UNL nodes to agree on the exact value (e.g., 5-of-7 on a 7-node cluster, 2-of-3 on a 3-node
+// cluster). Returns null if no value reaches the BFT quorum.
+function quorumMajority(votes, expected, customQuorum = null, allowedSenders = null) {
+  const unique = dedupeVotes(votes, allowedSenders);
+  const req = Number.isInteger(customQuorum) && customQuorum > 0 ? customQuorum : bftQuorum(expected);
+  const tally = new Map();
+  for (const v of unique) {
+    const d = digest(v.data);
+    const t = tally.get(d) || { count: 0, value: v.data };
+    t.count += 1; tally.set(d, t);
+  }
+  const ranked = [...tally.entries()]
+    .filter(([, t]) => t.count >= req)
+    .sort((a, b) => b[1].count - a[1].count || (a[0] < b[0] ? -1 : 1));
+  return ranked.length ? ranked[0][1].value : null;
+}
+
+// BFT lower-median oracle reduction for FX rate quotes (`{ [assetId]: "<scaled BigInt string>" }`):
+// requires at least `bftQuorum(expected)` distinct UNL quotes per asset, sorts ascending as BigInt,
+// and picks index floor((k - 1) / 2). In a 5-of-7 cluster, up to 2 lying Byzantine nodes cannot
+// drag the median outside the honest range, and 1-tick DEX jitter across honest nodes never breaks
+// agreement.
+function reduceRateVotes(votes, expected, customQuorum = null, allowedSenders = null) {
+  const unique = dedupeVotes(votes, allowedSenders);
+  const req = Number.isInteger(customQuorum) && customQuorum > 0 ? customQuorum : bftQuorum(expected);
+  const assets = new Set();
+  for (const v of unique) {
+    if (v.data && typeof v.data === 'object') {
+      for (const k of Object.keys(v.data)) assets.add(k);
+    }
+  }
+  const out = {};
+  for (const a of [...assets].sort()) {
+    const vals = [];
+    for (const v of unique) {
+      const raw = v.data && v.data[a];
+      if (typeof raw !== 'string' && typeof raw !== 'number' && typeof raw !== 'bigint') continue;
+      const s = String(raw).trim();
+      if (!/^[0-9]{1,30}$/.test(s)) continue;
+      const b = BigInt(s);
+      if (b > 0n) vals.push(b);
+    }
+    if (vals.length < req) continue;
+    vals.sort((x, y) => (x < y ? -1 : x > y ? 1 : 0));
+    out[a] = vals[Math.floor((vals.length - 1) / 2)].toString(10);
+  }
+  return out;
+}
+
 // Per-field deterministic reduction for peering observations (`everlink-peering`).
 // Nodes read different endpoints of each neighbour, so whole-object majority would drop valid
 // threshold-signed pages whenever two nodes fail on different neighbours in the same round.
-//   * domains: unsigned account_info strings — require a strict majority per account.
+//   * domains: unsigned account_info strings — require a BFT quorum per account.
 //   * mailboxes: every proposed page was already verified under the neighbour's FROST threshold
 //     key (EVLH + EVLM) — pick the valid page with the newest head.round (ties broken by entry
 //     count descending, then canonical digest ascending).
-function reducePeeringVotes(votes, expected) {
-  const seen = new Set();
-  const unique = [];
-  for (const v of votes || []) {
-    if (!v || !v.data || typeof v.data !== 'object') continue;
-    const sender = typeof v.sender === 'string' ? v.sender : null;
-    if (sender) {
-      if (seen.has(sender)) continue;
-      seen.add(sender);
-    }
-    unique.push(v);
-  }
+function reducePeeringVotes(votes, expected, customQuorum = null, allowedSenders = null) {
+  const unique = dedupeVotes(votes, allowedSenders).filter((v) => v.data && typeof v.data === 'object');
   if (!unique.length) return {};
+  const req = Number.isInteger(customQuorum) && customQuorum > 0 ? customQuorum : bftQuorum(expected);
 
-  // Domains: per-account strict majority.
+  // Domains: per-account BFT quorum.
   const domainAccounts = new Set();
   for (const v of unique) {
     if (v.data.domains && typeof v.data.domains === 'object') {
@@ -114,8 +182,8 @@ function reducePeeringVotes(votes, expected) {
         perAcct.push({ sender: v.sender, data: v.data.domains[a] });
       }
     }
-    const agreed = strictMajority(perAcct, expected);
-    if (agreed !== null || perAcct.filter((x) => x.data === null).length * 2 > expected) {
+    const agreed = quorumMajority(perAcct, expected, req);
+    if (agreed !== null || perAcct.filter((x) => x.data === null).length >= req) {
       domains[a] = agreed;
     }
   }
@@ -152,4 +220,6 @@ function reducePeeringVotes(votes, expected) {
   return out;
 }
 
-module.exports = { busFor, majority, strictMajority, reducePeeringVotes, digest };
+module.exports = {
+  busFor, bftQuorum, dedupeVotes, majority, strictMajority, quorumMajority, reduceRateVotes, reducePeeringVotes, digest,
+};
