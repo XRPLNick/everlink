@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 264" width="920" height="264" role="img" aria-label="Everlink multi-hop cross-ledger architecture: Alice on XRP through 5-of-7 FROST Clusters A, B, and C to Bob on USD IOU across XRPL and Xahau">
+  <defs>
+    <marker id="arr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 1L7 4L0 7Z" fill="#64748B"/>
+    </marker>
+    <marker id="arr-accent" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 1L7 4L0 7Z" fill="#E11D48"/>
+    </marker>
+    <clipPath id="clip-a"><rect x="184" y="50" width="152" height="96" rx="6"/></clipPath>
+    <clipPath id="clip-b"><rect x="380" y="50" width="160" height="96" rx="6"/></clipPath>
+    <clipPath id="clip-c"><rect x="584" y="50" width="152" height="96" rx="6"/></clipPath>
+  </defs>
+
+  <!-- Swiss Editorial Header Rule -->
+  <text x="16" y="20" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="1.4" fill="#64748B">MULTI-HOP &amp; CROSS-LEDGER ILP/STREAM TOPOLOGY</text>
+  <text x="904" y="20" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="1.2" fill="#E11D48">5-OF-7 FROST BFT · RFC-27 / RFC-39</text>
+  <line x1="16" y1="30" x2="904" y2="30" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- Vertical Ledger Verification Lines -->
+  <g stroke="#CBD5E1" stroke-width="1.2" stroke-dasharray="3 3">
+    <line x1="260" y1="146" x2="260" y2="188"/>
+    <line x1="426" y1="146" x2="426" y2="188"/>
+    <line x1="494" y1="146" x2="494" y2="188"/>
+    <line x1="660" y1="146" x2="660" y2="188"/>
+  </g>
+  <circle cx="260" cy="188" r="2.8" fill="#64748B"/>
+  <circle cx="426" cy="188" r="2.8" fill="#E11D48"/>
+  <circle cx="494" cy="188" r="2.8" fill="#E11D48"/>
+  <circle cx="660" cy="188" r="2.8" fill="#64748B"/>
+
+  <!-- Horizontal ILP / Claim Connectors -->
+  <g stroke="#64748B" stroke-width="1.4" fill="none">
+    <line x1="140" y1="98" x2="181" y2="98" marker-end="url(#arr)"/>
+    <line x1="336" y1="98" x2="377" y2="98" stroke="#E11D48" marker-end="url(#arr-accent)"/>
+    <line x1="540" y1="98" x2="581" y2="98" stroke="#E11D48" marker-end="url(#arr-accent)"/>
+    <line x1="736" y1="98" x2="777" y2="98" marker-end="url(#arr)"/>
+  </g>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9" font-weight="600" text-anchor="middle" fill="#64748B">
+    <text x="162" y="88">ILP</text>
+    <text x="162" y="114">Claim</text>
+    <text x="358" y="88" fill="#E11D48">XRPL</text>
+    <text x="358" y="114">Page</text>
+    <text x="562" y="88" fill="#E11D48">Xahau</text>
+    <text x="562" y="114">Page</text>
+    <text x="758" y="88">ILP</text>
+    <text x="758" y="114">IOU</text>
+  </g>
+
+  <!-- Node 1: Alice -->
+  <g>
+    <rect x="16" y="50" width="124" height="96" rx="6" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+    <text x="30" y="72" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" letter-spacing="0.8" fill="#64748B">SENDER</text>
+    <text x="30" y="96" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#0B0F19">Alice</text>
+    <text x="30" y="113" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#475569">STREAM client</text>
+    <rect x="30" y="122" width="44" height="16" rx="3" fill="#F1F5F9"/>
+    <text x="52" y="133.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#334155">XRP</text>
+  </g>
+
+  <!-- Node 2: Cluster A -->
+  <g>
+    <rect x="184" y="50" width="152" height="96" rx="6" fill="#FFFFFF"/>
+    <rect x="184" y="50" width="152" height="3" fill="#0B0F19" opacity="0.22" clip-path="url(#clip-a)"/>
+    <rect x="184" y="50" width="152" height="96" rx="6" fill="none" stroke="#CBD5E1" stroke-width="1"/>
+    <text x="198" y="72" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" letter-spacing="0.8" fill="#64748B">5-OF-7 FROST</text>
+    <text x="198" y="96" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#0B0F19">Cluster A</text>
+    <text x="198" y="113" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#475569">XRPL ingress</text>
+    <text x="198" y="133" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#64748B">7 hosts · 0 admins</text>
+  </g>
+
+  <!-- Node 3: Cluster B (Bridge Highlight) -->
+  <g>
+    <rect x="380" y="50" width="160" height="96" rx="6" fill="#FFF9FA"/>
+    <rect x="380" y="50" width="160" height="3.5" fill="#E11D48" clip-path="url(#clip-b)"/>
+    <rect x="380" y="50" width="160" height="96" rx="6" fill="none" stroke="#E11D48" stroke-width="1.2"/>
+    <rect x="394" y="61" width="112" height="15" rx="3" fill="rgba(225,29,72,0.09)"/>
+    <text x="450" y="71.8" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9" font-weight="700" letter-spacing="0.6" fill="#E11D48">BRIDGE · DEX FX</text>
+    <text x="394" y="97" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#0B0F19">Cluster B</text>
+    <text x="394" y="114" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#475569">XRPL ↔ Xahau hop</text>
+    <text x="394" y="133" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#64748B">BFT-median FX rate</text>
+  </g>
+
+  <!-- Node 4: Cluster C -->
+  <g>
+    <rect x="584" y="50" width="152" height="96" rx="6" fill="#FFFFFF"/>
+    <rect x="584" y="50" width="152" height="3" fill="#0B0F19" opacity="0.22" clip-path="url(#clip-c)"/>
+    <rect x="584" y="50" width="152" height="96" rx="6" fill="none" stroke="#CBD5E1" stroke-width="1"/>
+    <text x="598" y="72" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" letter-spacing="0.8" fill="#64748B">5-OF-7 FROST</text>
+    <text x="598" y="96" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#0B0F19">Cluster C</text>
+    <text x="598" y="113" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#475569">Xahau egress</text>
+    <text x="598" y="133" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#64748B">7 hosts · 0 admins</text>
+  </g>
+
+  <!-- Node 5: Bob -->
+  <g>
+    <rect x="780" y="50" width="124" height="96" rx="6" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+    <text x="794" y="72" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" letter-spacing="0.8" fill="#64748B">RECEIVER</text>
+    <text x="794" y="96" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#0B0F19">Bob</text>
+    <text x="794" y="113" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#475569">STREAM server</text>
+    <rect x="794" y="122" width="60" height="16" rx="3" fill="#F1F5F9"/>
+    <text x="824" y="133.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600" fill="#334155">USD IOU</text>
+  </g>
+
+  <!-- Bottom Settlement Layer: XRPL Ledger -->
+  <g>
+    <rect x="184" y="188" width="268" height="60" rx="6" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
+    <text x="200" y="210" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="0.9" fill="#0B0F19">XRPL LEDGER</text>
+    <text x="200" y="229" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#475569">5-of-7 Multisig · XRP Channels · DEX Oracle</text>
+  </g>
+
+  <!-- Bottom Settlement Layer: Xahau Ledger -->
+  <g>
+    <rect x="468" y="188" width="268" height="60" rx="6" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
+    <text x="484" y="210" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="0.9" fill="#0B0F19">XAHAU LEDGER</text>
+    <text x="484" y="229" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#475569">5-of-7 Multisig · XAH · IOUs · EVR Leases</text>
+  </g>
+</svg>
