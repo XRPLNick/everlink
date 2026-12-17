@@ -55,6 +55,7 @@ Every cluster runs identical deterministic state across seven independent Everno
 | **Channel-Bonded Multi-Hop** | Clusters discover neighbours from ledger `Domain` records, exchange FROST-signed mailbox pages, and verify every onward transit channel on-ledger before routing. |
 | **Cross-Ledger & Multi-Asset** | Converts natively across `XRP`, `XAH`, and issued currencies (`USD`, `RLUSD`, `EUR`) using a 5-of-7 BFT-median DEX oracle, exact `BigInt` math, and RFC-39 STREAM receipts. |
 | **Self-Funding & Last Will** | Renews its own Evernode leases in `EVR` from earned routing fees, automatically refunds every peer if hosting nears expiry, and upgrades only via a 7-day succession notice. |
+| **Autonomous Dassie Hub v2** | Byte-exact [Dassie Settlement Hub v2](docs/dassie-hub-evernode.md) prototype (`hub/`) on a 7-host (`3f+1`) Evernode cluster: wire-speed P2P holds, Protocol v2 `Release`/`Dispute`, §8 `reconfigure`, and Last Will → §9 Payout Set. |
 | **Passive Liquidity Pool** | Anyone can supply float for pro-rata fee revenue and withdraw against free liquidity without governance or custody privileges. |
 
 ## Quickstart
@@ -66,7 +67,7 @@ npm install --ignore-scripts
 npm test
 ```
 
-Runs the full **100-test suite** covering the deterministic core, Zero-Admin UNL Fuse, Verified-Heir guard, 5-of-7 FROST DKG/re-keying, async ledger prefetch, windowed STREAM pipelining, stateless SPSP/Open Payments/HTTP/BTP gateway, multi-hop routing, and dual-ledger `XRPL ↔ Xahau` settlement.
+Runs the full **106-test suite** covering the deterministic core, Zero-Admin UNL Fuse, Verified-Heir guard, 5-of-7 FROST DKG/re-keying, async ledger prefetch, windowed STREAM pipelining, stateless SPSP/Open Payments/HTTP/BTP gateway, Autonomous Dassie Settlement Hub v2, multi-hop routing, and dual-ledger `XRPL ↔ Xahau` settlement.
 
 ### Interactive Simulations
 
@@ -75,6 +76,7 @@ npm run demo              # Single-cluster ILP/STREAM payment & self-funding cyc
 npm run demo:multihop     # 3-cluster multi-hop payment (Alice -> A -> B -> C -> Bob)
 npm run demo:crossledger  # 21-node (3x 5-of-7) cross-ledger payment (XRP -> XAH -> USD IOU)
 npm run demo:gateway      # Stateless SPSP / Open Payments / ILP-over-HTTP / BTP 2.0 gateway demo
+npm run demo:dassie-hub   # 7-host (5-of-7 BFT) Autonomous Dassie Settlement Hub v2 on Evernode
 npm run plan:dual-ledger  # Dry-run synchronized 5-of-7 Xahau + XRPL (XRP + RLUSD) vault plan
 ```
 
@@ -90,6 +92,7 @@ npm run deploy:mainnet    # Cross-platform Evernode CLI (default 5-of-7 cluster)
 | Directory | Contents |
 |---|---|
 | [`contract/`](contract/) | HotPocket smart contract — deterministic core, Xahau/XRPL bridge, FROST threshold key, and `ncc` bundle |
+| [`hub/`](hub/) | Autonomous Dassie Settlement Hub v2 — byte-exact `digest`/`promise`, sans-IO state machine, P2P hold sessions, and 7-host Evernode bridge |
 | [`plugin/`](plugin/) | `ilp-plugin-hotpocket` — ILP plugin, auto-claim redemption watcher, and RFC-39 STREAM receipt verifier |
 | [`sim/`](sim/) | In-process HotPocket cluster simulator, mock Xahau/XRPL ledgers, and runnable end-to-end demos |
 | [`deploy/`](deploy/) | Cross-platform Node/Bash deployment kits for local (`hpdevkit`) and Evernode (`evdevkit`) |
@@ -105,6 +108,7 @@ npm run deploy:mainnet    # Cross-platform Evernode CLI (default 5-of-7 cluster)
 | [Money & Risk](docs/money.md) | Channels, claims, FX & IOUs, liquidity pool, self-funding, last will, and succession |
 | [Peering & Multi-Hop](docs/peering.md) | FROST threshold keys, signed mailbox pages, and channel-bonded routing |
 | [Configuration](docs/configuration.md) · [Deploying](deploy/README.md) | `everlink.config.json` reference, 5-of-7 host selection, and deployment walkthrough |
+| [Dassie Settlement Hub](docs/dassie-hub-evernode.md) | Running Autonomous Dassie Settlement Hubs v2 on 7-host (`3f+1`) Evernode clusters |
 | [Mainnet Proof](docs/proof.md) | Independently verifiable Xahau mainnet transaction hashes and decoded packet traces |
 
 ## License

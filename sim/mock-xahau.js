@@ -204,6 +204,8 @@ class MockXahau {
       }
       case 'AccountSet': {
         if (tx.Domain !== undefined) from.domain = Buffer.from(String(tx.Domain), 'hex').toString('utf8');
+        if (Number(tx.SetFlag) === 1) from.flags = (from.flags || 0) | 0x00020000;
+        if (Number(tx.ClearFlag) === 1) from.flags = (from.flags || 0) & ~0x00020000;
         if (Number(tx.SetFlag) === 4) from.flags = (from.flags || 0) | 0x00100000;
         if (Number(tx.ClearFlag) === 4) from.flags = (from.flags || 0) & ~0x00100000;
         from.balance -= fee;
