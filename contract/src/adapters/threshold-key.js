@@ -41,11 +41,11 @@ const crypto = require('crypto');
 const { ed25519, ed25519_FROST: FROST } = require('@noble/curves/ed25519.js');
 
 const KEY_FILE = 'everlink-key.json';
-const VOTE_TIMEOUT_MS = 4000;      // NPL among healthy nodes answers in well under a second
+const VOTE_TIMEOUT_MS = 5000;      // transcontinental 7-node NPL exchanges (FROST runs at t=0ms with zero RPC stagger)
 const RETRY_ROUNDS = 20;           // after a failed key generation (a node missing): try again after this many rounds
 const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex');
 
-const KEY_TIMEOUT_MS = 14000;     // the whole of ensure() must fit in the bridge's observe budget with room for the ledger
+const KEY_TIMEOUT_MS = 16000;     // the whole of ensure() must fit in the bridge's observe budget with room for the ledger
 
 const hex = (u8) => Buffer.from(u8).toString('hex');
 const bytes = (h) => Uint8Array.from(Buffer.from(h, 'hex'));

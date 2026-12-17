@@ -35,7 +35,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { bftQuorum, quorumMajority, reducePeeringVotes, reduceRateVotes, digest } = require('./npl-vote');
+const { bftQuorum, quorumMajority, reduceLedgerFacts, reducePeeringVotes, reduceRateVotes, digest } = require('./npl-vote');
 const { ThresholdKey } = require('./threshold-key');
 const claims = require('../core/claims');
 const { signingData: claimSigningData } = claims;
@@ -327,7 +327,7 @@ class XahauBridge {
     };
     const ratesDue = ledgerDue && this._nonBaseAssets().length > 0;
     const [ledger, peering, rates] = await Promise.all([
-      ledgerDue ? this._observeLedger(ctx, state, stateDir, mark).then((local) => agree('everlink-facts', local)) : Promise.resolve(null),
+      ledgerDue ? this._observeLedger(ctx, state, stateDir, mark).then((local) => agree('everlink-facts', local, reduceLedgerFacts)) : Promise.resolve(null),
       peeringDue ? this._observePeering(ctx, state, mark).then((local) => agree('everlink-peering', local, reducePeeringVotes)) : Promise.resolve(null),
       ratesDue ? this._observeRates(ctx, state, mark).then((local) => agree('everlink-rates', local, reduceRateVotes)) : Promise.resolve(null),
     ]);
@@ -398,50 +398,63 @@ class XahauBridge {
   }
 
   async _observeLedger(ctx, state, stateDir, mark) {
+    // Run FROST DKG / key-check FIRST (pure local NPL + CPU) before touching Xahau RPCs so all
+    // globally distributed nodes enter everlink-key-${lcl} simultaneously with zero network stagger.
+    let thresholdKeyFact = null;
+    if (this.keyDir) {
+      try {
+        const tk = await this._keyFor(ctx).ensure(ctx, state, this._voter(ctx));
+        if (tk) { thresholdKeyFact = tk; mark(`threshold key: epoch ${tk.epoch} ${tk.pub.slice(0, 14)}…`); }
+      } catch (e) { mark(`threshold key unavailable: ${String(e && e.message ? e.message : e).slice(0, 160)}`); }
+    }
+
     mark('xrpl init');
     const xrpl = await this._xrpl(ctx);
     const acc = xrpl.xrplAcc;
     mark('xrpl ready');
 
-    // The cluster's own hosting (null when there is no cluster.json, e.g. a local run).
-    let lease = null; let clock = null; let leaseNote = null; let quorum = null;
-    try {
-      const l = await this._leaseFact(ctx, xrpl, state, stateDir);
-      lease = l.lease; clock = l.clock; leaseNote = l.reason || null; quorum = l.quorum || null;
-      if (leaseNote) mark(`lease fact: ${leaseNote}`);
-    } catch (e) { leaseNote = 'unavailable'; mark(`lease fact unavailable: ${String(e && e.message ? e.message : e).slice(0, 160)}`); } // a constant note keeps the votes aligned
+    // Run independent Xahau read RPCs concurrently so high-RTT hosts across continents finish in
+    // one round-trip window instead of stacking 6 sequential WebSocket waits.
+    const [leaseRes, reconciled, inheritedRes, info, serverInfo, objects, evrLines] = await Promise.all([
+      Promise.resolve().then(() => this._leaseFact(ctx, xrpl, state, stateDir)).catch((e) => {
+        mark(`lease fact unavailable: ${String(e && e.message ? e.message : e).slice(0, 160)}`);
+        return { lease: null, clock: null, reason: 'unavailable', quorum: null }; // a constant note keeps the votes aligned
+      }),
+      Promise.resolve().then(() => this._reconcile(ctx, xrpl, state)).catch((e) => {
+        mark(`reconciliation unavailable: ${String(e && e.message ? e.message : e).slice(0, 160)}`);
+        return [];
+      }),
+      this.predecessor
+        ? Promise.resolve().then(() => this._inherited(xrpl, state)).catch((e) => {
+            mark(`inheritance scan unavailable: ${String(e && e.message ? e.message : e).slice(0, 160)}`);
+            return { inherited: null, scannedTo: undefined };
+          })
+        : Promise.resolve({ inherited: null, scannedTo: undefined }),
+      acc.getInfo(),
+      Promise.resolve().then(() => (xrpl.xrplApi && typeof xrpl.xrplApi.getServerInfo === 'function' ? xrpl.xrplApi.getServerInfo() : null)).catch(() => null),
+      acc.getAccountObjects({ type: 'payment_channel' }),
+      this.evrIssuer ? Promise.resolve().then(() => acc.getTrustLines('EVR', this.evrIssuer)) : Promise.resolve([]),
+    ]);
 
-    // Payouts a previous round planned but never recorded as submitted (it died in between):
-    // look for them on the ledger by their memo before the core decides anything about them.
-    let reconciled = [];
-    try { reconciled = await this._reconcile(ctx, xrpl, state); } catch (e) { mark(`reconciliation unavailable: ${String(e && e.message ? e.message : e).slice(0, 160)}`); }
+    const lease = leaseRes.lease;
+    const clock = leaseRes.clock;
+    const leaseNote = leaseRes.reason || null;
+    const quorum = leaseRes.quorum || null;
+    if (leaseNote && leaseNote !== 'unavailable') mark(`lease fact: ${leaseNote}`);
 
-    // Balances the predecessor cluster handed over: its Payments to this account that carry a
-    // peer's key. Scanned from a little before the last agreed point, so nothing slips through
-    // between observations; the core credits each hash once.
-    let inherited = null; let inheritedScannedTo;
-    if (this.predecessor) {
-      try {
-        const r2 = await this._inherited(xrpl, state);
-        inherited = r2.inherited; inheritedScannedTo = r2.scannedTo;
-        if (inherited.length) mark(`inherited: ${inherited.length} payment(s) from ${this.predecessor}`);
-      } catch (e) { mark(`inheritance scan unavailable: ${String(e && e.message ? e.message : e).slice(0, 160)}`); }
-    }
+    const inherited = inheritedRes.inherited;
+    const inheritedScannedTo = inheritedRes.scannedTo;
+    if (inherited && inherited.length) mark(`inherited: ${inherited.length} payment(s) from ${this.predecessor}`);
 
-    // --- local observation (differs per node in timing, hence the vote below) ---
-    const info = await acc.getInfo();
     // The ledger's reserve for this account (base + owner count x increment): what the last will
     // and a hand-over must leave behind, which grows with every lease token and trust line.
     let accountReserve = null;
-    try {
-      const si = await xrpl.xrplApi.getServerInfo();
-      const vl = si && si.info && si.info.validated_ledger;
-      const base = vl && Number(vl.reserve_base_xrp); const inc = vl && Number(vl.reserve_inc_xrp);
-      if (Number.isFinite(base) && Number.isFinite(inc) && Number.isFinite(Number(info.OwnerCount))) accountReserve = String(Math.round((base + inc * Number(info.OwnerCount)) * 1e6));
-    } catch (e) { /* not this round */ }
-    const objects = await acc.getAccountObjects({ type: 'payment_channel' });
+    const vl = serverInfo && serverInfo.info && serverInfo.info.validated_ledger;
+    const base = vl && Number(vl.reserve_base_xrp); const inc = vl && Number(vl.reserve_inc_xrp);
+    if (Number.isFinite(base) && Number.isFinite(inc) && Number.isFinite(Number(info.OwnerCount))) accountReserve = String(Math.round((base + inc * Number(info.OwnerCount)) * 1e6));
+
     // Every channel of the account: the ones paying in (destination) and ours paying out (source).
-    const channels = objects
+    const channels = (objects || [])
       .filter((o) => o.LedgerEntryType === 'PayChannel' && (o.Destination === this.master || o.Account === this.master))
       .map((o) => ({
         id: o.index, account: o.Account, destination: o.Destination, destinationTag: o.DestinationTag === undefined ? null : o.DestinationTag,
@@ -449,11 +462,7 @@ class XahauBridge {
         settleDelay: o.SettleDelay, expiration: o.Expiration ? rippleToMs(o.Expiration) : null,
       }))
       .sort((a, b) => (a.id < b.id ? -1 : 1));
-    let evrBalance = '0';
-    if (this.evrIssuer) {
-      const lines = await acc.getTrustLines('EVR', this.evrIssuer);
-      if (lines.length) evrBalance = String(lines[0].balance);
-    }
+    const evrBalance = evrLines && evrLines.length ? String(evrLines[0].balance) : '0';
     const known = knownHashes(state);
     const validated = xrpl.getValidatedTransactions().filter((t) => known.has(t.hash));
     const pending = new Set(xrpl.getPendingTransactions().map((t) => t.hash));
@@ -485,14 +494,8 @@ class XahauBridge {
     local.ownDomain = info.Domain ? Buffer.from(String(info.Domain), 'hex').toString('utf8') : null;
     const endpoints = this._endpoints(stateDir);
     if (endpoints.length) local.endpoints = endpoints;
-    // The cluster's key: generated by the nodes among themselves when there is none (or the
-    // set of nodes changed), and voted in with the rest of the facts once everyone holds it.
-    if (this.keyDir) {
-      try {
-        const tk = await this._keyFor(ctx).ensure(ctx, state, this._voter(ctx));
-        if (tk) { local.thresholdKey = tk; mark(`threshold key: epoch ${tk.epoch} ${tk.pub.slice(0, 14)}…`); }
-      } catch (e) { mark(`threshold key unavailable: ${String(e && e.message ? e.message : e).slice(0, 160)}`); }
-    }
+    // Attach the FROST threshold key generated/verified at the top of _observeLedger.
+    if (thresholdKeyFact) local.thresholdKey = thresholdKeyFact;
     if (inherited) { local.inherited = inherited; local.inheritedScannedTo = inheritedScannedTo; }
     // Multi-hop transit channels requested by the core: verified directly on the ledger (Xahau or
     // XRPL) so a neighbour's route announcement is believed only where real money is locked.
@@ -626,11 +629,11 @@ class XahauBridge {
   }
 
   async submit(ctx, intents, { stateDir = null } = {}) {
-    const xrpl = await this._xrpl(ctx);
     const results = [];
     // Payouts by claim, and messages to neighbours: one signing exchange under the cluster's key
-    // for the round's batch. What the quorum did not sign this round is reported as such; the
-    // core asks again.
+    // for the round's batch. Run BEFORE connecting to Xahau so all global nodes enter FROST
+    // signing simultaneously without WebSocket connection stagger (and pure claim/page signing
+    // rounds avoid opening a Xahau connection altogether).
     const claims = intents.filter((i) => i.kind === 'claim');
     const signs = intents.filter((i) => i.kind === 'sign');
     if (claims.length || signs.length) {
@@ -645,6 +648,8 @@ class XahauBridge {
         results.push(all ? { id: sg.id, ok: true, sigs: got } : { id: sg.id, ok: false, error: 'no signature this round' });
       }
     }
+    const hasLedgerIntents = intents.some((i) => i.kind !== 'claim' && i.kind !== 'sign');
+    const xrpl = hasLedgerIntents ? await this._xrpl(ctx) : null;
     for (const intent of intents) {
       if (intent.kind === 'claim' || intent.kind === 'sign') continue;
       if (intent.kind === 'extend') { results.push(await this._extend(ctx, intent, stateDir)); continue; }
@@ -720,7 +725,26 @@ class XahauBridge {
     try {
       let timer;
       const gate = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`renewal abandoned after ${EXTEND_TIMEOUT_MS} ms`)), EXTEND_TIMEOUT_MS); });
-      const res = await Promise.race([r.evernodeContext.extendSubmit(node.host, intent.moments, node.name), gate]).finally(() => clearTimeout(timer));
+      const submitRoundedExtend = async () => {
+        if (r.xrplContext && r.xrplContext.xrplAcc && typeof r.xrplContext.multiSignAndSubmitTransaction === 'function' && typeof r.evernodeContext.decodeLeaseTokenUri === 'function') {
+          const evernode = require('evernode-js-client');
+          const tokens = (await r.xrplContext.xrplAcc.getURITokens()) || [];
+          const leaseToken = tokens.find((t) => t.index === node.name);
+          if (!leaseToken) throw new Error('No lease token for given token id');
+          const uriInfo = r.evernodeContext.decodeLeaseTokenUri(leaseToken.URI);
+          const exactEvr = formatEvrLeaseProduct(uriInfo.leaseAmount, intent.moments);
+          const tenantClient = new evernode.TenantClient(r.xrplContext.xrplAcc.address);
+          await tenantClient.connect();
+          try {
+            const prepared = await tenantClient.prepareExtendLeaseTransaction(node.host, exactEvr, node.name);
+            return await r.xrplContext.multiSignAndSubmitTransaction(prepared);
+          } finally {
+            await tenantClient.disconnect().catch(() => {});
+          }
+        }
+        return r.evernodeContext.extendSubmit(node.host, intent.moments, node.name);
+      };
+      const res = await Promise.race([submitRoundedExtend(), gate]).finally(() => clearTimeout(timer));
       const code = res && res.resultCode;
       const ok = code === 'tesSUCCESS' || code === 'tefALREADY' || code === 'tefPAST_SEQ';
       if (ok) {
@@ -1446,10 +1470,16 @@ function assessQuorumTrust({ nodes = [], signerList = null, minQuorum = null, ho
   };
 }
 
+function formatEvrLeaseProduct(leaseAmount, moments) {
+  const prod = Number(leaseAmount) * Number(moments);
+  if (!Number.isFinite(prod) || prod <= 0) throw new Error(`invalid EVR lease product: ${leaseAmount} * ${moments}`);
+  return Number(prod.toFixed(8)).toString();
+}
+
 const RIPPLE_EPOCH_MS = 946684800000;
 function rippleToMs(rippleSeconds) { return RIPPLE_EPOCH_MS + rippleSeconds * 1000; }
 
 module.exports = {
-  XahauBridge, leaseDeadline, nodeExpiryMs, operatorDomainOf, subnet24Of, assessQuorumTrust,
+  XahauBridge, leaseDeadline, nodeExpiryMs, operatorDomainOf, subnet24Of, assessQuorumTrust, formatEvrLeaseProduct,
   EVERNODE_CACHE_FILE, LEASE_TIMESTAMP_SLACK_SEC, LEDGERS_UNTIL_LOST,
 };

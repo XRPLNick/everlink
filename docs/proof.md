@@ -433,3 +433,88 @@ account with it; its successor renewed all three of its leases in its second min
 retry that the death taught, and again a day later with nobody watching. One unattended
 renewal is a day, not a habit — the account's transaction list will show whether the habit
 holds, and nothing but the cluster can add to it.
+
+---
+
+## December 2026: three 5-of-7 FROST clusters (21 hosts) and the first channel-bonded multi-hop payment
+
+On 17 December 2026 (`04:25–07:01 UTC`), Everlink was deployed on Xahau mainnet and Evernode mainnet across **three autonomous 5-of-7 FROST BFT clusters spanning 21 strictly distinct Evernode hosts** (7 independent hosts and 7 distinct operator domains per cluster, `enforceQuorumTrust: true`, `maxOperatorWeight: 1`) and executed a live, channel-bonded multi-hop `ILP/STREAM` payment with **zero direct `A ↔ C` channels** on the ledger:
+
+```text
+Alice (rMs8mAc47QKF7V5H99Gk5iwWnqiAy7DNQz)
+  └─▶ Cluster A (rp8s4HcyVxwgj7BUqg1aBivb7qWzoKEtnT · 5-of-7 FROST · maxClusterPeers=1)
+        └─▶ Cluster B (rUAkeK74pPLVtJhSnc25GEkQ6Zya2xVde4 · 5-of-7 FROST · maxClusterPeers=2)
+              └─▶ Cluster C (rU4dNSPyCz3pwyqAT4tUNBwUPP1Tu2yU6e · 5-of-7 FROST · maxClusterPeers=1)
+                    └─▶ Bob (r47XieYAj2YTEwPSwa4EBYjRGXGa7bEa2t)
+```
+
+Cluster A and Cluster C were each constrained to `maxClusterPeers: 1` (each may maintain at most one neighbour channel — to Cluster B), while Cluster B ran with `maxClusterPeers: 2`. Cluster A learned Cluster C's reachability solely from Cluster B's FROST-signed mailbox head and verified Cluster B's `1.5 XAH` onward channel to Cluster C directly on Xahau mainnet (`57E7E26820939AF65FCCC4ACF825008E374E5E23E1905ADB76E0805EB1B36B9E`) before routing a single drop. Every cluster account kept its master key active for post-test fund recovery while every cluster action below was executed strictly by the hosts' 5-of-7 multisig quorum (`SigningPubKey: ""`, 5–7 independent host signers on each transaction).
+
+### The three 5-of-7 FROST clusters
+
+| Cluster | Xahau Account | 5-of-7 FROST Threshold Public Key | Quorum Audit | `SignerListSet` | `AccountSet` (`Domain`, 7 signers) |
+|---|---|---|---|---|---|
+| **Cluster A** (`maxClusterPeers=1`) | [`rp8s4HcyVxwgj7BUqg1aBivb7qWzoKEtnT`](https://xahauexplorer.com/account/rp8s4HcyVxwgj7BUqg1aBivb7qWzoKEtnT) | `ED90678C07004D87895EF487EDA1C1BFDDC63752A0E11E576DAF518A21CD195B0A` | `trusted: true` (7 hosts / 7 operators / quorum 5) | [`9CDFDAC7…`](https://xahauexplorer.com/tx/9CDFDAC71FCF8398E70764C69ACDCDE648A1944B5601DE30C766AF1102A05AFF) (L 27,898,050) | [`0931E2C4…`](https://xahauexplorer.com/tx/0931E2C45FFAF6E5E9C18DC1FD720A1D03D318C5E8066437919AC181F9780863) (L 27,898,177) |
+| **Cluster B** (`maxClusterPeers=2`) | [`rUAkeK74pPLVtJhSnc25GEkQ6Zya2xVde4`](https://xahauexplorer.com/account/rUAkeK74pPLVtJhSnc25GEkQ6Zya2xVde4) | `ED0B6696A4C95BE6F9B1298C01834FED38C7A45F065676DC6E45D00A5EAAF95712` | `trusted: true` (7 hosts / 7 operators / quorum 5) | [`3CB11DDF…`](https://xahauexplorer.com/tx/3CB11DDF25893396459C7125BA6AE3DA7564744379305DBBB990EB9DA1CE4DBD) (L 27,898,799) | [`224709D2…`](https://xahauexplorer.com/tx/224709D22B4176EA529C6AC2BADA18D5211FFD3F22A6E0CA3ADF2E0F685D6766) (L 27,898,898) |
+| **Cluster C** (`maxClusterPeers=1`) | [`rU4dNSPyCz3pwyqAT4tUNBwUPP1Tu2yU6e`](https://xahauexplorer.com/account/rU4dNSPyCz3pwyqAT4tUNBwUPP1Tu2yU6e) | `ED16F35EDCE7D515714EC01F78D4A383BE98A2B2221083FBA5F5305E97168939FA` | `trusted: true` (7 hosts / 7 operators / quorum 5) | [`2168B23A…`](https://xahauexplorer.com/tx/2168B23A78E0491B3CA4B9BB1A06F5501EB0454C9D4FDBBB063B7CB19C4A9B3A) (L 27,899,499) | [`C429628B…`](https://xahauexplorer.com/tx/C429628BABC1E90C7A16C25CF87FC919C059D8D5397F5F73CA16F115BE1D51EC) (L 27,899,599) |
+
+### All 21 strictly distinct Evernode mainnet hosts
+
+| Cluster | Node | Endpoint | Evernode Host Account | Host-Generated Signer Account |
+|---|---|---|---|---|
+| Cluster A | `n0` | `evernode24.kimchinodes.online:26431` | `rBqcrACjUjrjSctsKcZrHjMwTgLEcYwB7C` | `rGjP5rRhGAaW2wSstV4Tg4J9aJFGEcpGp3` |
+| Cluster A | `n1` | `hillsboro-or.evernode.solonation.io:26203` | `rwHhoZRHj1m66a5Yzpe4SCc8zBvuceo4UQ` | `rsggj55cgiNu1ie33RCboFUfpPzmDxFGbP` |
+| Cluster A | `n2` | `node4.evernode-nl.info:26472` | `rJAj7XE7UDSQ3ctjsbvRqWtQE7ZYGw4mBf` | `raZ4igQzjvG2Er9pKyxsy4U7iSvP99A1Kn` |
+| Cluster A | `n3` | `dapps-dev16.geveo.com:26205` | `rNpEx2BKr3oqbNnvLTCZf2MBJTSvEA5vGR` | `rHP3E3Q3uaWypkAbRGDythtGNZZJbATqKp` |
+| Cluster A | `n4` | `evernd4.everxrpl.com:26202` | `r45bQ6zHpPdCySvS9YCRXYB3FxyUztwjGA` | `raA3h85a1xBioex5LVZQttZDbEvV4LYYbJ` |
+| Cluster A | `n5` | `lemniscate.redlava.org:26203` | `r4zfEW1rt9vSAb6VRb5WQz5C2p241cLA8M` | `rpGF7wAbpBoKmmiYL19LCzRa2tMMfhrsgX` |
+| Cluster A | `n6` | `www.fro956.xyz:26201` | `rUHqW9jZgjNqT8tteC8Cwq2DKdNgK8igdU` | `rTrHkdhmf6XU7NutXQCQZTBaYPWg63Vzj` |
+| Cluster B | `n0` | `evernode-nl.info:26384` | `r4sjZewh2UuBM1PP9bKq28YUKq4a2D7yns` | `r3dYNAydKMn9AkF9jiCyXtBSnWEm4dtq8j` |
+| Cluster B | `n1` | `host1.evrnode.fun:26206` | `rKZpesqJSzqs4SsoAB1rz4quWNGdcbDUYy` | `rHDcQTJZ6JnBePGVCRX8xtDTUsnYo5mv9n` |
+| Cluster B | `n2` | `www.nvevernodez.com:26203` | `rN9uXWVjcB6qUckKeGYz7kkK2Q4zHKkjMm` | `r4EVyjr5GxXjZcpxcgt9NbRb4AM82QE64R` |
+| Cluster B | `n3` | `aleph-null.redlava.org:26203` | `rhj2R2Ho18ipMeS8euyuMWVgPjXsgnD52q` | `rPBV9UWg792X5QBFyJccjx4PdiRuhitEzA` |
+| Cluster B | `n4` | `evernd2.everxrpl.com:26201` | `r3HJHT8zQXdaR874K4MjNbyUTLPxrdvvWB` | `rHp8cYs767oYE3TtJzAF7TjbM9ERcVTgpR` |
+| Cluster B | `n5` | `evernode35.cosecant.info:26203` | `rPXf6xyJ3Hf6RNnH2AWUV6MxjyBg4HoLr8` | `rPpbE4ptCDSB4Br3uv2pX2r7x37gBLwxX1` |
+| Cluster B | `n6` | `evernode4.theflow123.store:26210` | `rK3CRg3CpUiw7H8w1pfpd4DsNYHDAWbNP` | `rHzSZEyNaBkcesExhY3zTCzeBep1kyeJ5m` |
+| Cluster C | `n0` | `host33.evrnode.fun:26230` | `rhoJBzHQgbjoBv3LnL43wr46bk8SCaUd6c` | `rnoWnrt7z4LRuBRDv7N76LfNwvbjDgQiAv` |
+| Cluster C | `n1` | `www.nvevernodey.com:26202` | `r3zNeUucYnyRsBKo2ZtHtX4wuv5tx97Jfu` | `rwSx5GJHCyjtRxBrGhm9GYFjmhYD9c3kk7` |
+| Cluster C | `n2` | `mobius.redlava.org:26201` | `rsfpEG7yUYf8F4B91jQuoNg8ehjGZVeuP6` | `rHCjUURoTgmCAKd5TKQDzaug58CCMyvcMB` |
+| Cluster C | `n3` | `validchain.xyz:26201` | `raiTdGaoDj9NSpnMgqdkaLFUsNZ6GAQqn5` | `rHjbmYxkUQU6xrqT2REpYh1eFB3UfojKjh` |
+| Cluster C | `n4` | `evernode10.cosecant.info:26201` | `rMWLADBcGAAh4VhQbRwWT7cRwWp4SvuQVR` | `rBax3LsAo2rYwuG62Bboj2fmj2cFuc59AE` |
+| Cluster C | `n5` | `evernode2.theflow123.store:26205` | `rfoGY3NB7DqVAUKPxw3z98PNW1LosAENEG` | `rKSueqc7hwPQCKxBkaXYqKTJZY38mRk2mw` |
+| Cluster C | `n6` | `ipa2.evirtuall.com:26202` | `rG7SRaPFoeFEgn4T8DFct27wrdqiC1fxic` | `rBWu5Zx9KDVQTC6gqVYNHWnLkEqkc9oPNy` |
+
+### Verifiable Xahau mainnet transactions (bilateral transit channels & multi-hop settlement)
+
+All four bilateral transit channels were opened autonomously under each cluster's 5-of-7 FROST key with **7 host signers** each; **zero direct `A ↔ C` channels** existed on Xahau mainnet (`directACChannels: 0`):
+
+| Ledger | Type | Signers | Hash | What it is |
+|---|---|---|---|---|
+| 27,899,617 | `PaymentChannelCreate` | **7** (Cluster A) | [`DFA6D509…`](https://xahauexplorer.com/tx/DFA6D509B5770B4AE0BEF5BB404E202B446F41742211AA037AF018419CD13C1E) | Cluster A → Cluster B `1.5 XAH` transit channel `B020C122425CC7A60B0B90F65DDA63FACD5A7193D287613529E4A3754B05A4DB` under FROST key `ED90678C…` |
+| 27,899,619 | `PaymentChannelCreate` | **7** (Cluster C) | [`A06C7637…`](https://xahauexplorer.com/tx/A06C763753F9C436E56ECD530ADDB3322C37268417CDC7D410BCC8751A16EEBE) | Cluster C → Cluster B `1.5 XAH` transit channel `5DD0296E4A0B0691C5D3839186C1EC8777CDCF09B187CA038BC869BCC005E77F` under FROST key `ED16F35E…` |
+| 27,899,621 | `PaymentChannelCreate` | **7** (Cluster B) | [`EB238B65…`](https://xahauexplorer.com/tx/EB238B6571DEC3E9140C574C5A8AED6D7C3B02E0B8E0D7D77334B802EDD826BC) | Cluster B → Cluster C `1.5 XAH` transit channel `57E7E26820939AF65FCCC4ACF825008E374E5E23E1905ADB76E0805EB1B36B9E` under FROST key `ED0B6696…` (ledger-verified by A before routing) |
+| 27,899,698 | `PaymentChannelCreate` | **7** (Cluster B) | [`B777ACBF…`](https://xahauexplorer.com/tx/B777ACBF21DAD24503E8D3C223AD95886AE5A7677E0FCD17DA895223031768DC) | Cluster B → Cluster A `1.5 XAH` transit channel `9608A43D5974E9B616F545FA09E6096E728C54F10780F33E0F64B4B46240812F` under FROST key `ED0B6696…` (ledger-verified by C before routing) |
+| 27,899,712 | `PaymentChannelCreate` | Alice | [`BE651861…`](https://xahauexplorer.com/tx/BE65186145CAD0A1F95022039025A1C6F5B65E5141A84F5CA41C1A81180B19AC) | Alice (`rMs8mAc47QKF7V5H99Gk5iwWnqiAy7DNQz`) opens `1.6 XAH` channel `3EFF3B0430D344581619803AE26ADCA64CFF83F952185672D9116E49446959DE` to Cluster A (`SettleDelay` 3600) |
+| 27,899,864 | `Payment` | **7** (Cluster C) | [`B9498EB4…`](https://xahauexplorer.com/tx/B9498EB4C0EE6D84E7DE19BC03B0F1556972902703401343A407C5890F146DBC) | Cluster C autonomously pays **`0.595507 XAH`** to Bob (`r47XieYAj2YTEwPSwa4EBYjRGXGa7bEa2t`, balance `2.014609 → 2.610116 XAH`), net of `3 × 0.25%` per-hop fees |
+| 27,899,953 | `PaymentChannelClaim` (`tfClose`) | Alice | [`A737DB2F…`](https://xahauexplorer.com/tx/A737DB2F4B4E12F0FF1BB164876771A95FCD1A2BB98E40F80D85B0E80E1B52D7) | Alice requests close on channel `3EFF3B04…` |
+| 27,899,965 | `PaymentChannelClaim` (`tfClose`) | **5** (Cluster A) | [`97B1FF41…`](https://xahauexplorer.com/tx/97B1FF411508B5C51A4880D4CD141A1C1E7857ED1C848AF3EE0DD83036F7086A) | Cluster A redeems Alice's `0.600000 XAH` claim (`Flags: 131072`) and immediately returns Alice's unspent **`1.000000 XAH`** (`finalXah: 2.499976 XAH`) |
+
+### Decoded 3-hop ILP/STREAM trace, RFC-39 receipts & exact accounting
+
+- [`stream-trace-multihop.txt`](proof/stream-trace-multihop.txt) — readable trace of all 29 ILP Prepares (`Alice → A → B → C → Bob`) decoded with `ilp-packet` (RFC 27) and decrypted with the STREAM shared secret (RFC 29).
+- [`stream-trace-multihop.json`](proof/stream-trace-multihop.json) — complete JSON packet log with raw base64 packets for independent re-verification.
+
+Unmodified `ilp-protocol-stream` connected across all three 5-of-7 clusters in `59.7 s` (`06:44:16 UTC`) and delivered **`0.600000 XAH`** (`600,000` drops) in three consecutive fulfilled packets (`240,000` + `240,000` + `120,000` drops) with **zero packet expiries**, **zero retries**, and **every fulfillment hashing to its SHA-256 condition** (`allFulfillmentsValid: true`), accompanied by HMAC-verified RFC-39 STREAM receipts (`version: 1`, `ok: true` on every packet):
+
+- **Alice sent:** `600,000` drops (`0.600000 XAH`)
+- **Cluster A → Cluster B (`B020C122…`):** `598,500` drops claimed, `598,500` spent, `598,500` acknowledged, `0` unearned, `0` written down, `mismatch: null` (`1,500` drops fee to Cluster A)
+- **Cluster B → Cluster C (`57E7E268…`):** `597,002` drops claimed, `597,002` spent, `597,002` acknowledged, `0` unearned, `0` written down, `mismatch: null` (`1,498` drops fee to Cluster B)
+- **Bob received & settled on Xahau mainnet (`B9498EB4…`):** `595,507` drops (`0.595507 XAH`; `1,495` drops fee to Cluster C; `1,500 + 1,498 + 1,495 = 4,493 = 600,000 − 595,507`, zero drift)
+
+### Mainnet bugs surfaced and fixed during the 21-host rollout
+
+In the same spirit as the September 2026 notes above, live 21-host mainnet operation surfaced three real-world bugs that simulators never hit, all now fixed in the repository with regression tests:
+
+1. **IEEE-754 floating-point EVR dust in lease renewals (`contract/src/adapters/xahau-bridge.js`):** `everpocket`'s `extendLease` multiplied `leaseAmount * moments` in IEEE-754 float (e.g., `0.00001 * 24 === "0.00024000000000000003"`), which Xahau rejects on IOU amounts; fixed via `formatEvrLeaseProduct()` rounding before transaction preparation.
+2. **HotPocket multi-node output delivery & late non-Prepare outputs (`plugin/src/index.js`):** Single-node HotPocket clients (`requiredConnectionCount: 1`) can be omitted from `ctx.users` on an output round if their single connected node misses user-list gossip, dropping replies; `HotPocketPlugin` now supports `requiredConnectionCount > 1` with `ledgerSeqNo` output deduplication, array read unwrapping, and safe ignoring of late non-Prepare ILP outputs.
+3. **Two-Books `laggingHeld` reconciliation under expiry skew (`contract/src/core/connector.js`):** When Cluster A swept an expired multi-hop packet one round before Cluster B's signed mailbox head reflected Cluster B's own sweep, Cluster A compared `head.balance` alone (ignoring `head.held`) against its locally refunded book and falsely wrote down funds that were still held in flight at Cluster B. During an earlier trial run (`03:38–04:09 UTC`), that skew triggered a false cap disconnect and automatic failover (after already validating a separate `0.714609 XAH` 5-of-7 payout `36CD0A30B8CC9E0A3323FA026D98F07EC9FCA3E6152C41E88762DEFC804E0C08` and 5-of-7 transit redemptions `F7B22573…`, `7559AB0F…`, `A538735D…`). Accounting for `reportedHeld - localHeld` during 1-round expiry skew — while still writing down immediately if funds actually disappear (`head.held === 0`) — plus raising cluster `maxHoldMs` to `300 s` eliminated the issue completely on the clean 21-host run above.

@@ -90,6 +90,11 @@ if (process.env.EVERLINK_OUT_CHANNEL !== undefined && process.env.EVERLINK_OUT_C
   if (!/^\d+$/.test(process.env.EVERLINK_OUT_CHANNEL)) throw new Error(`EVERLINK_OUT_CHANNEL is not a number of drops: ${process.env.EVERLINK_OUT_CHANNEL}`);
   cfg.connector.outChannelDrops = process.env.EVERLINK_OUT_CHANNEL;
 }
+if (process.env.EVERLINK_MAX_CLUSTER_PEERS !== undefined && process.env.EVERLINK_MAX_CLUSTER_PEERS !== '') {
+  const mcp = Number(process.env.EVERLINK_MAX_CLUSTER_PEERS);
+  if (!Number.isInteger(mcp) || mcp < 1) throw new Error(`EVERLINK_MAX_CLUSTER_PEERS must be an integer >= 1: ${process.env.EVERLINK_MAX_CLUSTER_PEERS}`);
+  cfg.connector.maxClusterPeers = mcp;
+}
 fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n');
 console.log(`wrote ${cfgPath}`);
 console.log(JSON.stringify(cfg, null, 2));

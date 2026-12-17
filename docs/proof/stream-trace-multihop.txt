@@ -1,0 +1,156 @@
+Everlink 3-Cluster 5-of-7 Multi-Hop ILP/STREAM Trace on Xahau Mainnet, 2026-12-17T07:01:23.246Z
+Path: Alice (rMs8mAc47QKF7V5H99Gk5iwWnqiAy7DNQz) -> Cluster A (rp8s4HcyVxwgj7BUqg1aBivb7qWzoKEtnT) -> Cluster B (rUAkeK74pPLVtJhSnc25GEkQ6Zya2xVde4) -> Cluster C (rU4dNSPyCz3pwyqAT4tUNBwUPP1Tu2yU6e) -> Bob (r47XieYAj2YTEwPSwa4EBYjRGXGa7bEa2t)
+Direct A <-> C channels on Xahau Mainnet: 0 (verified)
+# 1  06:33:30.754  Alice -> cluster     PREPARE       100 drops  to g.everlink.rUAkeK74pPLVtJhSnc25GEkQ6Zya2xVde4.warm
+                                        expires 2026-12-17T06:35:00.753Z  condition 6f63fcbfee1951ed984ba6d8e79ca900ac9e4ea833f8d2ac1c4fe54cfd266e8c
+     06:33:43.424  cluster -> Alice     REJECT T01 from g.everlink.rp8s4HcyVxwgj7BUqg1aBivb7qWzoKEtnT "no route to that cluster yet: looking it up"  (12670 ms)
+
+# 2  06:33:30.755  Bob -> cluster       PREPARE       100 drops  to g.everlink.rUAkeK74pPLVtJhSnc25GEkQ6Zya2xVde4.warm
+                                        expires 2026-12-17T06:35:00.755Z  condition c6c5174b6429e4be5eb1eab320aa1206c97603c619af0beb1dd0fc92eed5931e
+     06:33:46.802  cluster -> Bob       REJECT T01 from g.everlink.rU4dNSPyCz3pwyqAT4tUNBwUPP1Tu2yU6e "no route to that cluster yet: looking it up"  (16047 ms)
+
+# 3  06:33:55.763  Alice -> cluster     PREPARE       100 drops  to g.everlink.rUAkeK74pPLVtJhSnc25GEkQ6Zya2xVde4.warm
+                                        expires 2026-12-17T06:35:25.763Z  condition bea4671685c883397b4d4d1fb5919511c5c2f8af5e7661c8bd4d17a9c43baeb4
+     06:34:19.425  cluster -> Alice     REJECT T04 from g.everlink.rp8s4HcyVxwgj7BUqg1aBivb7qWzoKEtnT "no float at the neighbour yet: a channel to it is being opened"  (23662 ms)
+
+# 4  06:33:55.763  Bob -> cluster       PREPARE       100 drops  to g.everlink.rUAkeK74pPLVtJhSnc25GEkQ6Zya2xVde4.warm
+                                        expires 2026-12-17T06:35:25.763Z  condition 17c7b58b4417f848e8748584ef629d358565b080d06812e58e566c2cf8b461e8
+     06:34:31.803  cluster -> Bob       REJECT T04 from g.everlink.rU4dNSPyCz3pwyqAT4tUNBwUPP1Tu2yU6e "no float at the neighbour yet: a channel to it is being opened"  (36040 ms)
+
+# 5  06:42:56.831  Bob -> cluster       PREPARE  ILDCP: "what is my ILP address?" (peer.config)
+                                        expires 2026-12-17T06:45:56.831Z  condition 66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925
+     06:43:16.811  cluster -> Bob       FULFILL  fulfillment 0000000000000000000000000000000000000000000000000000000000000000  sha256 == condition: yes  (19980 ms)
+                                        ILDCP answer: address g.everlink.rU4dNSPyCz3pwyqAT4tUNBwUPP1Tu2yU6e.ed2a0c667fa4ac396601d3bb057bcecaf6122440a479102fa11cf04d59b793af92, asset XAH scale 6
+
+# 6  06:43:16.812  Alice -> cluster     PREPARE  ILDCP: "what is my ILP address?" (peer.config)
+                                        expires 2026-12-17T06:48:46.812Z  condition 66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925
+     06:44:16.474  cluster -> Alice     FULFILL  fulfillment 0000000000000000000000000000000000000000000000000000000000000000  sha256 == condition: yes  (59662 ms)
+                                        ILDCP answer: address g.everlink.rp8s4HcyVxwgj7BUqg1aBivb7qWzoKEtnT.ed4c6d25245ee86f721356ed16118a9c29cd1e2c35a7b30894e78034ffea1d826c, asset XAH scale 6
+
+# 7  06:44:16.481  Alice -> cluster     PREPARE    240000 drops  to g.everlink.rU4dNSPyCz3pwyqAT4tUNBwUPP1Tu2yU6e.ed2a0c667fa4ac396601d3bb057bcecaf6122440a479102fa11cf04d59b793af92.7CfJPWfsLXgg_v9T2OBRBgmHMRsTORa5Nyb6zkxLgcoLjp6-t6GybBWxLi37ciJFGPb1mscciDaYZZ4utj0S19WznrYAMognYIJj0Wv-ZOQxbwjHFADlKvwvxWmUjm7g6Q
+                                        expires 2026-12-17T06:49:46.481Z  condition 2d8cdf9a5dc1792fc68e2d6f86858e62406983d9f2b1cf17c6b82dcbf47d82f9
+                                        STREAM seq 2 prepareAmount 231057: ConnectionNewAddress(sourceAccount=g.everlink.rp8s4HcyVxwgj7BUqg1aBivb7qWzoKEtnT.ed4c6d25245ee86f721356ed16118a9c29cd1e2c35a7b30894e78034ffea1d826c), ConnectionAssetDetails(sourceAssetCode=XAH, sourceAssetScale=6), StreamMaxMoney(streamId=1, receiveMax=0, totalReceived=0), StreamMaxData(streamId=1, maxOffset=65536), StreamMoney(streamId=1, shares=240000)
+     06:47:01.473  cluster -> Alice     FULFILL  fulfillment cde5984dd5068ecb7bb86375d5f86a2297c09207c124c1768f396b264e4b9ef5  sha256 == condition: yes  (164992 ms)
+                                        STREAM seq 2 prepareAmount 238203: ConnectionMaxData(maxOffset=65534), StreamMaxMoney(streamId=1, receiveMax=100000000, totalReceived=238203), StreamMaxData(streamId=1, maxOffset=65536), StreamReceipt(streamId=1, receipt=01720db8de98d8d9b22758737b8d10810801000000000003a27b704dbe7dd426ffee8c7e7ffc5f723858d1e893bb6214f62bd8fda21d7f768386), ConnectionMaxStreamId(maxStreamId=20), ConnectionAssetDetails(sourceAssetCode=XAH, sourceAssetScale=6)
+
+# 8  06:45:49.808  cluster -> Bob       PREPARE    238203 drops  to g.everlink.rU4dNSPyCz3pwyqAT4tUNBwUPP1Tu2yU6e.ed2a0c667fa4ac396601d3bb057bcecaf6122440a479102fa11cf04d59b793af92.7CfJPWfsLXgg_v9T2OBRBgmHMRsTORa5Nyb6zkxLgcoLjp6-t6GybBWxLi37ciJFGPb1mscciDaYZZ4utj0S19WznrYAMognYIJj0Wv-ZOQxbwjHFADlKvwvxWmUjm7g6Q
+                                        expires 2026-12-17T06:49:14.481Z  condition 2d8cdf9a5dc1792fc68e2d6f86858e62406983d9f2b1cf17c6b82dcbf47d82f9
+                                        STREAM seq 2 prepareAmount 231057: ConnectionNewAddress(sourceAccount=g.everlink.rp8s4HcyVxwgj7BUqg1aBivb7qWzoKEtnT.ed4c6d25245ee86f721356ed16118a9c29cd1e2c35a7b30894e78034ffea1d826c), ConnectionAssetDetails(sourceAssetCode=XAH, sourceAssetScale=6), StreamMaxMoney(streamId=1, receiveMax=0, totalReceived=0), StreamMaxData(streamId=1, maxOffset=65536), StreamMoney(streamId=1, shares=240000)
+     06:45:49.814  Bob -> cluster       FULFILL  fulfillment cde5984dd5068ecb7bb86375d5f86a2297c09207c124c1768f396b264e4b9ef5  sha256 == condition: yes  (6 ms)
+                                        STREAM seq 2 prepareAmount 238203: ConnectionMaxData(maxOffset=65534), StreamMaxMoney(streamId=1, receiveMax=100000000, totalReceived=238203), StreamMaxData(streamId=1, maxOffset=65536), StreamReceipt(streamId=1, receipt=01720db8de98d8d9b22758737b8d10810801000000000003a27b704dbe7dd426ffee8c7e7ffc5f723858d1e893bb6214f62bd8fda21d7f768386), ConnectionMaxStreamId(maxStreamId=20), ConnectionAssetDetails(sourceAssetCode=XAH, sourceAssetScale=6)
+
+# 9  06:45:49.813  Bob -> cluster       PREPARE         1 drops  to g.everlink.rp8s4HcyVxwgj7BUqg1aBivb7qWzoKEtnT.ed4c6d25245ee86f721356ed16118a9c29cd1e2c35a7b30894e78034ffea1d826c
+                                        expires 2026-12-17T06:46:19.813Z  condition 02d78e486dfc8b632f06be2dd3afd4c95e69d97ce1f0b17f81e9bc6d32c0e3ff
+                                        STREAM seq 1: (no frames)
+     06:46:16.833  cluster -> Bob       REJECT R02 from g.everlink.rU4dNSPyCz3pwyqAT4tUNBwUPP1Tu2yU6e "insufficient timeout"  (27020 ms)
+
+#10  06:45:49.813  Bob -> cluster       PREPARE      1000 drops  to g.everlink.rp8s4HcyVxwgj7BUqg1aBivb7qWzoKEtnT.ed4c6d25245ee86f721356ed16118a9c29cd1e2c35a7b30894e78034ffea1d826c
+                                        expires 2026-12-17T06:46:19.813Z  condition 9c7e626c4d4cf710e48c661e6fbe65b12883cb34cd8d61dd47e00319c51aec3e
+                                        STREAM seq 2: (no frames)
+     06:46:16.833  cluster -> Bob       REJECT R02 from g.everlink.rU4dNSPyCz3pwyqAT4tUNBwUPP1Tu2yU6e "insufficient timeout"  (27020 ms)
+
+#11  06:45:49.813  Bob -> cluster       PREPARE   1000000 drops  to g.everlink.rp8s4HcyVxwgj7BUqg1aBivb7qWzoKEtnT.ed4c6d25245ee86f721356ed16118a9c29cd1e2c35a7b30894e78034ffea1d826c
+                                        expires 2026-12-17T06:46:19.813Z  condition 5b5c229568602960d3ea36b8816b6d11b452a7bcd7198d19b0fa5299500dc7da
+                                        STREAM seq 3: (no frames)
+     06:46:16.833  cluster -> Bob       REJECT R02 from g.everlink.rU4dNSPyCz3pwyqAT4tUNBwUPP1Tu2yU6e "insufficient timeout"  (27020 ms)
+
+#12  06:45:49.813  Bob -> cluster       PREPARE  1000000000 drops  to g.everlink.rp8s4HcyVxwgj7BUqg1aBivb7qWzoKEtnT.ed4c6d25245ee86f721356ed16118a9c29cd1e2c35a7b30894e78034ffea1d826c
+                                        expires 2026-12-17T06:46:19.813Z  condition 1ed3a2d54d0c5b51d3758b446bfad1a4d1c3459ed994e1828c3f9303de0685b9
+                                        STREAM seq 4: (no frames)
+     06:46:16.833  cluster -> Bob       REJECT R02 from g.everlink.rU4dNSPyCz3pwyqAT4tUNBwUPP1Tu2yU6e "insufficient timeout"  (27020 ms)
+
+#13  06:45:49.813  Bob -> cluster       PREPARE  1000000000000 drops  to g.everlink.rp8s4HcyVxwgj7BUqg1aBivb7qWzoKEtnT.ed4c6d25245ee86f721356ed16118a9c29cd1e2c35a7b30894e78034ffea1d826c
+                                        expires 2026-12-17T06:46:19.813Z  condition 4beb8c75ca67e7da70ee88061d46b1c1a0db95c09937f543ee32ba026c8069df
+                                        STREAM seq 5: (no frames)
+     06:46:16.833  cluster -> Bob       REJECT F08 from g.everlink.rU4dNSPyCz3pwyqAT4tUNBwUPP1Tu2yU6e "packet exceeds maximum amount"  (27020 ms)
+
+#14  06:46:16.834  Bob -> cluster       PREPARE  1000000000 drops  to g.everlink.rp8s4HcyVxwgj7BUqg1aBivb7qWzoKEtnT.ed4c6d25245ee86f721356ed16118a9c29cd1e2c35a7b30894e78034ffea1d826c
+                                        expires 2026-12-17T06:46:46.834Z  condition 08aa7cd1a58a0671c7cb99a126f35cd7f6b86dc02cc59b5e6959f1ade295d558
+                                        STREAM seq 6: (no frames)
+     06:46:49.835  cluster -> Bob       REJECT R00 from local.plugin "no reply from connector before expiry"  (33001 ms)
+
+#15  06:46:46.835  Bob -> cluster       PREPARE         0 drops  to g.everlink.rp8s4HcyVxwgj7BUqg1aBivb7qWzoKEtnT.ed4c6d25245ee86f721356ed16118a9c29cd1e2c35a7b30894e78034ffea1d826c
+                                        expires 2026-12-17T06:47:16.835Z  condition 71770efdfad820e7299308789b7a2083ce20f9dd8fe476cad3b76a18b36d524c
+                                        STREAM seq 7: ConnectionClose(errorCode=2, errorMessage=Unable to establish connection, no packets meeting the minimum exchange precision of 3 digits made it through the path.)
+     06:47:19.836  cluster -> Bob       REJECT R00 from local.plugin "no reply from connector before expiry"  (33001 ms)
+
+#16  06:46:46.837  Bob -> cluster       PREPARE         1 drops  to g.everlink.rp8s4HcyVxwgj7BUqg1aBivb7qWzoKEtnT.ed4c6d25245ee86f721356ed16118a9c29cd1e2c35a7b30894e78034ffea1d826c
+                                        expires 2026-12-17T06:47:16.837Z  condition 12c8f7aad12299813d6fce5190edbc5061649ef11ded07358ed51062fc8945b3
+                                        STREAM seq 8: (no frames)
+     06:47:19.837  cluster -> Bob       REJECT R00 from local.plugin "no reply from connector before expiry"  (33000 ms)
+
+#17  06:46:46.837  Bob -> cluster       PREPARE      1000 drops  to g.everlink.rp8s4HcyVxwgj7BUqg1aBivb7qWzoKEtnT.ed4c6d25245ee86f721356ed16118a9c29cd1e2c35a7b30894e78034ffea1d826c
+                                        expires 2026-12-17T06:47:16.837Z  condition 9bfe1724dc8ad59e30ae95505cbe582c048938d71e90a96cd737fab2a56eabec
+                                        STREAM seq 9: (no frames)
+     06:47:19.837  cluster -> Bob       REJECT R00 from local.plugin "no reply from connector before expiry"  (33000 ms)
+
+#18  06:46:46.837  Bob -> cluster       PREPARE   1000000 drops  to g.everlink.rp8s4HcyVxwgj7BUqg1aBivb7qWzoKEtnT.ed4c6d25245ee86f721356ed16118a9c29cd1e2c35a7b30894e78034ffea1d826c
+                                        expires 2026-12-17T06:47:16.837Z  condition 4969ce54af4ce8124dfea44549dfd5156f17873a4963c2200e0a7b63d545fe30
+                                        STREAM seq 10: (no frames)
+     06:47:19.837  cluster -> Bob       REJECT R00 from local.plugin "no reply from connector before expiry"  (33000 ms)
+
+#19  06:46:46.837  Bob -> cluster       PREPARE  1000000000 drops  to g.everlink.rp8s4HcyVxwgj7BUqg1aBivb7qWzoKEtnT.ed4c6d25245ee86f721356ed16118a9c29cd1e2c35a7b30894e78034ffea1d826c
+                                        expires 2026-12-17T06:47:16.837Z  condition 49a3c40e9c5de7936cb6a39825dca265ea7c5246693e81fa7c64bc2c09b951c3
+                                        STREAM seq 11: (no frames)
+     06:47:19.837  cluster -> Bob       REJECT R00 from local.plugin "no reply from connector before expiry"  (33000 ms)
+
+#20  06:46:46.837  Bob -> cluster       PREPARE  1000000000000 drops  to g.everlink.rp8s4HcyVxwgj7BUqg1aBivb7qWzoKEtnT.ed4c6d25245ee86f721356ed16118a9c29cd1e2c35a7b30894e78034ffea1d826c
+                                        expires 2026-12-17T06:47:16.837Z  condition 39771417ca73e6d20d41fbdfa56e951a3de425b509f559a4431c08d258719809
+                                        STREAM seq 12: (no frames)
+     06:47:19.837  cluster -> Bob       REJECT R00 from local.plugin "no reply from connector before expiry"  (33000 ms)
+
+#21  06:47:01.477  Alice -> cluster     PREPARE    240000 drops  to g.everlink.rU4dNSPyCz3pwyqAT4tUNBwUPP1Tu2yU6e.ed2a0c667fa4ac396601d3bb057bcecaf6122440a479102fa11cf04d59b793af92.7CfJPWfsLXgg_v9T2OBRBgmHMRsTORa5Nyb6zkxLgcoLjp6-t6GybBWxLi37ciJFGPb1mscciDaYZZ4utj0S19WznrYAMognYIJj0Wv-ZOQxbwjHFADlKvwvxWmUjm7g6Q
+                                        expires 2026-12-17T06:52:31.477Z  condition 221f0983763fa34647d28527cbf37c53c4de0c94730e5341d9c15e9c723c6c6a
+                                        STREAM seq 3 prepareAmount 231057: StreamMaxMoney(streamId=1, receiveMax=0, totalReceived=0), StreamMaxData(streamId=1, maxOffset=65536), StreamMoney(streamId=1, shares=240000)
+     06:50:55.501  cluster -> Alice     FULFILL  fulfillment 1dfea19f9d55eff1dd737b0a6ca685a24d8d1e567a6d4d7bd0adefa0384dfd0a  sha256 == condition: yes  (234024 ms)
+                                        STREAM seq 3 prepareAmount 238203: ConnectionMaxData(maxOffset=65534), StreamReceipt(streamId=1, receipt=01720db8de98d8d9b22758737b8d10810801000000000003a27b704dbe7dd426ffee8c7e7ffc5f723858d1e893bb6214f62bd8fda21d7f768386)
+
+#22  06:47:16.838  Bob -> cluster       PREPARE         0 drops  to g.everlink.rp8s4HcyVxwgj7BUqg1aBivb7qWzoKEtnT.ed4c6d25245ee86f721356ed16118a9c29cd1e2c35a7b30894e78034ffea1d826c
+                                        expires 2026-12-17T06:47:46.838Z  condition f624e797caf3eb8226e55235ec9f64e045078f7fff7ccadeeffe26c5729e0f6d
+                                        STREAM seq 13: ConnectionClose(errorCode=2, errorMessage=Unable to establish connection, no packets meeting the minimum exchange precision of 3 digits made it through the path.)
+     06:47:55.840  cluster -> Bob       REJECT R00 from local.plugin "no reply from connector before expiry"  (39002 ms)
+
+#23  06:48:58.812  cluster -> Bob       PREPARE    238203 drops  to g.everlink.rU4dNSPyCz3pwyqAT4tUNBwUPP1Tu2yU6e.ed2a0c667fa4ac396601d3bb057bcecaf6122440a479102fa11cf04d59b793af92.7CfJPWfsLXgg_v9T2OBRBgmHMRsTORa5Nyb6zkxLgcoLjp6-t6GybBWxLi37ciJFGPb1mscciDaYZZ4utj0S19WznrYAMognYIJj0Wv-ZOQxbwjHFADlKvwvxWmUjm7g6Q
+                                        expires 2026-12-17T06:51:59.477Z  condition 221f0983763fa34647d28527cbf37c53c4de0c94730e5341d9c15e9c723c6c6a
+                                        STREAM seq 3 prepareAmount 231057: StreamMaxMoney(streamId=1, receiveMax=0, totalReceived=0), StreamMaxData(streamId=1, maxOffset=65536), StreamMoney(streamId=1, shares=240000)
+     06:48:58.813  Bob -> cluster       FULFILL  fulfillment 1dfea19f9d55eff1dd737b0a6ca685a24d8d1e567a6d4d7bd0adefa0384dfd0a  sha256 == condition: yes  (1 ms)
+                                        STREAM seq 3 prepareAmount 238203: ConnectionMaxData(maxOffset=65534), StreamReceipt(streamId=1, receipt=01720db8de98d8d9b22758737b8d10810801000000000003a27b704dbe7dd426ffee8c7e7ffc5f723858d1e893bb6214f62bd8fda21d7f768386)
+
+#24  06:50:55.503  Alice -> cluster     PREPARE    120000 drops  to g.everlink.rU4dNSPyCz3pwyqAT4tUNBwUPP1Tu2yU6e.ed2a0c667fa4ac396601d3bb057bcecaf6122440a479102fa11cf04d59b793af92.7CfJPWfsLXgg_v9T2OBRBgmHMRsTORa5Nyb6zkxLgcoLjp6-t6GybBWxLi37ciJFGPb1mscciDaYZZ4utj0S19WznrYAMognYIJj0Wv-ZOQxbwjHFADlKvwvxWmUjm7g6Q
+                                        expires 2026-12-17T06:56:25.502Z  condition 0d121abf3fb9b7f2b835d535eaaa1b0c7e35c6ee80c8f9d232f4388723f3dc2a
+                                        STREAM seq 4 prepareAmount 115528: StreamMaxMoney(streamId=1, receiveMax=0, totalReceived=0), StreamMaxData(streamId=1, maxOffset=65536), StreamMoney(streamId=1, shares=120000)
+     06:53:40.480  cluster -> Alice     FULFILL  fulfillment d61a57afe1b1cd24ad72c7018fe092ed10afaa20c23da44f321fe1d3b9a2da37  sha256 == condition: yes  (164977 ms)
+                                        STREAM seq 4 prepareAmount 119101: ConnectionMaxData(maxOffset=65534), StreamReceipt(streamId=1, receipt=01720db8de98d8d9b22758737b8d1081080100000000000573b8bb05b5330368957bc83b1a457b354c7536e8cfdf98a3acf3ab9dd2cd3d1049a1)
+
+#25  06:52:31.802  cluster -> Bob       PREPARE    119101 drops  to g.everlink.rU4dNSPyCz3pwyqAT4tUNBwUPP1Tu2yU6e.ed2a0c667fa4ac396601d3bb057bcecaf6122440a479102fa11cf04d59b793af92.7CfJPWfsLXgg_v9T2OBRBgmHMRsTORa5Nyb6zkxLgcoLjp6-t6GybBWxLi37ciJFGPb1mscciDaYZZ4utj0S19WznrYAMognYIJj0Wv-ZOQxbwjHFADlKvwvxWmUjm7g6Q
+                                        expires 2026-12-17T06:55:53.502Z  condition 0d121abf3fb9b7f2b835d535eaaa1b0c7e35c6ee80c8f9d232f4388723f3dc2a
+                                        STREAM seq 4 prepareAmount 115528: StreamMaxMoney(streamId=1, receiveMax=0, totalReceived=0), StreamMaxData(streamId=1, maxOffset=65536), StreamMoney(streamId=1, shares=120000)
+     06:52:31.803  Bob -> cluster       FULFILL  fulfillment d61a57afe1b1cd24ad72c7018fe092ed10afaa20c23da44f321fe1d3b9a2da37  sha256 == condition: yes  (1 ms)
+                                        STREAM seq 4 prepareAmount 119101: ConnectionMaxData(maxOffset=65534), StreamReceipt(streamId=1, receipt=01720db8de98d8d9b22758737b8d1081080100000000000573b8bb05b5330368957bc83b1a457b354c7536e8cfdf98a3acf3ab9dd2cd3d1049a1)
+
+#26  06:53:40.482  Alice -> cluster     PREPARE         0 drops  to g.everlink.rU4dNSPyCz3pwyqAT4tUNBwUPP1Tu2yU6e.ed2a0c667fa4ac396601d3bb057bcecaf6122440a479102fa11cf04d59b793af92.7CfJPWfsLXgg_v9T2OBRBgmHMRsTORa5Nyb6zkxLgcoLjp6-t6GybBWxLi37ciJFGPb1mscciDaYZZ4utj0S19WznrYAMognYIJj0Wv-ZOQxbwjHFADlKvwvxWmUjm7g6Q
+                                        expires 2026-12-17T06:59:10.482Z  condition bb4eda7b150657f8b9c1678ed88d7ca1db69948599458d7e5f4f00d294ad19a6
+                                        STREAM seq 5: StreamClose(streamId=1, errorCode=1, errorMessage=)
+     06:56:28.474  cluster -> Alice     FULFILL  fulfillment ded9c4ba957c9594c25d22746950fa71e9023599b4acf3777f39225bd0d0f274  sha256 == condition: yes  (167992 ms)
+                                        STREAM seq 5: ConnectionMaxData(maxOffset=65534), ConnectionMaxStreamId(maxStreamId=22)
+
+#27  06:54:58.811  cluster -> Bob       PREPARE         0 drops  to g.everlink.rU4dNSPyCz3pwyqAT4tUNBwUPP1Tu2yU6e.ed2a0c667fa4ac396601d3bb057bcecaf6122440a479102fa11cf04d59b793af92.7CfJPWfsLXgg_v9T2OBRBgmHMRsTORa5Nyb6zkxLgcoLjp6-t6GybBWxLi37ciJFGPb1mscciDaYZZ4utj0S19WznrYAMognYIJj0Wv-ZOQxbwjHFADlKvwvxWmUjm7g6Q
+                                        expires 2026-12-17T06:58:38.482Z  condition bb4eda7b150657f8b9c1678ed88d7ca1db69948599458d7e5f4f00d294ad19a6
+                                        STREAM seq 5: StreamClose(streamId=1, errorCode=1, errorMessage=)
+     06:54:58.812  Bob -> cluster       FULFILL  fulfillment ded9c4ba957c9594c25d22746950fa71e9023599b4acf3777f39225bd0d0f274  sha256 == condition: yes  (1 ms)
+                                        STREAM seq 5: ConnectionMaxData(maxOffset=65534), ConnectionMaxStreamId(maxStreamId=22)
+
+#28  06:56:28.476  Alice -> cluster     PREPARE         0 drops  to g.everlink.rU4dNSPyCz3pwyqAT4tUNBwUPP1Tu2yU6e.ed2a0c667fa4ac396601d3bb057bcecaf6122440a479102fa11cf04d59b793af92.7CfJPWfsLXgg_v9T2OBRBgmHMRsTORa5Nyb6zkxLgcoLjp6-t6GybBWxLi37ciJFGPb1mscciDaYZZ4utj0S19WznrYAMognYIJj0Wv-ZOQxbwjHFADlKvwvxWmUjm7g6Q
+                                        expires 2026-12-17T07:01:58.475Z  condition d8eaa15600c8e731a601d3c9a9be40c0c3353227547145f3e0517e3009d0a0e1
+                                        STREAM seq 7: ConnectionClose(errorCode=1, errorMessage=)
+     06:59:16.478  cluster -> Alice     REJECT F99 from g.everlink.rU4dNSPyCz3pwyqAT4tUNBwUPP1Tu2yU6e.ed2a0c667fa4ac396601d3bb057bcecaf6122440a479102fa11cf04d59b793af92  (168002 ms)
+                                        STREAM seq 7: ConnectionMaxData(maxOffset=65534)
+
+#29  06:57:52.809  cluster -> Bob       PREPARE         0 drops  to g.everlink.rU4dNSPyCz3pwyqAT4tUNBwUPP1Tu2yU6e.ed2a0c667fa4ac396601d3bb057bcecaf6122440a479102fa11cf04d59b793af92.7CfJPWfsLXgg_v9T2OBRBgmHMRsTORa5Nyb6zkxLgcoLjp6-t6GybBWxLi37ciJFGPb1mscciDaYZZ4utj0S19WznrYAMognYIJj0Wv-ZOQxbwjHFADlKvwvxWmUjm7g6Q
+                                        expires 2026-12-17T07:01:26.475Z  condition d8eaa15600c8e731a601d3c9a9be40c0c3353227547145f3e0517e3009d0a0e1
+                                        STREAM seq 7: ConnectionClose(errorCode=1, errorMessage=)
+     06:57:52.810  Bob -> cluster       REJECT F99 from g.everlink.rU4dNSPyCz3pwyqAT4tUNBwUPP1Tu2yU6e.ed2a0c667fa4ac396601d3bb057bcecaf6122440a479102fa11cf04d59b793af92  (1 ms)
+                                        STREAM seq 7: ConnectionMaxData(maxOffset=65534)
+
+29 Prepares (Alice: 8 sent into the cluster, 0 delivered by the cluster; Bob: 16 sent into the cluster, 5 delivered by the cluster); 10 fulfilled, 19 rejected - STREAM's rate probes, ILDCP has its own reply, and the connection close are meant to be rejected.
+Fulfilled money leaving senders: 600000 drops; fulfilled money reaching receivers: 595507 drops; the 4493 drops in between are the connector's fee. Every fulfillment hashes to its condition.

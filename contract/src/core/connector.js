@@ -972,7 +972,9 @@ class RoundContext {
     }
     let reported;
     try { reported = toBig(head.balance); } catch (e) { return; }
-    c.reported = { balance: str(reported), held: String(head.held || '0'), round: head.round, lcl: this.lcl };
+    let reportedHeld = 0n;
+    try { reportedHeld = toBig(head.held || '0'); } catch (e) { reportedHeld = 0n; }
+    c.reported = { balance: str(reported), held: str(reportedHeld), round: head.round, lcl: this.lcl };
     // Its book against ours, once every entry up to its head is in (a read returns a page; the
     // last page has them all): what it holds of ours free should be our record less the
     // packets still in our page for it. Lower means it kept something we count — a Fulfill
@@ -980,12 +982,18 @@ class RoundContext {
     // word raises nothing (docs/peering.md, "Two books"): what it will not corroborate we do
     // not spend, and what it says it holds beyond our record it can only ever give back. What
     // is written down is a loss, counted against the cap: past it, the neighbour is done with.
+    // Any excess of `reportedHeld` above our local `c.at.held` is a packet whose hold we just
+    // released on expiry 1 round before the neighbour's head reflected its own expiry sweep:
+    // those drops are still held in flight there, not stolen.
     if (c.inSeq < head.seq) return;
     let unseen = 0n;
     for (const e of this.pageEntries(account)) if (e.amt) unseen += toBig(e.amt);
     const ours = toSigned(c.at.balance) + unseen;
-    if (reported < ours) {
-      const down = ours - reported;
+    const localHeld = toBig(c.at.held || '0');
+    const laggingHeld = reportedHeld > localHeld ? (reportedHeld - localHeld) : 0n;
+    const effectiveReported = reported + laggingHeld;
+    if (effectiveReported < ours) {
+      const down = ours - effectiveReported;
       c.at.balance = sstr(toSigned(c.at.balance) - down);
       // A payment to us it announced accounts for that much of the fall; the rest is a loss.
       const pending = toBig(c.payoutPending || '0');

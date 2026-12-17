@@ -60,6 +60,7 @@ class HotPocketPlugin extends EventEmitter {
     this._lpWaiters = new Map(); // liquidity request id -> { resolve, reject, timer }
     this._latestClaims = new Map(); // channelId -> { ch, total, sig, publicKey, amt, asset, ledger, ts }
     this._redeemedTotals = new Map(); // channelId -> BigInt string
+    this._seenOutputLedgers = new Set();
     this.publicKey = keys && keys.publicKey ? hex(keys.publicKey) : null;
   }
 
@@ -110,6 +111,7 @@ class HotPocketPlugin extends EventEmitter {
     const deadline = Date.now() + REPLY_DRAIN_MS;
     while (this._inflightReplies > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
     this._clientOpen = false;
+    this._seenOutputLedgers.clear();
     await this._client.close();
     this.emit('disconnect');
   }
@@ -244,10 +246,18 @@ class HotPocketPlugin extends EventEmitter {
   }
   async _read(obj) {
     const res = await this._client.submitContractReadRequest(JSON.stringify(obj));
-    return res ? decodeOutput(res) : null;
+    const first = Array.isArray(res) ? res.find((r) => r !== null && r !== undefined) : res;
+    return first ? decodeOutput(first) : null;
   }
 
-  _onOutputs({ outputs }) {
+  _onOutputs({ ledgerSeqNo, outputs }) {
+    if (this._requiredConnectionCount > 1 && ledgerSeqNo !== undefined && ledgerSeqNo !== null) {
+      if (this._seenOutputLedgers.has(ledgerSeqNo)) return;
+      this._seenOutputLedgers.add(ledgerSeqNo);
+      if (this._seenOutputLedgers.size > 512) {
+        this._seenOutputLedgers.delete(this._seenOutputLedgers.values().next().value);
+      }
+    }
     for (const raw of outputs || []) {
       let msg;
       try { msg = decodeOutput(raw); } catch (e) { this._log('undecodable output', e); continue; }
@@ -263,6 +273,10 @@ class HotPocketPlugin extends EventEmitter {
         const pend = this._pending.get(msg.id);
         if (pend) { // reply to one of ours
           clearTimeout(pend.timer); this._pending.delete(msg.id); pend.resolve(packet); return;
+        }
+        if (!packet.length || packet[0] !== IlpPacket.Type.TYPE_ILP_PREPARE) {
+          this._log('ignoring late non-Prepare ILP output', msg.id);
+          return;
         }
         // A Prepare forwarded to us: answer it.
         this._inflightReplies += 1;
@@ -376,10 +390,10 @@ function localReject(code, message) {
 function hex(k) { return typeof k === 'string' ? k : Buffer.from(k).toString('hex'); }
 
 // Factory for the real client (hotpocket-js-client). Servers: ["wss://host:port", ...].
-function hotPocketClientFactory() {
+function hotPocketClientFactory({ connectionTimeoutMs = 45000 } = {}) {
   const HotPocket = require('hotpocket-js-client');
   return async ({ servers, keys, contractId, requiredConnectionCount }) => {
-    const client = await HotPocket.createClient(servers, keys, { contractId, requiredConnectionCount });
+    const client = await HotPocket.createClient(servers, keys, { contractId, requiredConnectionCount, connectionTimeoutMs });
     return client;
   };
 }

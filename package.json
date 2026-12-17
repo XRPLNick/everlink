@@ -20,6 +20,7 @@
     "deploy:local": "node deploy/local/run.js",
     "deploy:testnet": "node deploy/testnet/run.js --network testnet",
     "deploy:mainnet": "node deploy/testnet/run.js --network mainnet",
+    "deploy:mainnet:multihop": "node deploy/testnet/multihop-mainnet.js",
     "build:contract": "npm run build --workspace contract"
   },
   "devDependencies": {

@@ -26,3 +26,4 @@ evdevkit-cluster/
 deploy/testnet/predecessor.*
 deploy/testnet/clusters/
 deploy/testnet/other.cluster.json
+deploy/testnet/multihop.*.json

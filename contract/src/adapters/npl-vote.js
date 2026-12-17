@@ -49,6 +49,16 @@ function busFor(ctx) {
   return buses.get(ctx);
 }
 
+function canonical(v) {
+  if (v === null || typeof v !== 'object') return v;
+  if (Array.isArray(v)) return v.map(canonical);
+  const out = {};
+  for (const k of Object.keys(v).sort()) {
+    if (v[k] !== undefined) out[k] = canonical(v[k]);
+  }
+  return out;
+}
+
 function digest(v) {
   return crypto.createHash('sha256').update(JSON.stringify(v)).digest('hex');
 }
@@ -220,6 +230,129 @@ function reducePeeringVotes(votes, expected, customQuorum = null, allowedSenders
   return out;
 }
 
+// Deterministic BFT reduction for ledger-fact observations (`everlink-facts`).
+// Security-critical ledger state (balances, reserves, channels, validated/failed txs, quorum,
+// ownDomain, endpoints, inherited/deposits/ious/routeChannels/neighbourPayouts) requires a strict
+// BFT supermajority exact digest (`>= req`, e.g. 5-of-7). Observation height (`ledgerIndex`,
+// `xrpl.ledgerIndex`) ticks every ~3s on Xahau Mainnet and naturally splits geographically
+// distributed nodes across adjacent ledgers; it is reduced via BFT lower-median across the
+// winning quorum bucket so 1-ledger skew never breaks agreement while up to f Byzantine nodes
+// cannot push it outside the honest range. Per-node lease/clock cache transitions and thresholdKey
+// are each reduced via strict `>= req` quorumMajority among the winning bucket.
+function reduceLedgerFacts(votes, expected, customQuorum = null, allowedSenders = null) {
+  const unique = dedupeVotes(votes, allowedSenders).filter((v) => v.data && typeof v.data === 'object');
+  const req = Number.isInteger(customQuorum) && customQuorum > 0 ? customQuorum : bftQuorum(expected);
+  if (unique.length < req) return null;
+
+  const coreOf = (d) => {
+    const c = { ...d };
+    delete c.ledgerIndex;
+    delete c.lease;
+    delete c.leaseNote;
+    delete c.clock;
+    delete c.thresholdKey;
+    delete c.inheritedScannedTo;
+    delete c.depositsScannedTo;
+    if (c.xrpl && typeof c.xrpl === 'object') {
+      const x = { ...c.xrpl };
+      delete x.ledgerIndex;
+      c.xrpl = x;
+    }
+    return c;
+  };
+
+  const tally = new Map();
+  for (const v of unique) {
+    const core = coreOf(v.data);
+    const d = digest(canonical(core));
+    const t = tally.get(d) || { count: 0, core, votes: [] };
+    t.count += 1;
+    t.votes.push(v);
+    tally.set(d, t);
+  }
+  const ranked = [...tally.entries()]
+    .filter(([, t]) => t.count >= req)
+    .sort((a, b) => b[1].count - a[1].count || (a[0] < b[0] ? -1 : 1));
+  if (!ranked.length) return null;
+
+  const bucket = ranked[0][1];
+  const winners = bucket.votes;
+  const out = JSON.parse(JSON.stringify(bucket.core));
+
+  const ledgerVals = winners
+    .map((v) => Number(v.data.ledgerIndex))
+    .filter((n) => Number.isFinite(n) && n >= 0)
+    .sort((a, b) => a - b);
+  out.ledgerIndex = ledgerVals.length ? ledgerVals[Math.floor((ledgerVals.length - 1) / 2)] : 0;
+
+  if (out.xrpl && typeof out.xrpl === 'object') {
+    const xrplLedgerVals = winners
+      .map((v) => Number(v.data.xrpl && v.data.xrpl.ledgerIndex))
+      .filter((n) => Number.isFinite(n) && n >= 0)
+      .sort((a, b) => a - b);
+    if (xrplLedgerVals.length) {
+      out.xrpl.ledgerIndex = xrplLedgerVals[Math.floor((xrplLedgerVals.length - 1) / 2)];
+    }
+  }
+
+  const agreedLease = quorumMajority(
+    winners.map((v) => ({
+      sender: v.sender,
+      data: canonical({
+        lease: v.data.lease === undefined ? null : v.data.lease,
+        leaseNote: v.data.leaseNote === undefined ? null : v.data.leaseNote,
+        clock: v.data.clock === undefined ? null : v.data.clock,
+      }),
+    })),
+    expected,
+    req,
+  );
+  if (agreedLease !== null) {
+    out.lease = agreedLease.lease;
+    out.leaseNote = agreedLease.leaseNote;
+    out.clock = agreedLease.clock;
+  } else {
+    out.lease = null;
+    out.leaseNote = null;
+    out.clock = null;
+  }
+
+  const agreedTk = quorumMajority(
+    winners
+      .filter((v) => v.data.thresholdKey)
+      .map((v) => ({ sender: v.sender, data: canonical(v.data.thresholdKey) })),
+    expected,
+    req,
+  );
+  if (agreedTk !== null) out.thresholdKey = agreedTk;
+
+  if (out.inherited) {
+    const inhVals = winners
+      .map((v) => Number(v.data.inheritedScannedTo))
+      .filter((n) => Number.isFinite(n) && n >= 0);
+    if (inhVals.length) out.inheritedScannedTo = Math.min(...inhVals);
+  }
+
+  const depKeys = new Set();
+  for (const v of winners) {
+    if (v.data.depositsScannedTo && typeof v.data.depositsScannedTo === 'object') {
+      for (const k of Object.keys(v.data.depositsScannedTo)) depKeys.add(k);
+    }
+  }
+  if (depKeys.size) {
+    const scanned = {};
+    for (const k of [...depKeys].sort()) {
+      const vals = winners
+        .map((v) => Number(v.data.depositsScannedTo && v.data.depositsScannedTo[k]))
+        .filter((n) => Number.isFinite(n) && n >= 0);
+      if (vals.length >= req) scanned[k] = Math.min(...vals);
+    }
+    if (Object.keys(scanned).length) out.depositsScannedTo = scanned;
+  }
+
+  return out;
+}
+
 module.exports = {
-  busFor, bftQuorum, dedupeVotes, majority, strictMajority, quorumMajority, reduceRateVotes, reducePeeringVotes, digest,
+  busFor, bftQuorum, dedupeVotes, majority, strictMajority, quorumMajority, reduceLedgerFacts, reduceRateVotes, reducePeeringVotes, canonical, digest,
 };

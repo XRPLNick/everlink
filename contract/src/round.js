@@ -30,7 +30,7 @@ const stateStore = require('./core/state');
 // recorded as failed); the state is saved before they start, so a process that dies during them
 // (index.js's watchdog, HotPocket's execution limit) leaves the planned payouts on record for the
 // bridge to reconcile against the ledger by their memos.
-const OBSERVE_TIMEOUT_MS = 25000;
+const OBSERVE_TIMEOUT_MS = 35000;
 // The housekeeping phase (everpocket's prune/grow: a node acquisition is a multisign election
 // of its own) may take a while; lease renewals no longer run in it (they are intents, submitted
 // with the rest and never cut off by this).
@@ -178,6 +178,77 @@ function probeLayers(server, master, entry = process.argv[1], limitMs = 45000) {
   });
 }
 
+function ensureClusterPeers(ctx, stateDir, { force = false } = {}) {
+  if (!ctx || typeof ctx.updatePeers !== 'function') return Promise.resolve({ skipped: true, reason: 'no_updatePeers' });
+  const clusterPath = path.join(stateDir, 'cluster.json');
+  let cluster = null;
+  try { cluster = JSON.parse(fs.readFileSync(clusterPath, 'utf8')); } catch (e) { return Promise.resolve({ skipped: true, reason: 'no_cluster_json' }); }
+  const myPk = String(ctx.publicKey || '').trim().toLowerCase();
+  const knownPeers = Array.from(new Set(
+    (cluster.nodes || [])
+      .filter((n) => n && n.domain && n.peerPort && String(n.pubkey || '').trim().toLowerCase() !== myPk)
+      .map((n) => `${String(n.domain).trim()}:${Number(n.peerPort)}`),
+  )).sort();
+  if (!knownPeers.length) return Promise.resolve({ skipped: true, reason: 'no_peers' });
+  const cachePath = path.join(stateDir, '..', 'everlink-peers-synced.json');
+  if (!force) {
+    try {
+      const prev = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+      const prevPeers = Array.isArray(prev && prev.knownPeers) ? prev.knownPeers.slice().sort() : [];
+      if (prev && prev.pubkey === myPk && prevPeers.length === knownPeers.length && prevPeers.every((p, i) => p === knownPeers[i])) {
+        return Promise.resolve({ updated: false, alreadySynced: true, knownPeers });
+      }
+    } catch (e) { /* not cached yet */ }
+  }
+  return Promise.resolve(ctx.updatePeers(knownPeers, []))
+    .then(() => {
+      try { fs.writeFileSync(cachePath, JSON.stringify({ pubkey: myPk, knownPeers, at: new Date().toISOString() })); } catch (e) { /* best effort */ }
+      return { updated: true, knownPeers };
+    })
+    .catch((e) => ({ updated: false, error: String(e && e.message ? e.message : e), knownPeers }));
+}
+
+function writePatchCfg(stateDir, { unl, threshold, roundtime }) {
+  const patchPath = path.join(stateDir, '..', 'patch.cfg');
+  if (!fs.existsSync(patchPath)) return false;
+  let existing = {};
+  try { existing = JSON.parse(fs.readFileSync(patchPath, 'utf8')) || {}; } catch (e) { existing = {}; }
+  const sortedUnl = Array.from(new Set((unl || []).map((k) => String(k || '').trim().toLowerCase()).filter((k) => /^ed[0-9a-f]{64}$/.test(k)))).sort();
+  if (!sortedUnl.length) return false;
+  const nextPatch = {
+    ...existing,
+    unl: sortedUnl,
+    consensus: {
+      ...(existing.consensus || {}),
+      mode: (existing.consensus && existing.consensus.mode) || 'public',
+      roundtime: Number(roundtime || (existing.consensus && existing.consensus.roundtime) || 3000),
+      stage_slice: Number((existing.consensus && existing.consensus.stage_slice) || 25),
+      threshold: Number(threshold),
+    },
+  };
+  fs.writeFileSync(patchPath, JSON.stringify(nextPatch, null, 2) + '\n');
+  return true;
+}
+
+function isUnlBootstrapPending(ctx, stateDir, state, config) {
+  if (state && state.unlLadder) return true;
+  const minQ = Number(config && config.minQuorum) || 0;
+  if (minQ > 1 && ctx && ctx.unl && typeof ctx.unl.list === 'function') {
+    const unlLen = (ctx.unl.list() || []).length;
+    if (unlLen > 0 && unlLen < minQ) return true;
+  }
+  const patchPath = path.join(stateDir, '..', 'patch.cfg');
+  if (minQ >= 5 && fs.existsSync(patchPath)) {
+    try {
+      const patch = JSON.parse(fs.readFileSync(patchPath, 'utf8'));
+      const unlLen = Array.isArray(patch && patch.unl) ? patch.unl.length : 0;
+      const thr = Number(patch && patch.consensus && patch.consensus.threshold);
+      if (unlLen < minQ || (Number.isFinite(thr) && thr > 0 && thr < 66)) return true;
+    } catch (e) { /* ignore malformed patch.cfg */ }
+  }
+  return false;
+}
+
 async function runRound(ctx, { stateDir, config, bridge = null, logger = null, diagFile = null, timeouts = {} }) {
   const observeTimeout = timeouts.observe || OBSERVE_TIMEOUT_MS;
   const afterTimeout = timeouts.after || AFTER_TIMEOUT_MS;
@@ -191,6 +262,11 @@ async function runRound(ctx, { stateDir, config, bridge = null, logger = null, d
         const raw = await ctx.users.read(input);
         let req = null;
         try { req = JSON.parse(raw.toString()); } catch (e) { req = null; }
+        if (req && req.t === 'sync_peers') {
+          const res = await ensureClusterPeers(ctx, stateDir, { force: true });
+          await user.send(JSON.stringify({ t: 'sync_peers', ok: !res.error, pubkey: String(ctx.publicKey || '').toLowerCase(), ...res }));
+          continue;
+        }
         if (req && req.t === 'diag') {
           const d = diagFile ? diagLoad(diagFile) : { rounds: [] };
           d.now = new Date().toISOString();
@@ -211,18 +287,64 @@ async function runRound(ctx, { stateDir, config, bridge = null, logger = null, d
     return { state, outputs: [], intents: [] };
   }
 
+  await ensureClusterPeers(ctx, stateDir).catch(() => {});
+
   const diag = { lcl: ctx.lclSeqNo, ts: ctx.timestamp, startedAt: new Date().toISOString(), phases: {}, errors: [] };
   const clock = () => Date.now();
   const mark = (text) => diagMark(diagFile, `lcl ${ctx.lclSeqNo} ${text}`);
   mark('round start');
   let t = clock();
-  const { users, inputs } = await collectInputs(ctx, bridge);
+  const { users, inputs: rawInputs } = await collectInputs(ctx, bridge);
+  const adminOutputs = [];
+  const inputs = [];
+  for (const inp of rawInputs) {
+    let parsed = null;
+    try { parsed = JSON.parse(Buffer.isBuffer(inp.raw) ? inp.raw.toString('utf8') : String(inp.raw)); } catch (e) { parsed = null; }
+    if (parsed && parsed.t === 'activate_unl') {
+      const steward = config.stewardKey && String(config.stewardKey).toLowerCase();
+      if (!steward || String(inp.peer || '').toLowerCase() !== steward) {
+        adminOutputs.push({ peer: inp.peer, msg: JSON.stringify({ t: 'activate_unl', ok: false, error: 'only steward may activate UNL' }) });
+        continue;
+      }
+      const sortedUnl = Array.from(new Set((Array.isArray(parsed.unl) ? parsed.unl : []).map((k) => String(k || '').trim().toLowerCase()).filter((k) => /^ed[0-9a-f]{64}$/.test(k)))).sort();
+      if (sortedUnl.length < 2) {
+        adminOutputs.push({ peer: inp.peer, msg: JSON.stringify({ t: 'activate_unl', ok: false, error: 'unl must have >= 2 valid keys' }) });
+        continue;
+      }
+      const tempThreshold = Math.max(10, Math.min(100, Number(parsed.tempThreshold || 20)));
+      const midThreshold = Math.max(tempThreshold, Math.min(100, Number(parsed.midThreshold || 55)));
+      const finalThreshold = Math.max(midThreshold, Math.min(100, Number(parsed.finalThreshold || 67)));
+      const roundtime = Math.max(500, Number(parsed.roundtime || 3000));
+      const midAtLcl = ctx.lclSeqNo + Math.max(2, Number(parsed.midAfterLedgers || 6));
+      const finalAtLcl = ctx.lclSeqNo + Math.max(4, Number(parsed.finalizeAfterLedgers || 14));
+      writePatchCfg(stateDir, { unl: sortedUnl, threshold: tempThreshold, roundtime });
+      state.unlLadder = { unl: sortedUnl, roundtime, midThreshold, midAtLcl, midApplied: false, finalThreshold, finalAtLcl };
+      mark(`activate_unl: unl=${sortedUnl.length} temp=${tempThreshold}% mid=${midThreshold}%@${midAtLcl} final=${finalThreshold}%@${finalAtLcl}`);
+      adminOutputs.push({ peer: inp.peer, msg: JSON.stringify({ t: 'activate_unl', ok: true, unlSize: sortedUnl.length, tempThreshold, midThreshold, midAtLcl, finalThreshold, finalAtLcl }) });
+      continue;
+    }
+    inputs.push(inp);
+  }
+  if (state.unlLadder) {
+    const ld = state.unlLadder;
+    if (!ld.midApplied && ctx.lclSeqNo >= ld.midAtLcl) {
+      writePatchCfg(stateDir, { unl: ld.unl, threshold: ld.midThreshold, roundtime: ld.roundtime });
+      ld.midApplied = true;
+      mark(`unlLadder: stepped threshold -> ${ld.midThreshold}% at lcl ${ctx.lclSeqNo}`);
+    }
+    if (ctx.lclSeqNo >= ld.finalAtLcl) {
+      writePatchCfg(stateDir, { unl: ld.unl, threshold: ld.finalThreshold, roundtime: ld.roundtime });
+      mark(`unlLadder: finalized threshold -> ${ld.finalThreshold}% at lcl ${ctx.lclSeqNo}`);
+      delete state.unlLadder;
+    }
+  }
   mark(`inputs collected: ${inputs.length} from ${users.length} users`);
   const connected = new Set(users.map((u) => u.publicKey));
   diag.inputs = inputs.length; diag.connected = connected.size; diag.phases.inputs = clock() - t;
 
+  const bootstrapPending = isUnlBootstrapPending(ctx, stateDir, state, config);
   let facts = null;
-  if (bridge) {
+  if (bridge && !bootstrapPending) {
     t = clock();
     mark('observe start');
     try { facts = await withTimeout(bridge.observe(ctx, state, { stateDir }), observeTimeout, 'observe'); } catch (e) {
@@ -230,6 +352,8 @@ async function runRound(ctx, { stateDir, config, bridge = null, logger = null, d
     }
     diag.phases.observe = clock() - t;
     diag.facts = facts ? { ledgerIndex: facts.ledgerIndex, masterBalance: facts.masterBalance, evrBalance: facts.evrBalance, channels: (facts.channels || []).length, validated: (facts.validatedTxs || []).length, failed: (facts.failedTxs || []).length, lease: facts.lease || null } : null;
+  } else if (bridge && bootstrapPending) {
+    mark('observe skipped: unl bootstrap pending');
   }
 
   mark(`observe done: ${facts ? 'facts' : 'no facts'}`);
@@ -264,16 +388,17 @@ async function runRound(ctx, { stateDir, config, bridge = null, logger = null, d
     mark(`submit done: ${JSON.stringify(results)}`);
   }
 
-  for (const { peer, msg } of rc.outputs) {
+  const allOutputs = adminOutputs.length ? adminOutputs.concat(rc.outputs) : rc.outputs;
+  for (const { peer, msg } of allOutputs) {
     const user = ctx.users.find(peer);
     if (user) await user.send(msg); // disconnected peers simply miss the output
   }
   for (const line of rc.log) log(line);
-  diag.outputs = rc.outputs.length; diag.log = rc.log.slice(-5);
+  diag.outputs = allOutputs.length; diag.log = rc.log.slice(-5);
 
   stateStore.save(stateDir, state);
   mark('outputs sent, state saved');
-  if (bridge && bridge.afterRound) {
+  if (bridge && bridge.afterRound && !bootstrapPending) {
     t = clock();
     try { await withTimeout(bridge.afterRound(ctx, state), afterTimeout, 'afterRound'); } catch (e) {
       const msg = String(e && e.message ? e.message : e); log('afterRound failed', msg); diag.errors.push(`afterRound: ${msg}`);
@@ -289,7 +414,7 @@ async function runRound(ctx, { stateDir, config, bridge = null, logger = null, d
     d.last = diag;
     diagSave(diagFile, d);
   }
-  return { state, outputs: rc.outputs, intents: rc.intents };
+  return { state, outputs: allOutputs, intents: rc.intents };
 }
 
-module.exports = { runRound, collectInputs, probeConnectivity, probeLayers, probeLayersInline, diagMark };
+module.exports = { runRound, collectInputs, probeConnectivity, probeLayers, probeLayersInline, diagMark, ensureClusterPeers, writePatchCfg, isUnlBootstrapPending };

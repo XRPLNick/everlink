@@ -29,7 +29,7 @@
 **Everlink** is an Interledger (`ILP/STREAM`) connector running as a deterministic [HotPocket](https://docs.evernode.org/) smart contract on [Evernode](https://evernode.org/). Independent 5-of-7 host clusters hold liquidity in threshold multisig accounts, route payments across multi-hop and cross-ledger paths (`XRPL`, `Xahau`, and issued IOUs), and pay for their own hosting directly from routing fees — with no operator, coordinator, or admin key.
 
 > [!NOTE]
-> **Verified on Xahau Mainnet** — Two autonomous Everlink clusters discovered each other on-ledger, opened a threshold-multisigned `2 XAH` transit channel, and settled live `ILP/STREAM` payments across hops with zero drift and zero human intervention. Inspect the transaction hashes and packet traces in [docs/proof.md](docs/proof.md).
+> **Verified on Xahau Mainnet** — Three autonomous 5-of-7 FROST Everlink clusters across **21 strictly distinct Evernode mainnet hosts** discovered each other on-ledger, opened bilateral 7-signer transit channels (`A ↔ B` and `B ↔ C`, **zero** direct `A ↔ C` channels), and settled live multi-hop `ILP/STREAM` payments (`Alice → A → B → C → Bob`) with verified RFC-39 receipts, 7-signer on-ledger payout to Bob (`B9498EB4…`), and zero drift to the single drop. Inspect all transaction hashes, host rosters, and decoded packet traces in [docs/proof.md](docs/proof.md).
 
 ## Architecture
 
@@ -63,7 +63,7 @@ npm install --ignore-scripts
 npm test
 ```
 
-Runs the full **87-test suite** covering the deterministic core, 5-of-7 FROST DKG & signing, BFT quorum hardening, claim coalescing, RFC-39 STREAM receipts, multi-hop routing, and dual-ledger `XRPL ↔ Xahau` settlement.
+Runs the full **93-test suite** covering the deterministic core, 5-of-7 FROST DKG & signing, BFT quorum hardening, claim coalescing, RFC-39 STREAM receipts, multi-hop routing, and dual-ledger `XRPL ↔ Xahau` settlement.
 
 ### Interactive Simulations
 

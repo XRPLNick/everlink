@@ -21,11 +21,11 @@ const IlpPacket = require('ilp-packet');
 const { createServer, createConnection, createReceipt } = require('ilp-protocol-stream');
 
 const {
-  bftQuorum, dedupeVotes, quorumMajority, reduceRateVotes, reducePeeringVotes,
+  bftQuorum, dedupeVotes, quorumMajority, reduceLedgerFacts, reduceRateVotes, reducePeeringVotes,
 } = require('../contract/src/adapters/npl-vote');
 const { ThresholdKey, quorumOf } = require('../contract/src/adapters/threshold-key');
 const {
-  XahauBridge, operatorDomainOf, subnet24Of, assessQuorumTrust,
+  XahauBridge, operatorDomainOf, subnet24Of, assessQuorumTrust, formatEvrLeaseProduct,
 } = require('../contract/src/adapters/xahau-bridge');
 const {
   RATE_SCALE, convertAmount, maxInputForOutput, unitsToIouValue, iouValueToUnits,
@@ -37,7 +37,7 @@ const {
   makeConfig, assetCatalog, initialState, processRound, handleReadRequest,
   depositPeerFromMemos,
 } = require('../contract/src/core/connector');
-const { runRound } = require('../contract/src/round');
+const { runRound, isUnlBootstrapPending } = require('../contract/src/round');
 const { MockXahau } = require('../sim/mock-xahau');
 const { createSimConnector } = require('../sim/cluster');
 const { SimCluster, SimClient, edKeys } = require('../sim/hotpocket-sim');
@@ -831,4 +831,276 @@ test('21-node (3 x 5-of-7) cross-ledger multi-asset STREAM E2E: Alice [XRP] -> A
   assert.equal(A.cluster.forked, false);
   assert.equal(B.cluster.forked, false);
   assert.equal(C.cluster.forked, false);
+});
+
+test('reduceLedgerFacts agrees across 5-of-7 1-ledger jitter, tolerates lease cache skew, and resists 2 Byzantine liars', () => {
+  const unl = ['n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7'];
+  const baseFact = {
+    masterBalance: '7782714',
+    evrBalance: '0.1198',
+    channels: [],
+    channelsComplete: true,
+    validatedTxs: [],
+    failedTxs: [],
+    reconciled: [],
+    quorum: { trusted: true, signerCount: 7, signerQuorum: 5, maxOperatorWeight: 1, uniqueHosts: 7, uniqueOperators: 7, issues: [] },
+    ownDomain: 'everlink:EDAA;a:1',
+    endpoints: ['a:1'],
+    thresholdKey: { pub: 'ED' + 'AA'.repeat(32), epoch: 1, members: unl, threshold: 5 },
+    lease: { deadlineMs: 1800000000000, quorum: 5, signers: 7, aligned: false },
+    leaseNote: null,
+    clock: null,
+  };
+
+  // 1. 7/7 honest nodes split 4-vs-3 across adjacent 3s Xahau ledgers (27891715 vs 27891716)
+  //    and 1 node has an already-aligned cached Evernode clock -> still agrees 7/7 on core state!
+  const jitterVotes = unl.map((sender, idx) => ({
+    sender,
+    data: {
+      ...baseFact,
+      ledgerIndex: idx < 4 ? 27891715 : 27891716,
+      ...(idx === 0 ? { clock: { momentSec: 3600, baseIdx: 1234 }, lease: { ...baseFact.lease, aligned: true } } : {}),
+    },
+  }));
+  const agreed1 = reduceLedgerFacts(jitterVotes, 7, 5, unl);
+  assert.ok(agreed1, 'should reach 5-of-7 quorum despite 4-vs-3 adjacent ledgerIndex split');
+  assert.equal(agreed1.masterBalance, '7782714');
+  assert.equal(agreed1.ledgerIndex, 27891715);
+  assert.equal(agreed1.lease.aligned, false);
+  assert.equal(agreed1.thresholdKey.pub, baseFact.thresholdKey.pub);
+
+  // 2. 5 honest nodes (27891715..27891716) + 2 Byzantine liars (fake balance & ledgerIndex 999999999)
+  const byzVotes = [
+    { sender: 'n1', data: { ...baseFact, ledgerIndex: 27891715 } },
+    { sender: 'n2', data: { ...baseFact, ledgerIndex: 27891715 } },
+    { sender: 'n3', data: { ...baseFact, ledgerIndex: 27891715 } },
+    { sender: 'n4', data: { ...baseFact, ledgerIndex: 27891716 } },
+    { sender: 'n5', data: { ...baseFact, ledgerIndex: 27891716 } },
+    { sender: 'n6', data: { ...baseFact, masterBalance: '99999999999', ledgerIndex: 999999999 } },
+    { sender: 'n7', data: { ...baseFact, masterBalance: '99999999999', ledgerIndex: 999999999 } },
+  ];
+  const agreed2 = reduceLedgerFacts(byzVotes, 7, 5, unl);
+  assert.ok(agreed2);
+  assert.equal(agreed2.masterBalance, '7782714');
+  assert.ok(agreed2.ledgerIndex >= 27891715 && agreed2.ledgerIndex <= 27891716);
+
+  // Even if the 2 Byzantine nodes match core state and only lie about ledgerIndex, lower-median stays honest
+  const byzHeightVotes = [
+    ...byzVotes.slice(0, 5),
+    { sender: 'n6', data: { ...baseFact, ledgerIndex: 999999999 } },
+    { sender: 'n7', data: { ...baseFact, ledgerIndex: 999999999 } },
+  ];
+  const agreed2b = reduceLedgerFacts(byzHeightVotes, 7, 5, unl);
+  assert.ok(agreed2b);
+  assert.ok(agreed2b.ledgerIndex >= 27891715 && agreed2b.ledgerIndex <= 27891716);
+
+  // 3. Core balance split 4-vs-3 (< 5 quorum) MUST return null
+  const splitCoreVotes = unl.map((sender, idx) => ({
+    sender,
+    data: { ...baseFact, ledgerIndex: 27891715, masterBalance: idx < 4 ? '7782714' : '7782715' },
+  }));
+  assert.equal(reduceLedgerFacts(splitCoreVotes, 7, 5, unl), null);
+});
+
+test('isUnlBootstrapPending gates observe during UNL < 66% bootstrap ladder and releases at 67%', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'everlink-bootgate-'));
+  const stateDir = path.join(tmp, 'state');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const unl7 = Array.from({ length: 7 }, (_, i) => ({ publicKey: `ed${String(i).padStart(64, '0')}` }));
+  const ctx7 = { unl: { list: () => unl7 } };
+  const ctx1 = { unl: { list: () => [unl7[0]] } };
+  const cfg5 = { minQuorum: 5 };
+
+  // Without patch.cfg (simulator mode): false when unl >= minQuorum, true when unl < minQuorum
+  assert.equal(isUnlBootstrapPending(ctx7, stateDir, {}, cfg5), false);
+  assert.equal(isUnlBootstrapPending(ctx1, stateDir, {}, cfg5), true);
+  assert.equal(isUnlBootstrapPending(ctx7, stateDir, { unlLadder: { finalThreshold: 67 } }, cfg5), true);
+
+  // With patch.cfg (Sashimono mode): true at 20% and 55%, false once locked at 67%
+  const patchPath = path.join(tmp, 'patch.cfg');
+  fs.writeFileSync(patchPath, JSON.stringify({ unl: unl7.map((u) => u.publicKey), consensus: { threshold: 20 } }));
+  assert.equal(isUnlBootstrapPending(ctx7, stateDir, {}, cfg5), true);
+  fs.writeFileSync(patchPath, JSON.stringify({ unl: unl7.map((u) => u.publicKey), consensus: { threshold: 55 } }));
+  assert.equal(isUnlBootstrapPending(ctx7, stateDir, {}, cfg5), true);
+  fs.writeFileSync(patchPath, JSON.stringify({ unl: unl7.map((u) => u.publicKey), consensus: { threshold: 67 } }));
+  assert.equal(isUnlBootstrapPending(ctx7, stateDir, {}, cfg5), false);
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('formatEvrLeaseProduct eliminates IEEE-754 dust in Evernode EVR lease extensions', () => {
+  assert.equal(formatEvrLeaseProduct(0.00001, 24), '0.00024');
+  assert.equal(formatEvrLeaseProduct(0.00007, 24), '0.00168');
+  assert.equal(formatEvrLeaseProduct(0.000001, 24), '0.000024');
+  assert.equal(formatEvrLeaseProduct('0.0001', 6), '0.0006');
+  assert.throws(() => formatEvrLeaseProduct(0, 24));
+  assert.throws(() => formatEvrLeaseProduct(-0.001, 24));
+});
+
+test('HotPocketPlugin ignores late non-Prepare ILP outputs instead of feeding them to dataHandler', async () => {
+  const { EventEmitter } = require('events');
+  const fakeClient = new EventEmitter();
+  const submitted = [];
+  fakeClient.connect = async () => true;
+  fakeClient.close = async () => {};
+  fakeClient.submitContractInput = async (text) => {
+    submitted.push(text);
+    return { submissionStatus: Promise.resolve({ status: 'accepted' }) };
+  };
+
+  const plugin = new HotPocketPlugin({
+    servers: ['wss://fake:26201'],
+    keys: edKeys(),
+    createClient: async () => fakeClient,
+  });
+  let handlerCalls = 0;
+  plugin.registerDataHandler(async () => {
+    handlerCalls += 1;
+    return IlpPacket.serializeIlpReject({ code: 'F00', triggeredBy: 'test', message: 'unexpected', data: Buffer.alloc(0) });
+  });
+  await plugin.connect();
+
+  const lateFulfill = IlpPacket.serializeIlpFulfill({ fulfillment: Buffer.alloc(32, 7), data: Buffer.alloc(0) });
+  const lateReject = IlpPacket.serializeIlpReject({ code: 'R00', triggeredBy: 'g.everlink.test', message: 'late', data: Buffer.alloc(0) });
+  fakeClient.emit('contract_output', {
+    outputs: [
+      { t: 'ilp', id: 'orphan-fulfill-id', p: lateFulfill.toString('base64') },
+      { t: 'ilp', id: 'orphan-reject-id', p: lateReject.toString('base64') },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 50));
+
+  assert.equal(handlerCalls, 0);
+  assert.equal(submitted.length, 0);
+  await plugin.disconnect();
+});
+
+test('HotPocketPlugin with requiredConnectionCount > 1 deduplicates outputs by ledgerSeqNo and unwraps array reads', async () => {
+  const { EventEmitter } = require('events');
+  const fakeClient = new EventEmitter();
+  fakeClient.connect = async () => true;
+  fakeClient.close = async () => {};
+  fakeClient.submitContractInput = async () => ({ submissionStatus: Promise.resolve({ status: 'accepted' }) });
+  fakeClient.submitContractReadRequest = async () => [null, { t: 'info', rounds: 42 }, { t: 'info', rounds: 42 }];
+
+  const plugin = new HotPocketPlugin({
+    servers: ['wss://n1:26201', 'wss://n2:26201', 'wss://n3:26201'],
+    keys: edKeys(),
+    requiredConnectionCount: 3,
+    createClient: async () => fakeClient,
+  });
+  let handlerCalls = 0;
+  plugin.registerDataHandler(async () => {
+    handlerCalls += 1;
+    return IlpPacket.serializeIlpFulfill({ fulfillment: Buffer.alloc(32, 3), data: Buffer.alloc(0) });
+  });
+  await plugin.connect();
+
+  const info = await plugin.getInfo();
+  assert.equal(info.rounds, 42);
+
+  const prep = IlpPacket.serializeIlpPrepare({
+    amount: '100',
+    destination: 'g.everlink.test.peer',
+    expiresAt: new Date(Date.now() + 30_000),
+    executionCondition: crypto.createHash('sha256').update(Buffer.alloc(32, 3)).digest(),
+    data: Buffer.alloc(0),
+  });
+  const payload = { ledgerSeqNo: 777, outputs: [{ t: 'ilp', id: 'n1', p: prep.toString('base64') }] };
+  // Simulate 3 connected cluster nodes delivering identical contract_output for ledger 777
+  fakeClient.emit('contract_output', payload);
+  fakeClient.emit('contract_output', payload);
+  fakeClient.emit('contract_output', payload);
+  await new Promise((r) => setTimeout(r, 50));
+
+  assert.equal(handlerCalls, 1);
+  await plugin.disconnect();
+});
+
+test('Two-Books reconciliation: neighbour lagging head.held during 1-round expiry skew is not falsely written down', () => {
+  const kp = require('ripple-keypairs');
+  const bPair = kp.deriveKeypair(kp.generateSeed({ algorithm: 'ed25519' }));
+  const { clusterPeerKey } = require('../contract/src/core/connector');
+  const bKey = clusterPeerKey(bPair.publicKey);
+  const KEY = { pub: `ED${'AB'.repeat(32)}`, epoch: 1, members: ['ed1', 'ed2', 'ed3', 'ed4', 'ed5', 'ed6', 'ed7'], threshold: 5 };
+  const CH = 'D'.repeat(64);
+  const cfg = makeConfig({
+    masterAddress: A_XAHAU,
+    feeBps: 25,
+    minExpiryWindowMs: 8000,
+    clusterHopWindowMs: 12000,
+    maxHoldMs: 120000,
+    outChannelDrops: '1500000',
+    neighbourBalanceCapDrops: '250000',
+    reserveDrops: '5000000',
+    minQuorum: 5,
+    enforceQuorumTrust: false,
+  });
+  const s = initialState();
+  const baseFacts = {
+    ledgerIndex: 100,
+    masterBalance: '10000000',
+    evrBalance: '1',
+    channelsComplete: true,
+    thresholdKey: KEY,
+    endpoints: ['wss://a:26201'],
+    channels: [{ id: CH, account: A_XAHAU, destination: B_XAHAU, destinationTag: null, publicKey: KEY.pub, amount: '1500000', balance: '0', settleDelay: 3600, expiration: null }],
+  };
+  const signHead = (head) => ({
+    ...head,
+    sig: kp.sign(coreClaims.mailboxHeadData(B_XAHAU, A_XAHAU, head).toString('hex').toUpperCase(), bPair.privateKey),
+  });
+  const signEntry = (seq, m) => ({
+    seq,
+    m,
+    sig: kp.sign(coreClaims.mailboxEntryData(B_XAHAU, A_XAHAU, seq, m).toString('hex').toUpperCase(), bPair.privateKey),
+  });
+  const signAll = (rc) => rc.applyIntentResults(
+    rc.intents.filter((i) => i.kind === 'sign').map((i) => ({ id: i.id, ok: true, sigs: { env: 'ab'.repeat(64), claim: i.messages.length > 1 ? 'cd'.repeat(64) : null } })),
+  );
+
+  // Round 1: learn Cluster B's Domain and establish presence
+  let rc = processRound(s, cfg, {
+    timestamp: T0,
+    lclSeqNo: 1,
+    connected: new Set([H.PEER_A]),
+    inputs: [],
+    facts: { ...baseFacts, domains: { [B_XAHAU]: `everlink:${bPair.publicKey};wss://b:26201` }, mailboxes: { [B_XAHAU]: { head: signHead({ round: 1, acked: 0, seq: 0, balance: '0', held: '0' }), entries: [] } } },
+  });
+  signAll(rc);
+
+  // Simulate state right after Cluster A swept an expired 240,000-drop packet locally:
+  // Cluster A already refunded at.held -> at.balance (240000), while Cluster B's latest signed head
+  // still holds those 240,000 drops in flight (balance='0', held='240000').
+  const c = s.peers[bKey].cluster;
+  s.outChannels[CH].claimed = '240000';
+  c.acked[CH] = '240000';
+  c.at.claimed = '240000';
+  c.at.balance = '240000';
+  c.at.held = '0';
+
+  // Round 2: B's head reports balance='0', held='240000' (1-round expiry skew) -> MUST NOT write down!
+  rc = processRound(s, cfg, {
+    timestamp: T0 + 10_000,
+    lclSeqNo: 2,
+    connected: new Set([H.PEER_A]),
+    inputs: [],
+    facts: { ...baseFacts, mailboxes: { [B_XAHAU]: { head: signHead({ round: 2, acked: 0, seq: 0, balance: '0', held: '240000' }), entries: [] } } },
+  });
+  signAll(rc);
+  assert.equal(c.at.writtenDown || '0', '0');
+  assert.equal(c.mismatch || null, null);
+  assert.equal(c.at.balance, '240000');
+
+  // Round 3: B then reports balance='0', held='0' (funds actually disappeared/stolen!) -> MUST write down immediately!
+  rc = processRound(s, cfg, {
+    timestamp: T0 + 20_000,
+    lclSeqNo: 3,
+    connected: new Set([H.PEER_A]),
+    inputs: [],
+    facts: { ...baseFacts, mailboxes: { [B_XAHAU]: { head: signHead({ round: 3, acked: 0, seq: 1, balance: '0', held: '0' }), entries: [signEntry(1, { t: 'ack' })] } } },
+  });
+  signAll(rc);
+  assert.equal(c.at.writtenDown, '240000');
+  assert.equal(c.at.balance, '0');
 });
