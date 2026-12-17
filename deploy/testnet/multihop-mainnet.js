@@ -174,6 +174,8 @@ function parseArgs(argv) {
     timeoutMin: 45,
     to: null,
     cluster: null,
+    burnKeys: false,
+    confirmIrreversible: false,
     help: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -185,6 +187,8 @@ function parseArgs(argv) {
     else if (a === '--timeout-min' && argv[i + 1]) opts.timeoutMin = Number(argv[++i]);
     else if (a === '--to' && argv[i + 1]) opts.to = argv[++i];
     else if (a === '--cluster' && argv[i + 1]) opts.cluster = argv[++i].toUpperCase();
+    else if (a === '--burn-keys') opts.burnKeys = true;
+    else if (a === '--confirm-irreversible') opts.confirmIrreversible = true;
     else if (!a.startsWith('-')) opts.stage = a.toLowerCase();
   }
   return opts;
@@ -2318,6 +2322,61 @@ async function stageSweep(opts) {
   }
 }
 
+async function stageBurnKeys(opts) {
+  if (!opts.burnKeys || !opts.confirmIrreversible) {
+    throw new Error('Refusing asfDisableMaster: pass both --burn-keys and --confirm-irreversible to permanently disable cluster master keys.');
+  }
+  process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+  const { parseEverlinkDomain } = require('../../contract/src/core/claims');
+  const m = await loadOrCreateManifest();
+  const labels = opts.cluster ? [opts.cluster] : ['A', 'B', 'C'];
+  const client = await L.connect(m.server);
+  try {
+    for (const lbl of labels) {
+      const acct = m.clusters[lbl];
+      if (!acct) throw new Error(`Unknown cluster label: ${lbl}`);
+      const cPath = path.join(CLUSTERS_DIR, `cluster${lbl}`, 'cluster.json');
+      if (!fs.existsSync(cPath)) throw new Error(`Missing ${cPath} — deploy Cluster ${lbl} before burning master keys.`);
+      const nodes = (JSON.parse(fs.readFileSync(cPath, 'utf8')).nodes || []).filter((n) => n.domain && n.userPort);
+      const ai = await client.request({ command: 'account_info', account: acct.address, ledger_index: 'validated' });
+      const data = ai.result.account_data;
+      if (Number(data.Flags || 0) & 0x00100000) {
+        say(`Cluster ${lbl} (${acct.address}) already has lsfDisableMaster set — skipping.`);
+        continue;
+      }
+      const objs = await client.request({ command: 'account_objects', account: acct.address, type: 'signer_list', ledger_index: 'validated' });
+      const sl = (objs.result.account_objects || []).find((o) => o.LedgerEntryType === 'SignerList');
+      const uniqueSigners = sl ? new Set((sl.SignerEntries || []).map((e) => e.SignerEntry && e.SignerEntry.Account).filter(Boolean)).size : 0;
+      if (!sl || Number(sl.SignerQuorum) < CLUSTER_QUORUM || uniqueSigners < CLUSTER_SIZE) {
+        throw new Error(`Cluster ${lbl}: refusing burn — SignerList has quorum=${sl ? sl.SignerQuorum : 0}, uniqueSigners=${uniqueSigners}`);
+      }
+      const domainStr = data.Domain ? Buffer.from(String(data.Domain), 'hex').toString('utf8') : null;
+      const parsedDom = parseEverlinkDomain(domainStr);
+      if (!parsedDom) throw new Error(`Cluster ${lbl}: refusing burn — on-ledger Domain is not a valid Everlink FROST domain`);
+      let liveInfo = null;
+      for (const n of nodes) {
+        const inf = await readContractJson(n, { t: 'info' }, 6000);
+        if (inf && inf.masterAddress === acct.address) { liveInfo = inf; break; }
+      }
+      if (!liveInfo || !liveInfo.unlFused || !(liveInfo.quorum && liveInfo.quorum.trusted) || !(liveInfo.thresholdKey && liveInfo.thresholdKey.threshold >= CLUSTER_QUORUM)) {
+        throw new Error(`Cluster ${lbl}: refusing burn — live cluster check failed (unlFused=${liveInfo && liveInfo.unlFused}, quorumTrusted=${liveInfo && liveInfo.quorum && liveInfo.quorum.trusted}, frostThreshold=${liveInfo && liveInfo.thresholdKey && liveInfo.thresholdKey.threshold})`);
+      }
+      const wallet = walletFromSeed(acct.seed);
+      say(`BURNING MASTER KEY (asfDisableMaster) on Cluster ${lbl} (${acct.address}) ...`);
+      const res = await submitXahau(client, wallet, {
+        TransactionType: 'AccountSet',
+        Account: wallet.classicAddress,
+        SetFlag: 4, // asfDisableMaster
+      });
+      say(`  Cluster ${lbl} master key permanently disabled: ${res.hash} (ledger ${res.ledger_index})`);
+      m.txLog.push({ at: new Date().toISOString(), role: `burn-master:${lbl}`, hash: res.hash, ledger: res.ledger_index });
+      saveManifest(m);
+    }
+  } finally {
+    await client.disconnect().catch(() => {});
+  }
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
@@ -2333,6 +2392,7 @@ async function main() {
       '  all            Run fund -> deploy -> prove sequentially',
       '  status         Print live Xahau balances & deployment state for all accounts',
       '  sweep --to <r> Sweep liquid unreserved XAH/EVR from alice, bob, and staging to <r>',
+      '  burn-keys      (IRREVERSIBLE) Disable master keys (asfDisableMaster) after 5-of-7 FROST + unlFused check (requires --burn-keys --confirm-irreversible)',
     ].join('\n'));
     return;
   }
@@ -2350,6 +2410,7 @@ async function main() {
   }
   else if (opts.stage === 'status') await stageStatus();
   else if (opts.stage === 'sweep') await stageSweep(opts);
+  else if (opts.stage === 'burn-keys') await stageBurnKeys(opts);
   else throw new Error(`Unknown stage: ${opts.stage}`);
 }
 

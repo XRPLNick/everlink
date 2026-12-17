@@ -45,6 +45,8 @@ const { iouValueToUnits, xrplCurrencyCode, decodeXrplCurrencyCode, RATE_SCALE } 
 const TIMEOUT_MS = 6000;
 const DEFAULT_MOMENT_SEC = 3600;          // Evernode mainnet moment; the live value is cached from the registry
 const EVERNODE_CACHE_FILE = 'everlink-evernode.json';
+const LEDGER_FACT_CACHE_FILE = 'everlink-ledger-cache.json';
+const DEFAULT_FACT_CACHE_MAX_AGE_MS = 15000;
 // everpocket stamps a node's createdOnTimestamp minutes after the lease was actually bought (when
 // the instance first answered); evdevkit stamps the operator's clock after the acquire response.
 // The lease fact assumes the purchase was no longer ago than this before the stamp.
@@ -94,7 +96,7 @@ function useOfflineDefinitions() {
 const CLUSTER_MESSAGE_TYPES = new Set(['maturity_ack', 'cluster_nodes']);
 
 class XahauBridge {
-  constructor({ masterAddress, network = 'mainnet', rippleServer = null, evrIssuer, factsEvery = 5, nomadEvery = 10, nomad = null, minQuorum = null, xrpl = null, assets = null, baseAsset = 'XAH', logger = () => {}, evp = null, cacheDir = null, keyDir = null, momentSec = DEFAULT_MOMENT_SEC, predecessorAddress = null }) {
+  constructor({ masterAddress, network = 'mainnet', rippleServer = null, evrIssuer, factsEvery = 5, nomadEvery = 10, nomad = null, minQuorum = null, xrpl = null, assets = null, baseAsset = 'XAH', logger = () => {}, evp = null, cacheDir = null, keyDir = null, momentSec = DEFAULT_MOMENT_SEC, predecessorAddress = null, prefetchFacts = true, maxFactCacheAgeMs = DEFAULT_FACT_CACHE_MAX_AGE_MS }) {
     if (!masterAddress) throw new Error('masterAddress required');
     // `evp` can be injected (tests); by default the real everpocket library is used.
     this.evp = evp || require('everpocket-nodejs-contract');
@@ -124,6 +126,12 @@ class XahauBridge {
     this.keyDir = keyDir || (cacheDir ? () => cacheDir : null);
     this._keys = new Map();
     this._rounds = new WeakMap(); // ctx -> per-execution everpocket contexts
+    // Non-blocking background ledger fact cache (outside consensus /state): prefetched in
+    // afterRound() for scheduled `factsEvery` rounds so observe() votes in <50ms instead of
+    // blocking consensus on WAN WebSockets. Single-use per LCL, with transparent live fallback.
+    this.prefetchFacts = prefetchFacts !== false;
+    this.maxFactCacheAgeMs = Math.max(0, Number(maxFactCacheAgeMs) || DEFAULT_FACT_CACHE_MAX_AGE_MS);
+    this._memFactCache = new Map(); // ctx.publicKey -> { master, forLcl, fetchedAtMs, facts }
   }
 
   _keyFor(ctx) {
@@ -266,6 +274,7 @@ class XahauBridge {
       || !!state.treasury.offerPending
       || Object.keys(state.routeChannelsWanted || {}).length > 0
       || Object.keys(state.neighbourPayoutsWanted || {}).length > 0
+      || !!state.heirWanted
       || this._nonBaseAssets().some((a) => !(state.rates && state.rates[a.id]))
       || !!(state.succession && state.succession.phase === 'handing-over'); // every round counts then
   }
@@ -326,8 +335,19 @@ class XahauBridge {
       return reducer ? reducer(mapped, unlCount, this.minQuorum, unlKeys) : quorumMajority(mapped, unlCount, this.minQuorum, unlKeys);
     };
     const ratesDue = ledgerDue && this._nonBaseAssets().length > 0;
+    const observeLedgerWithFallback = async () => {
+      const res = await this._observeLedger(ctx, state, stateDir, mark);
+      let agreed = await agree('everlink-facts', res.facts, reduceLedgerFacts);
+      if (!agreed && this.prefetchFacts) {
+        mark('facts vote did not reach quorum; retrying live ledger snapshot');
+        const liveFacts = res.fromCache ? await this._queryLedgerSnapshot(ctx, state, stateDir, mark) : res.facts;
+        if (res.fromCache && res.thresholdKeyFact) liveFacts.thresholdKey = res.thresholdKeyFact;
+        agreed = await agree('everlink-facts-live', liveFacts, reduceLedgerFacts);
+      }
+      return agreed;
+    };
     const [ledger, peering, rates] = await Promise.all([
-      ledgerDue ? this._observeLedger(ctx, state, stateDir, mark).then((local) => agree('everlink-facts', local, reduceLedgerFacts)) : Promise.resolve(null),
+      ledgerDue ? observeLedgerWithFallback() : Promise.resolve(null),
       peeringDue ? this._observePeering(ctx, state, mark).then((local) => agree('everlink-peering', local, reducePeeringVotes)) : Promise.resolve(null),
       ratesDue ? this._observeRates(ctx, state, mark).then((local) => agree('everlink-rates', local, reduceRateVotes)) : Promise.resolve(null),
     ]);
@@ -397,6 +417,53 @@ class XahauBridge {
     return local;
   }
 
+  _factCacheDir(stateDir) {
+    if (this.cacheDir) return this.cacheDir;
+    return stateDir ? path.join(stateDir, '..') : null;
+  }
+
+  _canUsePrefetchedLedger(state) {
+    if (!this.prefetchFacts || !state) return false;
+    if (knownHashes(state).size > 0) return false;
+    if (Object.keys(state.routeChannelsWanted || {}).length > 0) return false;
+    if (Object.keys(state.neighbourPayoutsWanted || {}).length > 0) return false;
+    if (state.heirWanted) return false;
+    if (state.succession && state.succession.phase === 'handing-over') return false;
+    return true;
+  }
+
+  _saveFactCache(ctx, stateDir, entry) {
+    const pk = ctx && ctx.publicKey ? String(ctx.publicKey) : '__default__';
+    this._memFactCache.set(pk, entry);
+    const dir = this._factCacheDir(stateDir);
+    if (!dir) return;
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, LEDGER_FACT_CACHE_FILE);
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(entry));
+      fs.renameSync(tmp, file);
+    } catch (e) { /* best-effort per-node cache outside /state */ }
+  }
+
+  _consumeFactCache(ctx, stateDir) {
+    const pk = ctx && ctx.publicKey ? String(ctx.publicKey) : '__default__';
+    let entry = null;
+    if (this._memFactCache.has(pk)) {
+      entry = this._memFactCache.get(pk);
+      this._memFactCache.delete(pk);
+    }
+    const dir = this._factCacheDir(stateDir);
+    if (dir) {
+      const file = path.join(dir, LEDGER_FACT_CACHE_FILE);
+      try {
+        if (!entry && fs.existsSync(file)) entry = JSON.parse(fs.readFileSync(file, 'utf8'));
+      } catch (e) { /* ignore corrupt cache */ }
+      try { if (fs.existsSync(file)) fs.unlinkSync(file); } catch (e) { /* ignore */ }
+    }
+    return entry;
+  }
+
   async _observeLedger(ctx, state, stateDir, mark) {
     // Run FROST DKG / key-check FIRST (pure local NPL + CPU) before touching Xahau RPCs so all
     // globally distributed nodes enter everlink-key-${lcl} simultaneously with zero network stagger.
@@ -408,6 +475,26 @@ class XahauBridge {
       } catch (e) { mark(`threshold key unavailable: ${String(e && e.message ? e.message : e).slice(0, 160)}`); }
     }
 
+    const cached = this.prefetchFacts ? this._consumeFactCache(ctx, stateDir) : null;
+    if (
+      cached && cached.master === this.master && cached.forLcl === ctx.lclSeqNo
+      && cached.facts && typeof cached.facts === 'object'
+      && (Date.now() - Number(cached.fetchedAtMs || 0)) <= this.maxFactCacheAgeMs
+      && this._canUsePrefetchedLedger(state)
+    ) {
+      const local = { ...cached.facts };
+      if (thresholdKeyFact) local.thresholdKey = thresholdKeyFact;
+      mark(`using prefetched ledger snapshot (age ${Math.max(0, Date.now() - Number(cached.fetchedAtMs || 0))} ms)`);
+      return { facts: local, fromCache: true, thresholdKeyFact };
+    }
+
+    const local = await this._queryLedgerSnapshot(ctx, state, stateDir, mark);
+    // Attach the FROST threshold key generated/verified at the top of _observeLedger.
+    if (thresholdKeyFact) local.thresholdKey = thresholdKeyFact;
+    return { facts: local, fromCache: false, thresholdKeyFact };
+  }
+
+  async _queryLedgerSnapshot(ctx, state, stateDir, mark) {
     mark('xrpl init');
     const xrpl = await this._xrpl(ctx);
     const acc = xrpl.xrplAcc;
@@ -494,8 +581,6 @@ class XahauBridge {
     local.ownDomain = info.Domain ? Buffer.from(String(info.Domain), 'hex').toString('utf8') : null;
     const endpoints = this._endpoints(stateDir);
     if (endpoints.length) local.endpoints = endpoints;
-    // Attach the FROST threshold key generated/verified at the top of _observeLedger.
-    if (thresholdKeyFact) local.thresholdKey = thresholdKeyFact;
     if (inherited) { local.inherited = inherited; local.inheritedScannedTo = inheritedScannedTo; }
     // Multi-hop transit channels requested by the core: verified directly on the ledger (Xahau or
     // XRPL) so a neighbour's route announcement is believed only where real money is locked.
@@ -609,6 +694,12 @@ class XahauBridge {
         neighbourPayouts.sort((a, b) => (a.hash < b.hash ? -1 : 1));
         local.neighbourPayouts = neighbourPayouts;
       }
+    }
+    if (state.heirWanted) {
+      try {
+        const audit = await this._auditHeir(xrpl, state.heirWanted);
+        if (audit) local.heirAudit = audit;
+      } catch (e) { mark(`heir audit unavailable: ${String(e && e.message ? e.message : e).slice(0, 120)}`); }
     }
     mark(`queried: ledger ${local.ledgerIndex}, balance ${local.masterBalance}, ${channels.length} channels, hosting ${lease ? `${Math.round((lease.deadlineMs - ctx.timestamp) / 60000)} min for ${lease.quorum} of ${lease.signers}` : 'unknown'}; voting`);
     return local;
@@ -762,7 +853,7 @@ class XahauBridge {
     }
   }
 
-  async afterRound(ctx, state = null) {
+  async afterRound(ctx, state = null, { stateDir = null } = {}) {
     const r = this._contexts(ctx);
     try {
       if (r.nomadContext && !ctx.readonly && ctx.lclSeqNo % this.nomadEvery === 0) {
@@ -782,6 +873,27 @@ class XahauBridge {
         } finally {
           cap.restore();
           for (const line of cap.lines) this.log(`nomad says: ${line}`);
+        }
+      }
+      // Prefetch the next scheduled `factsEvery` ledger snapshot off the consensus critical path
+      // (after outputs are sent and state is persisted), so the next observe() votes in <50ms.
+      if (
+        !ctx.readonly && this.prefetchFacts && state && this.factsEvery > 1
+        && ((ctx.lclSeqNo + 1) % this.factsEvery === 0)
+        && !this._hasLedgerWork(state, ctx.lclSeqNo + 1)
+        && this._canUsePrefetchedLedger(state)
+      ) {
+        try {
+          const mark = (t) => this.log(`prefetch lcl ${ctx.lclSeqNo + 1}: ${t}`);
+          const facts = await this._queryLedgerSnapshot(ctx, state, stateDir, mark);
+          this._saveFactCache(ctx, stateDir, {
+            master: this.master,
+            forLcl: ctx.lclSeqNo + 1,
+            fetchedAtMs: Date.now(),
+            facts,
+          });
+        } catch (e) {
+          this.log(`prefetch lcl ${ctx.lclSeqNo + 1} skipped: ${String(e && e.message ? e.message : e).slice(0, 140)}`);
         }
       }
     } finally {
@@ -1022,6 +1134,7 @@ XahauBridge.prototype._observeNeighbours = async function observeNeighbours(ctx,
   const neighbours = Object.entries(state.neighbours || {}).filter(([, k]) => state.peers[k] && state.peers[k].cluster && state.peers[k].cluster.endpoints && state.peers[k].cluster.endpoints.length).sort(([a], [b]) => (a < b ? -1 : 1));
   if (neighbours.length) {
     const mailboxes = {};
+    const rotatedAccounts = [];
     const me = this._nodeIndex(ctx);
     let hello = null;
     await Promise.all(neighbours.map(async ([account, k]) => {
@@ -1044,11 +1157,29 @@ XahauBridge.prototype._observeNeighbours = async function observeNeighbours(ctx,
             // node stays (in the background of the round, up to HELLO_STAY_MS); one node of ours
             // per round says it, the others' turns come if this one's hello is dropped.
             if (raw.known === false && ctx.lclSeqNo % Math.max(1, ctx.unl.list().length) === me) { const stay = client; client = null; hello = this._hello(ctx, stay, account, endpoint); }
+          } else if (raw && raw.t === 'mailbox' && raw.head && typeof raw.head.sig === 'string') {
+            this.log(`neighbour ${account} via ${endpoint}: signed head did not verify under cached key; refreshing Domain on-ledger`);
+            rotatedAccounts.push(account);
           } else this.log(`neighbour ${account} via ${endpoint}: page not signed by its key, or oversized; ignored`);
         }
       } catch (e) { this._endpointFailed(endpoint, ctx.lclSeqNo); this.log(`neighbour ${account} via ${endpoint}: ${String(e && e.message ? e.message : e).slice(0, 120)}`); }
       finally { if (client) { try { await client.close(); } catch (e) { /* ignore */ } } }
     }));
+    if (rotatedAccounts.length) {
+      const xrplClient = xrpl || await this._xrpl(ctx).catch(() => null);
+      if (xrplClient) {
+        const refreshed = { ...(out.domains || {}) };
+        await Promise.all(Array.from(new Set(rotatedAccounts)).sort().map(async (a) => {
+          if (this._domainCache) this._domainCache.delete(a);
+          const d = await this._accountDomain(ctx, xrplClient, a);
+          if (d !== undefined) refreshed[a] = d;
+        }));
+        if (Object.keys(refreshed).length) {
+          out.domains = {};
+          for (const a of Object.keys(refreshed).sort()) out.domains[a] = refreshed[a];
+        }
+      }
+    }
     if (hello) this._pendingHello = hello; // finishes on its own; the round does not wait for it
     if (Object.keys(mailboxes).length) { out.mailboxes = {}; for (const a of Object.keys(mailboxes).sort()) out.mailboxes[a] = mailboxes[a]; }
   }
@@ -1067,6 +1198,59 @@ function pageObject(res) {
   if (typeof raw === 'string') { if (raw.length > MAILBOX_PAGE_MAX_BYTES) return null; try { raw = JSON.parse(raw); } catch (e) { return null; } }
   return raw && typeof raw === 'object' ? raw : null;
 }
+// Audit a proposed succession heir on-ledger: lsfDisableMaster, SignerList quorum/diversity, Domain.
+XahauBridge.prototype._auditHeir = async function auditHeir(xrpl, address) {
+  try {
+    const Account = xrpl.xrplAcc && xrpl.xrplAcc.constructor;
+    const acc = Account && Account !== Object ? new Account(address, null, { xrplApi: xrpl.xrplApi }) : null;
+    let info = null;
+    let signerList = null;
+    if (acc && typeof acc.getInfo === 'function') {
+      try {
+        info = await acc.getInfo();
+      } catch (e) {
+        if (/actNotFound|Account not found/i.test(String(e && (e.message || (e.data && e.data.error) || e)))) {
+          return { address, exists: false, masterDisabled: false, signerQuorum: 0, signerCount: 0, uniqueSigners: 0, domain: null };
+        }
+        throw e;
+      }
+      if (typeof acc.getAccountObjects === 'function') {
+        const objs = (await acc.getAccountObjects({ type: 'signer_list' })) || [];
+        signerList = objs.find((o) => !o.LedgerEntryType || o.LedgerEntryType === 'SignerList') || null;
+      }
+    } else if (xrpl.xrplApi && typeof xrpl.xrplApi.request === 'function') {
+      try {
+        const rInfo = await xrpl.xrplApi.request({ command: 'account_info', account: address, ledger_index: 'validated' });
+        info = (rInfo && (rInfo.account_data || (rInfo.result && rInfo.result.account_data))) || null;
+      } catch (e) {
+        if (/actNotFound|Account not found/i.test(String(e && (e.message || (e.data && e.data.error) || e)))) {
+          return { address, exists: false, masterDisabled: false, signerQuorum: 0, signerCount: 0, uniqueSigners: 0, domain: null };
+        }
+        throw e;
+      }
+      const rObjs = await xrpl.xrplApi.request({ command: 'account_objects', account: address, type: 'signer_list', ledger_index: 'validated' }).catch(() => null);
+      const objs = (rObjs && (rObjs.account_objects || (rObjs.result && rObjs.result.account_objects))) || [];
+      signerList = objs.find((o) => !o.LedgerEntryType || o.LedgerEntryType === 'SignerList') || null;
+    } else {
+      return null;
+    }
+    if (!info) return { address, exists: false, masterDisabled: false, signerQuorum: 0, signerCount: 0, uniqueSigners: 0, domain: null };
+    const entries = (signerList && Array.isArray(signerList.SignerEntries)) ? signerList.SignerEntries : [];
+    const uniqueSigners = new Set(entries.map((e) => (e && e.SignerEntry ? e.SignerEntry.Account : (e && e.Account))).filter(Boolean)).size;
+    return {
+      address,
+      exists: true,
+      masterDisabled: !!(Number(info.Flags || 0) & 0x00100000),
+      signerQuorum: Number(signerList && signerList.SignerQuorum) || 0,
+      signerCount: entries.length,
+      uniqueSigners,
+      domain: info.Domain ? Buffer.from(String(info.Domain), 'hex').toString('utf8') : null,
+    };
+  } catch (e) {
+    return null;
+  }
+};
+
 // Look up a transit PayChannel entry on Xahau or XRPL by channel ID (multi-hop route verification).
 XahauBridge.prototype._routeChannel = async function routeChannel(xrpl, chId, ledger = 'xahau') {
   try {

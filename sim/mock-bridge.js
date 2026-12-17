@@ -98,6 +98,7 @@ class MockBridge {
       || !!state.treasury.offerPending
       || Object.keys(state.routeChannelsWanted || {}).length > 0
       || Object.keys(state.neighbourPayoutsWanted || {}).length > 0
+      || !!state.heirWanted
       || !!(state.succession && state.succession.phase === 'handing-over');
   }
 
@@ -163,6 +164,11 @@ class MockBridge {
         if (mb && mb.t === 'mailbox' && mb.head && claims.verifyMailboxHead({ ownerAccount: account, readerAccount: this.master, head: mb.head, signature: mb.head.sig, publicKey: p.cluster.pub })) {
           const entries = (mb.entries || []).filter((e) => claims.verifyMailboxEntry({ ownerAccount: account, readerAccount: this.master, seq: e.seq, m: e.m, signature: e.sig, publicKey: p.cluster.pub }));
           mailboxes[account] = { head: mb.head, entries };
+        } else if (mb && mb.t === 'mailbox' && mb.head && typeof mb.head.sig === 'string') {
+          // Signed mailbox head failed verification under our cached pubkey: the neighbour likely
+          // rotated its FROST key (Nomad node churn). Refresh its on-ledger Domain immediately.
+          const info = m.accountInfo(account);
+          domains[account] = info ? info.domain : null;
         } else if (mb && mb.t === 'mailbox' && mb.known === false && ctx.lclSeqNo % Math.max(1, ctx.unl.count()) === me) {
           // It does not know us: the hello, as an input from a throwaway user of this node's —
           // the one push between clusters (the production bridge stays for it to be taken).
@@ -172,6 +178,7 @@ class MockBridge {
         }
       } catch (e) { /* not this round */ }
     }
+    if (Object.keys(domains).length) local.domains = domains;
     if (Object.keys(mailboxes).length) local.mailboxes = mailboxes;
     const unlKeys = ctx.unl.list().map((n) => n.publicKey);
     const votes = await busFor(ctx).vote(`peering:${ctx.lclSeqNo}`, local, { expected: unlKeys.length, timeoutMs: this.voteTimeoutMs });
@@ -213,6 +220,25 @@ class MockBridge {
     const own = m.accountInfo(this.master);
     local.ownDomain = own ? own.domain : null;
     local.endpoints = [`sim://${this.master}`];
+    if (state.heirWanted) {
+      const ha = m.accounts.get(state.heirWanted);
+      if (!ha) {
+        local.heirAudit = { address: state.heirWanted, exists: false, masterDisabled: false, signerQuorum: 0, signerCount: 0, uniqueSigners: 0, domain: null };
+      } else {
+        const sl = ha.signerList;
+        const entries = (sl && Array.isArray(sl.SignerEntries)) ? sl.SignerEntries : [];
+        const uniqueSigners = new Set(entries.map((e) => (e && e.SignerEntry ? e.SignerEntry.Account : (e && e.Account))).filter(Boolean)).size;
+        local.heirAudit = {
+          address: state.heirWanted,
+          exists: true,
+          masterDisabled: !!(Number(ha.flags || 0) & 0x00100000),
+          signerQuorum: Number(sl && sl.SignerQuorum) || 0,
+          signerCount: entries.length,
+          uniqueSigners,
+          domain: ha.domain || null,
+        };
+      }
+    }
     // Multi-hop transit channels requested by the core, verified directly against the mock ledger(s).
     const wantedRouteEntries = Object.entries(state.routeChannelsWanted || {}).sort(([a], [b]) => (a < b ? -1 : 1)).slice(0, 32);
     if (wantedRouteEntries.length) {

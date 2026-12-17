@@ -32,14 +32,17 @@ class MockXahau {
     // nodes reach another's in the simulator — "sim://<account>" endpoints.
     this.clusters = new Map();
   }
-  // account_info, as far as the bridges need it: the Domain field (a cluster's phone book).
-  accountInfo(addr) { const a = this.accounts.get(addr); return a ? { domain: a.domain || null, balance: a.balance.toString() } : null; }
+  // account_info, as far as the bridges need it: Domain, Flags (lsfDisableMaster), SignerList.
+  accountInfo(addr) {
+    const a = this.accounts.get(addr);
+    return a ? { domain: a.domain || null, balance: a.balance.toString(), flags: a.flags || 0, signerList: a.signerList || null } : null;
+  }
 
   // The ledger's clock, for channel expiries (a test may set `clock`).
   nowMs() { return this.clock ? this.clock() : Date.now(); }
 
   acct(addr) {
-    if (!this.accounts.has(addr)) this.accounts.set(addr, { balance: 0n, evr: 0, ious: new Map() });
+    if (!this.accounts.has(addr)) this.accounts.set(addr, { balance: 0n, evr: 0, ious: new Map(), flags: 0, signerList: null });
     return this.accounts.get(addr);
   }
   fund(addr, drops) { this.acct(addr).balance += BigInt(drops); }
@@ -201,6 +204,16 @@ class MockXahau {
       }
       case 'AccountSet': {
         if (tx.Domain !== undefined) from.domain = Buffer.from(String(tx.Domain), 'hex').toString('utf8');
+        if (Number(tx.SetFlag) === 4) from.flags = (from.flags || 0) | 0x00100000;
+        if (Number(tx.ClearFlag) === 4) from.flags = (from.flags || 0) & ~0x00100000;
+        from.balance -= fee;
+        return;
+      }
+      case 'SignerListSet': {
+        const q = Number(tx.SignerQuorum) || 0;
+        from.signerList = q > 0
+          ? { SignerQuorum: q, SignerEntries: Array.isArray(tx.SignerEntries) ? tx.SignerEntries.slice() : [] }
+          : null;
         from.balance -= fee;
         return;
       }

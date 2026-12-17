@@ -208,6 +208,10 @@ const DEFAULT_CONFIG = Object.freeze({
   // Quorum trust hardening: enforce BFT quorum threshold & host/operator diversity.
   minQuorum: null,
   enforceQuorumTrust: false,
+  // Verified-heir guard: refuse succession hand-over unless the heir account is proven on-ledger
+  // to be autonomous (lsfDisableMaster set, threshold SignerList >= minQuorum, valid Everlink
+  // FROST Domain). When null, defaults to !!config.enforceQuorumTrust.
+  enforceVerifiedHeir: null,
   // Cross-ledger & multi-asset routing (Xahau XAH <-> XRPL XRP & issued IOUs).
   xrplAddress: null,                // optional secondary XRPL multisig vault address
   xrplReserveDrops: '12000000',     // reserve kept on the XRPL multisig vault
@@ -217,6 +221,44 @@ const DEFAULT_CONFIG = Object.freeze({
   fxSpreadBps: 25,                  // extra spread (bps) applied on cross-asset conversions
   rateMaxAgeRounds: 60,             // max age in rounds for BFT-voted live FX rates (0 disables staleness check)
 });
+
+function requiresVerifiedHeir(config) {
+  if (config && config.enforceVerifiedHeir !== null && config.enforceVerifiedHeir !== undefined) {
+    return !!config.enforceVerifiedHeir;
+  }
+  return !!(config && config.enforceQuorumTrust);
+}
+
+function evaluateHeirAudit(audit, config, ownPub = null) {
+  const issues = [];
+  if (!audit || audit.exists === false) {
+    issues.push('heir account does not exist on ledger');
+    return { ok: false, issues };
+  }
+  const minQ = Math.max(2, Number(config && config.minQuorum) || 5);
+  if (audit.masterDisabled !== true) {
+    issues.push('heir master key is not disabled (lsfDisableMaster missing)');
+  }
+  if ((Number(audit.signerQuorum) || 0) < minQ) {
+    issues.push(`heir SignerQuorum ${audit.signerQuorum || 0} below minQuorum ${minQ}`);
+  }
+  if ((Number(audit.uniqueSigners) || 0) < minQ) {
+    issues.push(`heir unique signers ${audit.uniqueSigners || 0} below minQuorum ${minQ}`);
+  }
+  const parsed = claims.parseEverlinkDomain(audit.domain);
+  if (!parsed) {
+    issues.push('heir Domain is not a valid Everlink FROST domain');
+  } else {
+    if (ownPub && parsed.pub === ownPub) {
+      issues.push('heir Domain reuses predecessor FROST key');
+    }
+    const isSim = parsed.endpoints.some((e) => e.startsWith('sim://'));
+    if (!isSim && parsed.endpoints.length < minQ) {
+      issues.push(`heir Domain publishes only ${parsed.endpoints.length} endpoints (need >= ${minQ})`);
+    }
+  }
+  return { ok: issues.length === 0, issues };
+}
 
 function assetCatalog(config) {
   const cfg = config || DEFAULT_CONFIG;
@@ -1302,7 +1344,7 @@ class RoundContext {
         for (const e of mb.entries) {
           if (e.sig) continue;
           const messages = [{ id: 'env', msg: claims.mailboxEntryData(config.masterAddress, account, e.seq, e.m).toString('hex') }];
-          if (e.claim) messages.push({ id: 'claim', msg: claims.signingData(e.claim.channel, e.claim.amount) });
+          if (e.claim && !e.csig) messages.push({ id: 'claim', msg: claims.signingData(e.claim.channel, e.claim.amount) });
           this.intents.push({ id: e.id, kind: 'sign', account, seq: e.seq, messages, keyFact: key });
         }
         const routes = this.routesForNeighbour(account);
@@ -1444,8 +1486,30 @@ class RoundContext {
     const tk = facts.thresholdKey;
     if (tk && /^ED[0-9A-F]{64}$/.test(String(tk.pub)) && Number.isInteger(tk.epoch) && Array.isArray(tk.members) && Number.isInteger(tk.threshold)
       && (!state.thresholdKey || tk.epoch > state.thresholdKey.epoch)) {
+      const prevPub = state.thresholdKey ? state.thresholdKey.pub : null;
       state.thresholdKey = { pub: tk.pub, epoch: tk.epoch, members: tk.members.slice(), threshold: tk.threshold };
       this.note(`threshold key: epoch ${tk.epoch}, ${tk.threshold} of ${tk.members.length} nodes, ${tk.pub.slice(0, 14)}…`);
+      if (prevPub && prevPub !== tk.pub) {
+        // Key rotated (e.g. Nomad replaced a node): clear cached mailbox heads and schedule
+        // fresh envelope signatures under the new FROST key so neighbours never stall on old-key
+        // unread entries. Already-signed channel claims (`e.csig`) remain valid against their
+        // on-ledger channel's PublicKey; unsigned old-key claims are retired to bare acks.
+        for (const mb of Object.values(state.mailboxes || {})) {
+          mb.head = null;
+          mb.headPending = null;
+          for (const e of mb.entries || []) {
+            if (e.claim && !e.csig) {
+              const oc = state.outChannels && state.outChannels[e.claim.channel];
+              if (!oc || oc.publicKey !== tk.pub) {
+                this.retireEntry(e);
+                continue;
+              }
+            }
+            e.sig = null;
+            e.id = nextId(state, 'm');
+          }
+        }
+      }
     }
     if (facts.accountReserve !== undefined && facts.accountReserve !== null) { try { t.accountReserve = str(facts.accountReserve); this.ledgerState('xahau').accountReserve = t.accountReserve; } catch (e) { /* not a number: ignored */ } }
 
@@ -1477,6 +1541,18 @@ class RoundContext {
       } else if (r.lost) {
         this.note(`payout ${r.id} was never submitted; refunding`);
         this.payoutFailed(r.id, po, 'submission lost', null, { countsAsFailure: false });
+      }
+    }
+    if (facts.heirAudit && typeof facts.heirAudit === 'object') {
+      if (state.heirWanted && facts.heirAudit.address === state.heirWanted) delete state.heirWanted;
+      if (state.succession && state.succession.to && state.succession.to.address === facts.heirAudit.address) {
+        const ownPub = state.thresholdKey ? state.thresholdKey.pub : null;
+        const verdict = evaluateHeirAudit(facts.heirAudit, this.config, ownPub);
+        state.succession.verified = verdict.ok;
+        state.succession.audit = { ...facts.heirAudit, ok: verdict.ok, issues: verdict.issues, lcl: this.lcl };
+        this.note(verdict.ok
+          ? `succession: heir ${facts.heirAudit.address} verified autonomous on-ledger`
+          : `succession: heir ${facts.heirAudit.address} rejected by autonomous audit (${verdict.issues.join('; ')})`);
       }
     }
     if (facts.leaseNote !== undefined) t.leaseNote = facts.leaseNote || null;
@@ -1745,6 +1821,14 @@ class RoundContext {
     if (s.phase !== 'announced') return;
     const byNotice = this.ts >= s.deadlineTs;
     if (!byNotice && !state.lastWill) return;
+    if (requiresVerifiedHeir(config) && s.verified !== true) {
+      if (!state.heirWanted && this.lcl - (state.heirAskedLcl || -1e9) >= DOMAIN_ASK_ROUNDS) {
+        state.heirWanted = s.to.address;
+        state.heirAskedLcl = this.lcl;
+        this.note(`succession: holding hand-over to ${s.to.address} — heir is not verified autonomous on-ledger`);
+      }
+      return;
+    }
     s.phase = 'handing-over'; s.sinceLcl = this.lcl; s.sinceTs = this.ts; s.reason = byNotice ? 'notice served' : 'last will';
     this.note(`succession: handing over to ${s.to.address} (${s.reason})`);
     this.broadcastSuccessor();
@@ -1753,7 +1837,12 @@ class RoundContext {
   successorNotice() {
     const s = this.state.succession;
     if (!s) return { t: 'successor', phase: 'none' };
-    return { t: 'successor', phase: s.phase, addr: s.to.address, nodes: s.to.nodes, build: s.to.build, deadline: s.deadlineTs, announced: s.announcedTs };
+    const msg = { t: 'successor', phase: s.phase, addr: s.to.address, nodes: s.to.nodes, build: s.to.build, deadline: s.deadlineTs, announced: s.announcedTs };
+    if (requiresVerifiedHeir(this.config)) {
+      msg.verified = s.verified === true;
+      msg.audit = s.audit || null;
+    }
+    return msg;
   }
   broadcastSuccessor() {
     const msg = this.successorNotice();
@@ -2514,6 +2603,7 @@ class RoundContext {
       if (!s) return this.out(peer, { t: 'err', reason: 'no heir is named' });
       if (!revocable) return this.out(peer, { t: 'err', reason: `too late: ${why}` });
       state.succession = null;
+      delete state.heirWanted;
       for (const p of Object.values(state.peers)) { if (p.inheritFailures) { p.inheritFailures = 0; p.payoutBackoffUntilLcl = 0; } }
       this.note(`succession: the steward withdrew the heir ${s.to.address}${s.phase === 'handing-over' ? ' during the hand-over (nothing had reached it)' : ''}`);
       this.broadcastSuccessor();
@@ -2522,12 +2612,20 @@ class RoundContext {
     if (!revocable) return this.out(peer, { t: 'err', reason: `too late: ${why}` });
     if (state.lastWill) return this.out(peer, { t: 'err', reason: 'the last will is running: an heir has to be named before the hosting lapses' });
     if (msg.address === config.masterAddress) return this.out(peer, { t: 'err', reason: 'the heir cannot be this cluster' });
+    const needAudit = requiresVerifiedHeir(config);
+    if (needAudit && !XRPL_ADDR_RE.test(String(msg.address || ''))) return this.out(peer, { t: 'err', reason: 'invalid heir address' });
     const noticeSec = Math.max(Number(config.successionNoticeSec) || 0, Number(msg.noticeSec) || 0);
     state.succession = {
       to: { address: msg.address, nodes: msg.nodes, build: msg.build || null },
       phase: 'announced', announcedLcl: this.lcl, announcedTs: this.ts, deadlineTs: this.ts + noticeSec * 1000, noticeSec,
-      bequest: null, delivered: 0,
+      bequest: null, delivered: 0, verified: !needAudit, audit: null,
     };
+    if (needAudit) {
+      state.heirWanted = msg.address;
+      state.heirAskedLcl = this.lcl;
+    } else {
+      delete state.heirWanted;
+    }
     for (const p of Object.values(state.peers)) { if (p.inheritFailures) { p.inheritFailures = 0; p.payoutBackoffUntilLcl = 0; } }
     this.note(`succession: heir ${msg.address} named by the steward; hand-over after ${noticeSec} s`);
     this.broadcastSuccessor();
@@ -3142,7 +3240,10 @@ class RoundContext {
           const e = mb.entries.find((x) => x.id === r.id);
           if (e) {
             done = true;
-            if (r.ok && r.sigs && r.sigs.env && (!e.claim || r.sigs.claim)) { e.sig = String(r.sigs.env).toUpperCase(); if (e.claim) e.csig = String(r.sigs.claim).toUpperCase(); }
+            if (r.ok && r.sigs && r.sigs.env && (!e.claim || e.csig || r.sigs.claim)) {
+              e.sig = String(r.sigs.env).toUpperCase();
+              if (e.claim && r.sigs.claim) e.csig = String(r.sigs.claim).toUpperCase();
+            }
           }
           if (mb.headPending && mb.headPending.id === r.id) {
             done = true;
@@ -3232,9 +3333,11 @@ function handleReadRequest(state, config, peer, raw) {
         lastWillSec: config.lastWillSec, winding: !!state.lastWill, lastWill: state.lastWill || null,
         lease: state.treasury.lease || null, leaseNote: state.treasury.leaseNote || null,
         quorum: state.treasury.quorum || null, minQuorum: config.minQuorum || null, enforceQuorumTrust: !!config.enforceQuorumTrust,
+        enforceVerifiedHeir: requiresVerifiedHeir(config),
+        unlFused: !!state.unlFused, unlFusedAtLcl: state.unlFusedAtLcl || null,
         leases: state.leases || {},
         stewardKey: config.stewardKey || null, successionNoticeSec: config.successionNoticeSec,
-        successor: state.succession ? { ...state.succession.to, phase: state.succession.phase, deadline: state.succession.deadlineTs, announced: state.succession.announcedTs, bequest: state.succession.bequest || null } : null,
+        successor: state.succession ? { ...state.succession.to, phase: state.succession.phase, deadline: state.succession.deadlineTs, announced: state.succession.announcedTs, bequest: state.succession.bequest || null, verified: state.succession.verified !== false, audit: state.succession.audit || null } : null,
         predecessorAddress: config.predecessorAddress || null,
         inherited: state.inheritance ? Object.keys(state.inheritance.credited || {}).length : 0,
         build: config.build || null,
@@ -3330,6 +3433,7 @@ function handleReadRequest(state, config, peer, raw) {
 
 module.exports = {
   DEFAULT_CONFIG, makeConfig, assetCatalog, initialState, processRound, handleReadRequest, peerAddress, clusterPrefix, clusterPeerKey, payoutHome,
+  requiresVerifiedHeir, evaluateHeirAudit,
   intentMemo, intentIdFromMemos, inheritedPeerFromMemos, depositPeerFromMemos,
   MEMO_TYPE, INHERIT_MEMO_TYPE, BEQUEST_MEMO_TYPE, DEPOSIT_MEMO_TYPE, STATE_VERSION,
 };

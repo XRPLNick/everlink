@@ -230,6 +230,21 @@ function writePatchCfg(stateDir, { unl, threshold, roundtime }) {
   return true;
 }
 
+function isPatchBftLocked(stateDir, config) {
+  const candidates = [path.join(stateDir, '..', 'patch.cfg'), path.join(stateDir, 'patch.cfg')];
+  const patchPath = candidates.find((p) => fs.existsSync(p));
+  if (!patchPath) return false;
+  try {
+    const patch = JSON.parse(fs.readFileSync(patchPath, 'utf8'));
+    const unlLen = Array.isArray(patch && patch.unl) ? patch.unl.length : 0;
+    const thr = Number(patch && patch.consensus && patch.consensus.threshold);
+    const minQ = Math.max(2, Number(config && config.minQuorum) || 2);
+    return unlLen >= minQ && Number.isFinite(thr) && thr >= 66;
+  } catch (e) {
+    return false;
+  }
+}
+
 function isUnlBootstrapPending(ctx, stateDir, state, config) {
   if (state && state.unlLadder) return true;
   const minQ = Number(config && config.minQuorum) || 0;
@@ -270,7 +285,7 @@ async function runRound(ctx, { stateDir, config, bridge = null, logger = null, d
         if (req && req.t === 'diag') {
           const d = diagFile ? diagLoad(diagFile) : { rounds: [] };
           d.now = new Date().toISOString();
-          d.state = { rounds: state.rounds, lastLcl: state.lastLcl, peers: Object.keys(state.peers || {}).length, channels: Object.keys(state.channels || {}).length, payouts: Object.keys(state.payouts || {}).length, treasury: state.treasury, lastWill: state.lastWill || null };
+          d.state = { rounds: state.rounds, lastLcl: state.lastLcl, peers: Object.keys(state.peers || {}).length, channels: Object.keys(state.channels || {}).length, payouts: Object.keys(state.payouts || {}).length, treasury: state.treasury, lastWill: state.lastWill || null, unlFused: !!state.unlFused };
           if (req.probe) d.probe = await probeConnectivity(stateDir);
           if (req.layers && bridge) d.layers = await probeLayers(bridge.rippleServer || 'wss://xahau.network', bridge.master).catch((e) => ({ error: String(e && e.message ? e.message : e) }));
           if (req.ledger && bridge && bridge.probeLedger) d.ledger = await bridge.probeLedger().catch((e) => ({ error: String(e && e.message ? e.message : e) }));
@@ -295,6 +310,11 @@ async function runRound(ctx, { stateDir, config, bridge = null, logger = null, d
   mark('round start');
   let t = clock();
   const { users, inputs: rawInputs } = await collectInputs(ctx, bridge);
+  if (!state.unlFused && !state.unlLadder && isPatchBftLocked(stateDir, config)) {
+    state.unlFused = true;
+    state.unlFusedAtLcl = ctx.lclSeqNo;
+    mark(`unlFused: permanently locked at lcl ${ctx.lclSeqNo}`);
+  }
   const adminOutputs = [];
   const inputs = [];
   for (const inp of rawInputs) {
@@ -304,6 +324,15 @@ async function runRound(ctx, { stateDir, config, bridge = null, logger = null, d
       const steward = config.stewardKey && String(config.stewardKey).toLowerCase();
       if (!steward || String(inp.peer || '').toLowerCase() !== steward) {
         adminOutputs.push({ peer: inp.peer, msg: JSON.stringify({ t: 'activate_unl', ok: false, error: 'only steward may activate UNL' }) });
+        continue;
+      }
+      if (state.unlFused || (!state.unlLadder && isPatchBftLocked(stateDir, config))) {
+        if (!state.unlFused) {
+          state.unlFused = true;
+          state.unlFusedAtLcl = ctx.lclSeqNo;
+        }
+        mark('activate_unl: rejected (UNL permanently fused after BFT lock)');
+        adminOutputs.push({ peer: inp.peer, msg: JSON.stringify({ t: 'activate_unl', ok: false, fused: true, error: 'UNL is permanently fused after BFT lock' }) });
         continue;
       }
       const sortedUnl = Array.from(new Set((Array.isArray(parsed.unl) ? parsed.unl : []).map((k) => String(k || '').trim().toLowerCase()).filter((k) => /^ed[0-9a-f]{64}$/.test(k)))).sort();
@@ -336,6 +365,12 @@ async function runRound(ctx, { stateDir, config, bridge = null, logger = null, d
       writePatchCfg(stateDir, { unl: ld.unl, threshold: ld.finalThreshold, roundtime: ld.roundtime });
       mark(`unlLadder: finalized threshold -> ${ld.finalThreshold}% at lcl ${ctx.lclSeqNo}`);
       delete state.unlLadder;
+      const minQ = Math.max(2, Number(config && config.minQuorum) || 2);
+      if (ld.finalThreshold >= 66 && Array.isArray(ld.unl) && ld.unl.length >= minQ) {
+        state.unlFused = true;
+        state.unlFusedAtLcl = ctx.lclSeqNo;
+        mark(`unlFused: permanently locked after UNL ladder finalization at lcl ${ctx.lclSeqNo}`);
+      }
     }
   }
   mark(`inputs collected: ${inputs.length} from ${users.length} users`);
@@ -400,7 +435,7 @@ async function runRound(ctx, { stateDir, config, bridge = null, logger = null, d
   mark('outputs sent, state saved');
   if (bridge && bridge.afterRound && !bootstrapPending) {
     t = clock();
-    try { await withTimeout(bridge.afterRound(ctx, state), afterTimeout, 'afterRound'); } catch (e) {
+    try { await withTimeout(bridge.afterRound(ctx, state, { stateDir }), afterTimeout, 'afterRound'); } catch (e) {
       const msg = String(e && e.message ? e.message : e); log('afterRound failed', msg); diag.errors.push(`afterRound: ${msg}`);
     }
     diag.phases.after = clock() - t;
@@ -417,4 +452,4 @@ async function runRound(ctx, { stateDir, config, bridge = null, logger = null, d
   return { state, outputs: allOutputs, intents: rc.intents };
 }
 
-module.exports = { runRound, collectInputs, probeConnectivity, probeLayers, probeLayersInline, diagMark, ensureClusterPeers, writePatchCfg, isUnlBootstrapPending };
+module.exports = { runRound, collectInputs, probeConnectivity, probeLayers, probeLayersInline, diagMark, ensureClusterPeers, writePatchCfg, isPatchBftLocked, isUnlBootstrapPending };

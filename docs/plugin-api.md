@@ -219,3 +219,60 @@ the claims when the channel key lives elsewhere; the connector wants it on the f
 - **Identity is money.** Whatever the connector owes you sits under `plugin.publicKey`. Persist
   the key; a peer that reconnects with a new key starts from zero and the old credit is
   unreachable.
+
+## Windowed Pipelined STREAM
+
+Standard `ilp-protocol-stream` sends one packet per round-trip inside `Connection.startSendLoop()`.
+Because Everlink accepts hundreds of concurrent in-flight Prepares per peer and coalesces
+inter-cluster channel claims within a single consensus round, `plugin/` exports sliding-window
+pipelining helpers:
+
+```js
+const { sendStreamPipelined, enableConnectionPipelining, verifyStreamReceipt } = require('ilp-plugin-hotpocket');
+
+const res = await sendStreamPipelined({
+  plugin,
+  destinationAccount,
+  sharedSecret,
+  amount: '800000',
+  concurrency: 4,
+  maximumPacketAmount: '200000',
+});
+const check = verifyStreamReceipt({ receipt: res.receipt, seed: receiptSeed });
+```
+
+- `enableConnectionPipelining(connection, { concurrency = 4 })`: enables up to `concurrency`
+  concurrent `loadAndSendPacket()` workers on an existing STREAM `Connection` and patches
+  `stream._setReceipt` via `patchMonotonicStreamReceipts(stream)` so out-of-order replies never
+  overwrite a higher cumulative RFC-39 receipt.
+- `sendStreamPipelined(opts)`: opens a STREAM connection, enables pipelining, sends `amount`,
+  and returns `{ totalSent, totalDelivered, receipt, concurrency, maximumPacketAmount }`.
+
+## Stateless Edge Gateway (SPSP, Open Payments, ILP-over-HTTP & BTP 2.0)
+
+`EverlinkEdgeGateway` is a **zero-custody, stateless protocol bridge** that exposes standard
+Interledger edge protocols in front of any Everlink cluster — holding zero wallet seeds, zero
+channel private keys, and zero user funds:
+
+```js
+const { EverlinkEdgeGateway, HttpIlpClientPlugin, BtpClientPlugin } = require('ilp-plugin-hotpocket');
+
+const gw = new EverlinkEdgeGateway({
+  senderPlugin,
+  receiverPlugin,
+  bearerTokens: ['edge-token'],
+  requireTrustedQuorum: true, // refuses traffic (HTTP 503 / ILP T01) if cluster quorum is untrusted or winding down
+});
+const { baseUrl, btpUrl } = await gw.start();
+```
+
+| Endpoint | Standard | Purpose |
+|---|---|---|
+| `GET /health` | Everlink | Reports `custody: "none"`, `quorum`, `thresholdKey`, `unlFused`, and `winding` |
+| `GET /.well-known/pay` · `GET /spsp/:tag` | SPSP v4 (`application/spsp4+json`) | Returns STREAM credentials with RFC-39 receipts enabled |
+| `POST /incoming-payments` · `GET /incoming-payments/:id` | Open Payments | Creates and tracks incoming payment invoices over STREAM |
+| `POST /ilp` | RFC-35 ILP-over-HTTP | Bearer-authenticated binary `IlpPrepare` forwarding + ILDCP (`peer.config`) |
+| `WS /btp` | RFC-23 BTP 2.0 over WebSocket | BTP `auth` + `ilp` framing for Dassie, Rafiki, and `moneyd` peers |
+
+`HttpIlpClientPlugin` and `BtpClientPlugin` implement the standard `ilp-plugin` interface so
+clients can connect and stream payments with zero HotPocket SDK dependencies.

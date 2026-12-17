@@ -22,6 +22,13 @@ const EventEmitter = require('events');
 const crypto = require('crypto');
 const IlpPacket = require('ilp-packet');
 const { signClaim, signBind } = require('./claims');
+const { STREAM_RECEIPT_VERSION, decodeStreamReceipt, verifyStreamReceipt } = require('./receipts');
+const { patchMonotonicStreamReceipts, enableConnectionPipelining, sendStreamPipelined } = require('./pipeline');
+const {
+  BTP_RESPONSE, BTP_ERROR, BTP_MESSAGE, BTP_TRANSFER,
+  encodeBtpPacket, decodeBtpPacket,
+  HttpIlpClientPlugin, BtpClientPlugin, EverlinkEdgeGateway,
+} = require('./gateway');
 
 const OUTPUT_EVENT = 'contract_output';
 const DEFAULT_TIMEOUT_GRACE_MS = 2000;
@@ -410,54 +417,6 @@ function claimRedemptionTx({ account, ch, total, sig, publicKey, close = false }
   return tx;
 }
 
-// ILP RFC-39 STREAM Receipt decoder and verifier (58-byte binary format matching ilp-protocol-stream):
-//   version (1 byte, = 1) || nonce (16 bytes) || streamId (1 byte) || totalReceived (8 bytes uint64 BE) || hmac (32 bytes)
-// HMAC-SHA256 is computed over the first 26 bytes using the 32-byte receipt secret (or HMAC(seed, nonce)
-// when verifying statelessly with a server receipt seed).
-const STREAM_RECEIPT_VERSION = 1;
-const STREAM_RECEIPT_LENGTH = 58;
-
-function toReceiptBuffer(input) {
-  if (Buffer.isBuffer(input)) return input;
-  if (input instanceof Uint8Array) return Buffer.from(input);
-  if (typeof input === 'string') return Buffer.from(input, 'base64');
-  return null;
-}
-
-function decodeStreamReceipt(receipt) {
-  const buf = toReceiptBuffer(receipt);
-  if (!buf || buf.length !== STREAM_RECEIPT_LENGTH) throw new Error('receipt malformed: expected 58 bytes');
-  const version = buf.readUInt8(0);
-  const nonce = Buffer.from(buf.subarray(1, 17));
-  const streamId = buf.readUInt8(17);
-  const totalReceived = buf.readBigUInt64BE(18).toString(10);
-  const hmac = Buffer.from(buf.subarray(26, 58));
-  return { version, nonce, streamId, totalReceived, hmac };
-}
-
-function verifyStreamReceipt({ receipt, secret = null, seed = null }) {
-  const buf = toReceiptBuffer(receipt);
-  if (!buf || buf.length !== STREAM_RECEIPT_LENGTH) return { valid: false, reason: 'receipt malformed: expected 58 bytes' };
-  const decoded = decodeStreamReceipt(buf);
-  if (decoded.version !== STREAM_RECEIPT_VERSION) return { valid: false, reason: `unsupported receipt version: ${decoded.version}` };
-  let keyBuf = null;
-  if (typeof secret === 'function') {
-    const resolved = secret(decoded);
-    keyBuf = Buffer.isBuffer(resolved) ? resolved : Buffer.from(resolved);
-  } else if (secret !== null && secret !== undefined) {
-    keyBuf = Buffer.isBuffer(secret) ? secret : (secret instanceof Uint8Array ? Buffer.from(secret) : Buffer.from(String(secret), /^[0-9a-fA-F]{64}$/.test(String(secret)) ? 'hex' : 'base64'));
-  } else if (seed !== null && seed !== undefined) {
-    const seedBuf = Buffer.isBuffer(seed) ? seed : (seed instanceof Uint8Array ? Buffer.from(seed) : Buffer.from(String(seed), /^[0-9a-fA-F]{64}$/.test(String(seed)) ? 'hex' : 'base64'));
-    keyBuf = crypto.createHmac('sha256', seedBuf).update(decoded.nonce).digest();
-  }
-  if (!keyBuf || keyBuf.length === 0) return { valid: false, reason: 'receipt secret or seed required' };
-  const expected = crypto.createHmac('sha256', keyBuf).update(buf.subarray(0, 26)).digest();
-  if (decoded.hmac.length !== expected.length || !crypto.timingSafeEqual(decoded.hmac, expected)) {
-    return { valid: false, reason: 'invalid hmac' };
-  }
-  return { valid: true, ...decoded };
-}
-
 // Memo helper for funding an issued-currency (IOU) balance on-ledger via a Payment to the cluster.
 function depositMemo(peerPublicKey) {
   const key = String(peerPublicKey || '').toLowerCase();
@@ -473,4 +432,8 @@ function depositMemo(peerPublicKey) {
 module.exports = {
   HotPocketPlugin, hotPocketClientFactory, signClaim, signBind, claimRedemptionTx,
   decodeStreamReceipt, verifyStreamReceipt, depositMemo, STREAM_RECEIPT_VERSION,
+  patchMonotonicStreamReceipts, enableConnectionPipelining, sendStreamPipelined,
+  BTP_RESPONSE, BTP_ERROR, BTP_MESSAGE, BTP_TRANSFER,
+  encodeBtpPacket, decodeBtpPacket,
+  HttpIlpClientPlugin, BtpClientPlugin, EverlinkEdgeGateway,
 };

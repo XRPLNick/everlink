@@ -47,7 +47,10 @@ Every cluster runs identical deterministic state across seven independent Everno
 
 | Capability | Design |
 |---|---|
-| **5-of-7 Threshold Custody** | Seven independent hosts across distinct operators and `/24` subnets share one FROST Ed25519 key and ledger multisig quorum. |
+| **Zero-Admin Immutability** | One-way `unlFused` consensus lock permanently disables `activate_unl` after BFT lock, and `enforceVerifiedHeir` blocks succession unless the heir proves `lsfDisableMaster`, threshold `SignerList`, and a FROST `Domain` on-ledger. |
+| **Windowed STREAM & Fast Rounds** | Non-blocking `afterRound` ledger prefetch cuts scheduled consensus rounds to `<50 ms`, while `sendStreamPipelined` pipelines `N` concurrent packets per round with coalesced claims and monotonic RFC-39 receipts. |
+| **Stateless Edge Gateway** | Zero-custody `EverlinkEdgeGateway` exposes **SPSP v4 (`/.well-known/pay`)**, **Open Payments (`/incoming-payments`)**, **ILP-over-HTTP (`/ilp`)**, and **BTP 2.0 WebSockets (`/btp`)** for Rafiki, Dassie, and standard ILP clients. |
+| **5-of-7 Threshold Custody** | Seven independent hosts across distinct operators and `/24` subnets share one FROST Ed25519 key and ledger multisig quorum, with automatic FROST re-keying and 1-round neighbour healing on Nomad host churn. |
 | **Zero-Credit Settlement** | Peers prepay via `XAH`/`XRP` payment-channel claims or on-ledger IOU deposits and settle out via multisigned payments or instant threshold-signed claims. |
 | **Channel-Bonded Multi-Hop** | Clusters discover neighbours from ledger `Domain` records, exchange FROST-signed mailbox pages, and verify every onward transit channel on-ledger before routing. |
 | **Cross-Ledger & Multi-Asset** | Converts natively across `XRP`, `XAH`, and issued currencies (`USD`, `RLUSD`, `EUR`) using a 5-of-7 BFT-median DEX oracle, exact `BigInt` math, and RFC-39 STREAM receipts. |
@@ -63,7 +66,7 @@ npm install --ignore-scripts
 npm test
 ```
 
-Runs the full **93-test suite** covering the deterministic core, 5-of-7 FROST DKG & signing, BFT quorum hardening, claim coalescing, RFC-39 STREAM receipts, multi-hop routing, and dual-ledger `XRPL ↔ Xahau` settlement.
+Runs the full **100-test suite** covering the deterministic core, Zero-Admin UNL Fuse, Verified-Heir guard, 5-of-7 FROST DKG/re-keying, async ledger prefetch, windowed STREAM pipelining, stateless SPSP/Open Payments/HTTP/BTP gateway, multi-hop routing, and dual-ledger `XRPL ↔ Xahau` settlement.
 
 ### Interactive Simulations
 
@@ -71,6 +74,8 @@ Runs the full **93-test suite** covering the deterministic core, 5-of-7 FROST DK
 npm run demo              # Single-cluster ILP/STREAM payment & self-funding cycle
 npm run demo:multihop     # 3-cluster multi-hop payment (Alice -> A -> B -> C -> Bob)
 npm run demo:crossledger  # 21-node (3x 5-of-7) cross-ledger payment (XRP -> XAH -> USD IOU)
+npm run demo:gateway      # Stateless SPSP / Open Payments / ILP-over-HTTP / BTP 2.0 gateway demo
+npm run plan:dual-ledger  # Dry-run synchronized 5-of-7 Xahau + XRPL (XRP + RLUSD) vault plan
 ```
 
 ### Deploy
